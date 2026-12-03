@@ -8,9 +8,11 @@ use std::{
 use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use pex_core::{
-    catalog::{EngineKind, curated_catalog, find_model, recommended_models_for_tier},
+    catalog::{
+        EngineKind, curated_catalog, find_model, installed_models, recommended_models_for_tier,
+    },
     config::PexConfig,
-    download::install_model,
+    download::{install_model, uninstall_model},
     hardware::{HardwareProfile, HardwareTier},
     ipc::{DaemonRequest, DaemonResponse, DaemonStatus, read_json_frame, write_json_frame},
     voices::{VoiceProfile, VoiceStore},
@@ -18,7 +20,9 @@ use pex_core::{
 use pex_daemon::{PexDaemon, http::serve_http};
 use pex_mcp::McpServer;
 use pex_text::{
-    Bookmark, BookmarkStore, Chapter, RulesConfig, ingest::ingest_target, prepare_speech,
+    Bookmark, BookmarkStore, Chapter, RulesConfig,
+    ingest::ingest_target,
+    prepare_speech,
     sandbox::{SpeakHookContext, maybe_run_before_speak},
 };
 use tokio::net::UnixStream;
@@ -216,6 +220,8 @@ enum ModelsCommand {
     List,
     /// Download and install a model.
     Pull { id: String },
+    /// Delete a downloaded model's files from disk.
+    Remove { id: String },
     /// Provision a uv Python sidecar environment (f5-tts, chatterbox, qwen3).
     SetupWorker { engine: String },
 }
@@ -529,6 +535,34 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Models {
+            command: ModelsCommand::Remove { id },
+        } => {
+            let model = find_model(&id).ok_or_else(|| anyhow!("unknown model id: {id}"))?;
+            if !model.is_installed(&PexConfig::models_dir()) {
+                bail!("model '{id}' is not installed");
+            }
+            uninstall_model(&model, &PexConfig::models_dir()).context("removing model")?;
+            println!("Removed {} ({})", model.display_name, model.id);
+            let mut config = PexConfig::load_or_default().unwrap_or_default();
+            if config.default_model == model.id {
+                match installed_models(&PexConfig::models_dir()).first() {
+                    Some(next) => {
+                        config.default_model = next.id.clone();
+                        config.save_to(&PexConfig::config_path())?;
+                        println!(
+                            "Default model was {}, now defaulting to {}",
+                            model.id, next.id
+                        );
+                    }
+                    None => println!(
+                        "Warning: {} was the default model and nothing else is installed; run `pex setup`",
+                        model.id
+                    ),
+                }
+            }
+            Ok(())
+        }
+        Commands::Models {
             command: ModelsCommand::SetupWorker { engine },
         } => setup_python_worker(&engine),
         Commands::Doctor { json } => doctor(json),
@@ -621,11 +655,7 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
                 anyhow!("no selected text found via AT-SPI2, primary selection, or clipboard")
             })?;
         let config = PexConfig::load_or_default().unwrap_or_default();
-        let chosen_model = if captured.text.chars().count() <= config.short_text_char_limit {
-            config.default_short_model
-        } else {
-            config.default_long_model
-        };
+        let chosen_model = config.default_model.clone();
         if show_ui {
             let _ = spawn_ui(&socket, Some(&chosen_model), false);
         }
@@ -679,10 +709,7 @@ fn cmdline_is_mini_player(args: &[&str], socket: &Path) -> bool {
     let Some(bin) = args.first() else {
         return false;
     };
-    let is_ui = Path::new(bin)
-        .file_name()
-        .and_then(|n| n.to_str())
-        == Some("pex-ui");
+    let is_ui = Path::new(bin).file_name().and_then(|n| n.to_str()) == Some("pex-ui");
     if !is_ui
         || args
             .iter()
@@ -795,7 +822,9 @@ fn handle_voices(command: VoicesCommand) -> anyhow::Result<()> {
                 "f5-tts" | "f5" => EngineKind::F5Tts,
                 "chatterbox" => EngineKind::Chatterbox,
                 "qwen3" | "qwen3-tts" => EngineKind::Qwen3Tts,
-                other => bail!("unsupported cloning engine '{other}' (expected f5-tts, chatterbox, qwen3-tts)"),
+                other => bail!(
+                    "unsupported cloning engine '{other}' (expected f5-tts, chatterbox, qwen3-tts)"
+                ),
             };
             let slug = name
                 .to_ascii_lowercase()
@@ -882,7 +911,7 @@ async fn print_quickstart() -> anyhow::Result<()> {
         println!(
             "  Models:   {} (default: {})",
             names.join(", "),
-            config.default_short_model
+            config.default_model
         );
     }
     println!(
@@ -930,8 +959,7 @@ async fn run_setup(requested_model: Option<String>, install_launcher: bool) -> a
     }
 
     let mut config = PexConfig::load_or_default().unwrap_or_default();
-    config.default_short_model = spec.id.clone();
-    config.default_long_model = spec.id.clone();
+    config.default_model = spec.id.clone();
     if let Some(first_voice) = spec.voices.first() {
         config.default_voice = first_voice.clone();
     }
@@ -979,7 +1007,10 @@ fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
         RulesCommand::Init { force } => {
             let path = RulesConfig::path();
             if path.exists() && !force {
-                bail!("{} already exists (pass --force to overwrite)", path.display());
+                bail!(
+                    "{} already exists (pass --force to overwrite)",
+                    path.display()
+                );
             }
             let rules = RulesConfig::default_examples();
             rules.save_to(&path).context("saving rules.toml")?;
@@ -1018,7 +1049,7 @@ fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
                     model_id: prepared
                         .model_id
                         .clone()
-                        .unwrap_or_else(|| config.default_short_model.clone()),
+                        .unwrap_or_else(|| config.default_model.clone()),
                     speed: prepared.speed.unwrap_or(config.default_speed),
                 },
             )?;
@@ -1034,9 +1065,10 @@ fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
 
 fn print_models() {
     println!(
-        "{:<22} {:<13} {:>8} {:>8}  {:<9} NAME",
-        "ID", "TIER", "RAM MB", "VRAM MB", "INSTALLED"
+        "{:<22} {:<13} {:>8} {:>8}  {:<9} {:<8} NAME",
+        "ID", "TIER", "RAM MB", "VRAM MB", "INSTALLED", "DEFAULT"
     );
+    let config = PexConfig::load_or_default().unwrap_or_default();
     for model in curated_catalog() {
         let vram = model
             .estimated_vram_mb
@@ -1047,13 +1079,19 @@ fn print_models() {
         } else {
             "no"
         };
+        let is_default = if config.default_model == model.id {
+            "yes"
+        } else {
+            ""
+        };
         println!(
-            "{:<22} {:<13} {:>8} {:>8}  {:<9} {}",
+            "{:<22} {:<13} {:>8} {:>8}  {:<9} {:<8} {}",
             model.id,
             tier_short(model.min_tier),
             model.estimated_ram_mb,
             vram,
             installed,
+            is_default,
             model.display_name
         );
     }
@@ -1199,7 +1237,10 @@ async fn load_synth_chapters(
         }
         let chapters = if let Some(idx) = chapter {
             let selected = doc.chapters.get(idx).cloned().ok_or_else(|| {
-                anyhow!("chapter index {idx} out of range (0..{})", doc.chapters.len())
+                anyhow!(
+                    "chapter index {idx} out of range (0..{})",
+                    doc.chapters.len()
+                )
             })?;
             vec![selected]
         } else {
@@ -1238,7 +1279,13 @@ mod tests {
         for args in [
             vec!["pex"],
             vec!["pex", "setup"],
-            vec!["pex", "setup", "--model", "piper-en-us-lessac", "--no-launcher"],
+            vec![
+                "pex",
+                "setup",
+                "--model",
+                "piper-en-us-lessac",
+                "--no-launcher",
+            ],
             vec!["pex", "daemon", "--headless-audio", "--test-synth"],
             vec!["pex", "speak", "hello", "world"],
             vec!["pex", "synth", "hello", "--output", "out.wav"],
@@ -1256,7 +1303,9 @@ mod tests {
             vec!["pex", "mcp", "--test-synth"],
             vec!["pex", "serve", "--bind", "127.0.0.1:8765", "--test-synth"],
             vec!["pex", "voices", "list"],
-            vec!["pex", "voices", "add", "Alice", "--ref", "ref.wav", "--engine", "f5-tts"],
+            vec![
+                "pex", "voices", "add", "Alice", "--ref", "ref.wav", "--engine", "f5-tts",
+            ],
             vec!["pex", "trigger", "duck"],
             vec!["pex", "models", "setup-worker", "f5-tts"],
             vec!["pex", "read", "article.md", "--chapter", "0", "--resume"],
@@ -1265,6 +1314,7 @@ mod tests {
             vec!["pex", "rules", "test", "hello", "k8s", "--app", "kitty"],
             vec!["pex", "models", "list"],
             vec!["pex", "models", "pull", "piper-en-us-lessac"],
+            vec!["pex", "models", "remove", "piper-en-us-lessac"],
             vec!["pex", "doctor", "--json"],
         ] {
             assert!(Cli::try_parse_from(args).is_ok());
@@ -1305,15 +1355,28 @@ mod tests {
     fn detects_running_mini_player_cmdline_and_ignores_studio() {
         let sock = Path::new("/run/user/1000/pex/pex.sock");
         assert!(cmdline_is_mini_player(
-            &["/home/user/.local/bin/pex-ui", "--socket", "/run/user/1000/pex/pex.sock"],
+            &[
+                "/home/user/.local/bin/pex-ui",
+                "--socket",
+                "/run/user/1000/pex/pex.sock"
+            ],
             sock
         ));
         assert!(!cmdline_is_mini_player(
-            &["/home/user/.local/bin/pex-ui", "--socket", "/run/user/1000/pex/pex.sock", "--studio"],
+            &[
+                "/home/user/.local/bin/pex-ui",
+                "--socket",
+                "/run/user/1000/pex/pex.sock",
+                "--studio"
+            ],
             sock
         ));
         assert!(!cmdline_is_mini_player(
-            &["/home/user/.local/bin/pex-ui", "--socket", "/tmp/other.sock"],
+            &[
+                "/home/user/.local/bin/pex-ui",
+                "--socket",
+                "/tmp/other.sock"
+            ],
             sock
         ));
     }

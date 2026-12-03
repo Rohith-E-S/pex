@@ -226,6 +226,21 @@ pub fn find_model(id: &str) -> Option<ModelSpec> {
     curated_catalog().into_iter().find(|m| m.id == id)
 }
 
+/// Every model from the curated catalog whose files are complete on disk.
+pub fn installed_models(models_root: &Path) -> Vec<ModelSpec> {
+    curated_catalog()
+        .into_iter()
+        .filter(|model| model.is_installed(models_root))
+        .collect()
+}
+
+/// Pick a sensible default model when the configured one is missing.
+pub fn fallback_default_model(models_root: &Path, excluding: &str) -> Option<ModelSpec> {
+    installed_models(models_root)
+        .into_iter()
+        .find(|model| model.id != excluding)
+}
+
 pub fn recommended_models_for_tier(tier: HardwareTier) -> Vec<ModelSpec> {
     curated_catalog()
         .into_iter()

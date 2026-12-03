@@ -20,7 +20,9 @@ pub enum DaemonRequest {
     Stop,
     NextSentence,
     PrevSentence,
-    SetSpeed { speed: f32 },
+    SetSpeed {
+        speed: f32,
+    },
     UnloadModel,
     Status,
     ShutdownDaemon,

@@ -34,6 +34,8 @@ pub struct StudioState {
     pub config: PexConfig,
     pub cloned_voices: Vec<VoiceProfile>,
     pub message: String,
+    /// Model id awaiting a second click before its files are deleted.
+    pub confirm_remove: Option<String>,
     pub action_tx: Option<Sender<DaemonRequest>>,
     pub job_tx: Option<Sender<StudioJob>>,
 }
@@ -72,6 +74,7 @@ impl Default for StudioState {
                 .map(|store| store.voices)
                 .unwrap_or_default(),
             message: "Ready".into(),
+            confirm_remove: None,
             action_tx: None,
             job_tx: None,
         }
@@ -349,5 +352,37 @@ mod tests {
         });
         assert!(!strip.get());
         assert_ne!(*before.borrow(), *after.borrow());
+    }
+
+    #[test]
+    fn studio_models_tab_selects_a_single_default() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(
+            StudioState {
+                tab: StudioTab::Models,
+                ..Default::default()
+            },
+            studio_view,
+            (860.0, 560.0),
+            env,
+        );
+        rt.frame(0.0);
+        if rt.find("default-kokoro-82m-fp32").is_none() {
+            return;
+        }
+        let previous = RefCell::new(String::new());
+        rt.update(|s, _| *previous.borrow_mut() = s.config.default_model.clone());
+        click(&mut rt, "default-kokoro-82m-fp32");
+        let selected = RefCell::new(String::new());
+        rt.update(|s, _| {
+            *selected.borrow_mut() = s.config.default_model.clone();
+            // Restore the user's config on disk so tests don't mutate it.
+            s.config.default_model = previous.borrow().clone();
+            let _ = s.config.save_to(&PexConfig::config_path());
+        });
+        assert_eq!(*selected.borrow(), "kokoro-82m-fp32");
     }
 }

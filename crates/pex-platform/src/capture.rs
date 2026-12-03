@@ -202,16 +202,19 @@ pub async fn capture_selected_text() -> Result<Option<CapturedText>> {
     if app.as_ref().is_some_and(|a| a.is_terminal) {
         return Ok(None);
     }
-    let Some(original) = clipboard_read().await else {
-        return Ok(None);
-    };
+    let original = clipboard_read().await;
     if !send_copy_shortcut().await {
         return Ok(None);
     }
     sleep(Duration::from_millis(80)).await;
     let copied = clipboard_read().await;
-    let restored = clipboard_write(&original).await;
-    if let Some(text) = copied.filter(|s| !s.trim().is_empty() && s != &original) {
+    let restored = match &original {
+        Some(orig) => clipboard_write(orig).await,
+        None => true,
+    };
+    if let Some(text) =
+        copied.filter(|s| !s.trim().is_empty() && original.as_deref() != Some(s.as_str()))
+    {
         // A failed restore makes returning the capture unsafe: the clipboard changed.
         if restored {
             return Ok(Some(CapturedText {

@@ -64,3 +64,39 @@ pub async fn install_model(spec: &ModelSpec, models_root: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// Delete a downloaded model's files. Missing directories are a no-op.
+pub fn uninstall_model(spec: &ModelSpec, models_root: &Path) -> Result<()> {
+    let dir = spec.model_dir(models_root);
+    if !dir.exists() {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::find_model;
+
+    #[test]
+    fn uninstall_model_removes_the_model_directory() {
+        let root = std::env::temp_dir().join(format!("pex-uninstall-test-{}", std::process::id()));
+        let spec = find_model("kokoro-82m-int8").unwrap();
+        let dir = spec.model_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model_quantized.onnx"), b"stub").unwrap();
+        std::fs::create_dir_all(dir.join("voices")).unwrap();
+        std::fs::write(dir.join("voices/af_heart.bin"), b"stub").unwrap();
+        assert!(spec.is_installed(&root));
+
+        uninstall_model(&spec, &root).unwrap();
+        assert!(!spec.is_installed(&root));
+        assert!(!dir.exists());
+
+        // Deleting an already-removed model is harmless.
+        uninstall_model(&spec, &root).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

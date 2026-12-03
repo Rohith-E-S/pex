@@ -90,8 +90,14 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
         let pill_actions = pill.clone();
         std::thread::spawn(move || {
             while let Ok(req) = action_rx.recv() {
-                if let Err(err) = send_sync_request(&socket_for_actions, &req) {
-                    pill_actions.update(move |s, _| s.error = Some(err));
+                match send_sync_request(&socket_for_actions, &req) {
+                    Ok(DaemonResponse::Error { message }) => {
+                        pill_actions.update(move |s, _| s.error = Some(message));
+                    }
+                    Err(err) => {
+                        pill_actions.update(move |s, _| s.error = Some(err));
+                    }
+                    Ok(_) => {}
                 }
             }
         });
@@ -110,11 +116,27 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                             app_id,
                             coalesce: false,
                         };
-                        if let Err(err) = send_sync_request(&socket_for_read, &req) {
-                            pill_read.update(move |s, _| {
-                                s.loading_model = None;
-                                s.error = Some(err);
-                            });
+                        match send_sync_request(&socket_for_read, &req) {
+                            Ok(DaemonResponse::Error { message }) => {
+                                pill_read.update(move |s, _| {
+                                    s.loading_model = None;
+                                    s.error = Some(message);
+                                });
+                            }
+                            Err(err) => {
+                                pill_read.update(move |s, _| {
+                                    s.loading_model = None;
+                                    s.error = Some(err);
+                                });
+                            }
+                            Ok(DaemonResponse::Ok { .. }) => {
+                                pill_read.update(|s, _| {
+                                    if s.loading_model.as_deref() == Some("selection") {
+                                        s.loading_model = Some("model".into());
+                                    }
+                                });
+                            }
+                            Ok(_) => {}
                         }
                     }
                     Ok(None) => {
@@ -140,8 +162,14 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                     Ok(DaemonResponse::Status(status)) => {
                         pill_poll.update(move |s, _| {
                             s.status = status;
-                            s.error = None;
-                            if s.status.loaded_model.is_some() || s.status.model_state == "unloaded"
+                            if s.status.model_state == "loading"
+                                || s.status.playback_state.eq_ignore_ascii_case("playing")
+                            {
+                                s.error = None;
+                            }
+                            if s.status.loaded_model.is_some()
+                                || (s.loading_model.as_deref() != Some("selection")
+                                    && s.status.model_state == "unloaded")
                             {
                                 s.loading_model = None;
                             }

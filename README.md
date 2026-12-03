@@ -100,7 +100,7 @@ pex ui --studio                      # Reader · Rules · Voices · Models
 | `pex ui [--studio]` | Mini-player overlay or full Studio window |
 | `pex trigger <action>` | `read-selection`, `toggle`, `duck`, `stop`, `next`, `prev`, `unload` |
 | `pex status [--json]` | Model, playback, sentence, audio stream, RSS, idle countdown |
-| `pex models list\|pull\|setup-worker` | Catalog, native downloads, Python sidecar provisioning |
+| `pex models list\|pull\|remove\|setup-worker` | Catalog, native downloads and deletion, Python sidecar provisioning |
 | `pex voices list\|add\|remove` | Built-in voices and cloned profiles |
 | `pex rules init\|list\|test` | Pronunciation and per-app rules, with a dry-run preview |
 | `pex serve` | OpenAI-compatible HTTP API on `127.0.0.1:8765` |
@@ -123,7 +123,7 @@ The full desktop window, organized into four tabs:
 - **Reader** — load a file, URL, or pasted text; chapter list with word counts; play a chapter; capture the current selection; export M4B or WAV.
 - **Rules** — edit pronunciation and per-app behavior without touching TOML by hand.
 - **Voices** — audition curated voices, set the default, manage cloned profiles.
-- **Models** — hardware guard, install/default models, choose the idle-offload window, install the desktop launcher.
+- **Models** — hardware guard, install one default model, delete models you no longer need, choose the idle-offload window, install the desktop launcher.
 
 ### Reading pipeline
 
@@ -159,6 +159,7 @@ Pex classifies the machine into four tiers, then admits models against **live** 
 ```bash
 pex models list                     # exact catalog + install state
 pex models pull piper-en-us-lessac  # download a native ONNX model
+pex models remove piper-en-us-lessac # delete a downloaded model from disk
 pex models setup-worker f5-tts      # provision a uv sidecar (f5-tts | chatterbox | qwen3)
 ```
 
@@ -198,7 +199,7 @@ Point any MCP-capable agent at the stdio server:
 | Tool | Purpose |
 | --- | --- |
 | `speak` | Speak text — `mode`: `interrupt` (default), `enqueue`, or `coalesce` |
-| `speak_summary` | Short summary on the fast model, tagged with a source |
+| `speak_summary` | Short summary on the default model, tagged with a source |
 | `stop_speaking` | Stop playback immediately |
 | `duck_for_dictation` | Pause playback so a dictation tool can take over |
 | `get_status` | Daemon/model/playback state as JSON |
@@ -304,8 +305,7 @@ Return `null`/nothing to pass text through, a string to replace the text, or an 
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `default_short_model` | `kokoro-82m-int8` | Fast model for short text |
-| `default_long_model` | `kokoro-82m-fp16` | Model for long-form reading |
+| `default_model` | `kokoro-82m-int8` | The one model used for speech (legacy `default_short_model` / `default_long_model` keys are merged into this on load) |
 | `default_voice` | `af_heart` | Initial voice |
 | `default_speed` | `1.0` | Initial speed (0.5–3.0 at runtime) |
 | `short_text_char_limit` | `500` | Threshold for the short-model path |
@@ -324,8 +324,7 @@ Return `null`/nothing to pass text through, a string to replace the text, or an 
 <summary><b>Full default config.toml</b></summary>
 
 ```toml
-default_short_model = "kokoro-82m-int8"
-default_long_model = "kokoro-82m-fp16"
+default_model = "kokoro-82m-int8"
 default_voice = "af_heart"
 default_speed = 1.0
 short_text_char_limit = 500

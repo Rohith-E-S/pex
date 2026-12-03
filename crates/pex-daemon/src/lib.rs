@@ -10,7 +10,7 @@ use std::{
 use pex_audio::{AudioPlayer, AudioSegment, ExportChapter, export_chapters};
 use pex_core::{
     PexError, Result,
-    catalog::{EngineKind, RuntimeKind, find_model},
+    catalog::{EngineKind, RuntimeKind, find_model, installed_models},
     chunking::plan_chunks_and_bursts,
     config::PexConfig,
     hardware::{HardwareProfile, LoadFitDecision},
@@ -412,27 +412,33 @@ impl PexDaemon {
         resident_pages.saturating_mul(page_size as u64) / (1024 * 1024)
     }
 
-    async fn choose_model(&self, text: &str, explicit: Option<String>) -> String {
+    fn effective_config(&self) -> PexConfig {
+        if self.worker.test_synth || std::env::var("PEX_WORKER_TEST_SYNTH").as_deref() == Ok("1") {
+            self.config.clone()
+        } else {
+            PexConfig::load_or_default().unwrap_or_else(|_| self.config.clone())
+        }
+    }
+
+    async fn choose_model(&self, config: &PexConfig, explicit: Option<String>) -> String {
         if let Some(id) = explicit {
             return id;
         }
-        let preferred = if text.chars().count() <= self.config.short_text_char_limit {
-            &self.config.default_short_model
-        } else {
-            &self.config.default_long_model
-        };
-        if preferred == &self.config.default_long_model
-            && !self.worker.test_synth
-            && std::env::var("PEX_WORKER_TEST_SYNTH").as_deref() != Ok("1")
-            && find_model(preferred)
-                .is_some_and(|spec| !spec.is_installed(&PexConfig::models_dir()))
-            && find_model(&self.config.default_short_model)
-                .is_some_and(|spec| spec.is_installed(&PexConfig::models_dir()))
-        {
-            self.config.default_short_model.clone()
-        } else {
-            preferred.clone()
+        let preferred = config.default_model.clone();
+        let test_synth =
+            self.worker.test_synth || std::env::var("PEX_WORKER_TEST_SYNTH").as_deref() == Ok("1");
+        if test_synth {
+            return preferred;
         }
+        let models_root = PexConfig::models_dir();
+        let installed = find_model(&preferred).is_some_and(|spec| spec.is_installed(&models_root));
+        if installed {
+            return preferred;
+        }
+        installed_models(&models_root)
+            .first()
+            .map(|model| model.id.clone())
+            .unwrap_or(preferred)
     }
 
     async fn speak(
@@ -444,14 +450,15 @@ impl PexDaemon {
         app_id: Option<String>,
     ) -> Result<()> {
         self.cancel_speech().await;
+        let config = self.effective_config();
         let rules = RulesConfig::load_or_default().unwrap_or_default();
-        let prepared = prepare_speech(&text, app_id.as_deref(), &self.config.hygiene, &rules);
+        let prepared = prepare_speech(&text, app_id.as_deref(), &config.hygiene, &rules);
         let base_model = self
-            .choose_model(&prepared.cleaned_text, model_id.or(prepared.model_id))
+            .choose_model(&config, model_id.or(prepared.model_id))
             .await;
         let base_voice = voice
             .or(prepared.voice)
-            .unwrap_or_else(|| self.config.default_voice.clone());
+            .unwrap_or_else(|| config.default_voice.clone());
         let active_speed = *self.active_speed.lock().await;
         let base_speed = speed.or(prepared.speed).unwrap_or(active_speed);
         let hook = maybe_run_before_speak(
@@ -474,9 +481,10 @@ impl PexDaemon {
         let synthetic =
             self.worker.test_synth || std::env::var("PEX_WORKER_TEST_SYNTH").as_deref() == Ok("1");
         if !synthetic {
-            let spec = find_model(&model_id)
-                .ok_or_else(|| PexError::UnknownModel(model_id.clone()))?;
-            if spec.runtime == RuntimeKind::NativeOnnx && !spec.is_installed(&PexConfig::models_dir())
+            let spec =
+                find_model(&model_id).ok_or_else(|| PexError::UnknownModel(model_id.clone()))?;
+            if spec.runtime == RuntimeKind::NativeOnnx
+                && !spec.is_installed(&PexConfig::models_dir())
             {
                 return Err(PexError::ModelNotInstalled(format!(
                     "{model_id} (run `pex setup` or `pex models pull {model_id}`)"
@@ -485,9 +493,9 @@ impl PexDaemon {
         }
         let plan = plan_chunks_and_bursts(
             &cleaned,
-            self.config.chunk0_min_words,
-            self.config.burst_short_max_chars,
-            self.config.burst_long_window_chars,
+            config.chunk0_min_words,
+            config.burst_short_max_chars,
+            config.burst_long_window_chars,
         );
         if plan.windows.is_empty() {
             return Ok(());
@@ -659,22 +667,21 @@ impl PexDaemon {
         voice: Option<String>,
         speed: Option<f32>,
     ) -> Result<(u32, Vec<f32>)> {
+        let config = self.effective_config();
         let rules = RulesConfig::load_or_default().unwrap_or_default();
-        let prepared = prepare_speech(text, None, &self.config.hygiene, &rules);
+        let prepared = prepare_speech(text, None, &config.hygiene, &rules);
         let chosen_model = self
-            .choose_model(&prepared.cleaned_text, model_id.or(prepared.model_id))
+            .choose_model(&config, model_id.or(prepared.model_id))
             .await;
         let chosen_voice = voice
             .or(prepared.voice)
-            .unwrap_or_else(|| self.config.default_voice.clone());
-        let chosen_speed = speed
-            .or(prepared.speed)
-            .unwrap_or(self.config.default_speed);
+            .unwrap_or_else(|| config.default_voice.clone());
+        let chosen_speed = speed.or(prepared.speed).unwrap_or(config.default_speed);
         let plan = plan_chunks_and_bursts(
             &prepared.cleaned_text,
-            self.config.chunk0_min_words,
-            self.config.burst_short_max_chars,
-            self.config.burst_long_window_chars,
+            config.chunk0_min_words,
+            config.burst_short_max_chars,
+            config.burst_long_window_chars,
         );
         let mut samples = Vec::new();
         let mut sample_rate = 24_000;

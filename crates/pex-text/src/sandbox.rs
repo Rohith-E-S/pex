@@ -79,10 +79,8 @@ pub fn transpile_ts_config(source: &str) -> String {
         }
         js = next;
     }
-    let ret_re = regex::Regex::new(
-        r"(\))\s*:\s*[A-Za-z_$][\w$<>\[\]\s|]*(\{)",
-    )
-    .expect("valid return regex");
+    let ret_re =
+        regex::Regex::new(r"(\))\s*:\s*[A-Za-z_$][\w$<>\[\]\s|]*(\{)").expect("valid return regex");
     js = ret_re.replace_all(&js, "$1 $2").into_owned();
     js
 }
