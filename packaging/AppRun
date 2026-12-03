@@ -1,0 +1,18 @@
+#!/bin/sh
+# AppImage entry point: `Pex.AppImage` opens Studio, `Pex.AppImage speak "hi"`
+# forwards to the bundled `pex` CLI.
+set -e
+
+here="$(dirname "$(readlink -f "$0")")"
+
+export PATH="$here/usr/bin:$PATH"
+export PEX_WORKER_BIN="$here/usr/bin/pex-worker-native"
+if [ -d "$here/usr/lib" ]; then
+    export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
+if [ "$#" -eq 0 ]; then
+    set -- ui --studio
+fi
+
+exec "$here/usr/bin/pex" "$@"

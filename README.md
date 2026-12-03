@@ -16,7 +16,7 @@
   </p>
 </div>
 
-> **Status:** `0.1.0`, pre-1.0. Linux-first by design; on-disk formats and IPC may still move. The core TTS path works fully offline once a model is installed.
+> **Status:** `0.0.1`, pre-1.0. Linux-first by design; on-disk formats and IPC may still move. The core TTS path works fully offline once a model is installed.
 
 **Jump to:** [Quick start](#quick-start) · [Surfaces](#the-surfaces) · [Models](#models--hardware) · [Integrations](#integrations) · [Rules & hooks](#rules--hooks) · [Configuration](#configuration) · [Architecture](#architecture) · [Development](#development) · [Troubleshooting](#troubleshooting)
 

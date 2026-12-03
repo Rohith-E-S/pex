@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Pex Studio
+GenericName=Text to Speech
+Comment=Local-first text-to-speech reader
+Exec=pex ui --studio
+TryExec=pex
+Icon=pex
+Terminal=false
+Categories=AudioVideo;Utility;
+Keywords=tts;speech;read;aloud;voice;
