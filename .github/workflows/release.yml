@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version
+        id: next
+        run: echo "version=$(bash scripts/next-version.sh)" >>"$GITHUB_OUTPUT"
+
+      - name: Show version
+        run: echo "releasing v${{ steps.next.outputs.version }}"
+
+  build:
+    needs: version
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libasound2-dev \
+            libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev \
+            libgl-dev libegl-dev \
+            libudev-dev zlib1g-dev \
+            file patchelf
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: appimage-${{ matrix.arch }}
+
+      - name: Stamp version
+        run: |
+          sed -i -E 's/^version = "[0-9]+\.[0-9]+\.[0-9]+"$/version = "${{ needs.version.outputs.version }}"/' Cargo.toml
+          grep -n '^version = ' Cargo.toml
+
+      - name: Build
+        run: cargo build --release --workspace
+
+      - name: Build AppImage
+        run: bash scripts/build-appimage.sh "${{ needs.version.outputs.version }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage-${{ matrix.arch }}
+          path: dist/Pex-*.AppImage*
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum *.AppImage >SHA256SUMS
+
+      - name: Publish release
+        run: |
+          gh release create "v${{ needs.version.outputs.version }}" dist/Pex-*.AppImage dist/SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "Pex ${{ needs.version.outputs.version }}" \
+            --generate-notes

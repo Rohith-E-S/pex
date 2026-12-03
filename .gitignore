@@ -1,5 +1,6 @@
 /target
 Cargo.lock
+/dist
 *.wav
 *.mp3
 *.m4b

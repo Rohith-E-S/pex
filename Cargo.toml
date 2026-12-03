@@ -30,7 +30,7 @@ accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7c
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 license = "MIT"
 
