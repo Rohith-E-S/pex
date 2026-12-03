@@ -191,7 +191,10 @@ pub fn phonemize_english_ipa(text: &str, kokoro_mode: bool) -> String {
                 if !out.ends_with(' ') && !out.is_empty() {
                     out.push(' ');
                 }
-            } else if matches!(ch, '.' | ',' | '!' | '?' | ':' | ';' | '—' | '…' | '(' | ')') {
+            } else if matches!(
+                ch,
+                '.' | ',' | '!' | '?' | ':' | ';' | '—' | '…' | '(' | ')'
+            ) {
                 out.push(ch);
             } else if ch == '-' {
                 out.push(' ');
@@ -222,9 +225,26 @@ fn number_words(raw: &str) -> Vec<String> {
 
 fn push_under_million(n: u32, out: &mut Vec<String>) {
     const ONES: [&str; 20] = [
-        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
-        "eighteen", "nineteen",
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
     ];
     const TENS: [&str; 10] = [
         "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
@@ -365,10 +385,7 @@ fn g2p_word(word: &str) -> String {
         let next2 = chars.get(i + 2).copied();
 
         if let Some((sym, advance)) = match (c, next) {
-            ('t', Some('h')) => Some((
-                if i == 0 && len <= 4 { "ð" } else { "θ" },
-                2,
-            )),
+            ('t', Some('h')) => Some((if i == 0 && len <= 4 { "ð" } else { "θ" }, 2)),
             ('s', Some('h')) => Some(("ʃ", 2)),
             ('c', Some('h')) => Some(("ʧ", 2)),
             ('p', Some('h')) => Some(("f", 2)),
@@ -400,16 +417,60 @@ fn g2p_word(word: &str) -> String {
 
         let long_vowel = silent_e && i + 2 == len - 1 && is_vowel(c);
         let sym = match c {
-            'a' => if long_vowel { "A" } else { "æ" },
-            'e' => if long_vowel { "iː" } else { "ɛ" },
-            'i' => if long_vowel { "I" } else { "ɪ" },
-            'o' => if long_vowel { "O" } else if next == Some('l') { "ɔ" } else { "ɑ" },
-            'u' => if long_vowel { "juː" } else { "ʌ" },
+            'a' => {
+                if long_vowel {
+                    "A"
+                } else {
+                    "æ"
+                }
+            }
+            'e' => {
+                if long_vowel {
+                    "iː"
+                } else {
+                    "ɛ"
+                }
+            }
+            'i' => {
+                if long_vowel {
+                    "I"
+                } else {
+                    "ɪ"
+                }
+            }
+            'o' => {
+                if long_vowel {
+                    "O"
+                } else if next == Some('l') {
+                    "ɔ"
+                } else {
+                    "ɑ"
+                }
+            }
+            'u' => {
+                if long_vowel {
+                    "juː"
+                } else {
+                    "ʌ"
+                }
+            }
             'b' => "b",
-            'c' => if matches!(next, Some('e' | 'i' | 'y')) { "s" } else { "k" },
+            'c' => {
+                if matches!(next, Some('e' | 'i' | 'y')) {
+                    "s"
+                } else {
+                    "k"
+                }
+            }
             'd' => "d",
             'f' => "f",
-            'g' => if matches!(next, Some('e' | 'i' | 'y')) && next2.is_some() { "ʤ" } else { "ɡ" },
+            'g' => {
+                if matches!(next, Some('e' | 'i' | 'y')) && next2.is_some() {
+                    "ʤ"
+                } else {
+                    "ɡ"
+                }
+            }
             'h' => "h",
             'j' => "ʤ",
             'k' => "k",
@@ -419,12 +480,24 @@ fn g2p_word(word: &str) -> String {
             'p' => "p",
             'q' => "k",
             'r' => "ɹ",
-            's' => if i + 1 == len && i > 0 && is_vowel(chars[i - 1]) { "z" } else { "s" },
+            's' => {
+                if i + 1 == len && i > 0 && is_vowel(chars[i - 1]) {
+                    "z"
+                } else {
+                    "s"
+                }
+            }
             't' => "t",
             'v' => "v",
             'w' => "w",
             'x' => "ks",
-            'y' => if i == 0 { "j" } else { "i" },
+            'y' => {
+                if i == 0 {
+                    "j"
+                } else {
+                    "i"
+                }
+            }
             'z' => "z",
             '\'' => "",
             _ => "",

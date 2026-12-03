@@ -178,8 +178,7 @@ pub fn install_model(state: &mut StudioState, id: &str) {
 }
 
 pub fn set_default_model(state: &mut StudioState, id: &str) {
-    state.config.default_short_model = id.to_string();
-    state.config.default_long_model = id.to_string();
+    state.config.default_model = id.to_string();
     state.message = match state.config.save_to(&PexConfig::config_path()) {
         Ok(()) => format!("Default model set to {id}"),
         Err(error) => format!("Could not save default model: {error}"),
@@ -242,47 +241,26 @@ pub fn offload_60(s: &mut StudioState, _: &mut rune::Tx) {
 pub fn offload_120(s: &mut StudioState, _: &mut rune::Tx) {
     set_idle_offload(s, 120);
 }
-pub fn install_id(s: &mut StudioState, id: &str) {
-    install_model(s, id);
+/// Ask for confirmation before deleting a downloaded model.
+pub fn confirm_remove(state: &mut StudioState, id: &str) {
+    state.confirm_remove = Some(id.to_string());
+    state.message = format!("Delete {id} from disk? Click Confirm delete.");
 }
-pub fn default_id(s: &mut StudioState, id: &str) {
-    set_default_model(s, id);
+
+pub fn cancel_remove(state: &mut StudioState, _: &mut rune::Tx) {
+    state.confirm_remove = None;
+    state.message = "Delete cancelled".into();
 }
-pub fn install_kokoro_int8(s: &mut StudioState, _: &mut rune::Tx) {
-    install_id(s, "kokoro-82m-int8");
-}
-pub fn install_kokoro_fp16(s: &mut StudioState, _: &mut rune::Tx) {
-    install_id(s, "kokoro-82m-fp16");
-}
-pub fn install_piper(s: &mut StudioState, _: &mut rune::Tx) {
-    install_id(s, "piper-en-us-lessac");
-}
-pub fn install_f5(s: &mut StudioState, _: &mut rune::Tx) {
-    install_id(s, "f5-tts-fp16");
-}
-pub fn install_chatterbox(s: &mut StudioState, _: &mut rune::Tx) {
-    install_id(s, "chatterbox-turbo");
-}
-pub fn install_qwen(s: &mut StudioState, _: &mut rune::Tx) {
-    install_id(s, "qwen3-tts-0.6b");
-}
-pub fn default_kokoro_int8(s: &mut StudioState, _: &mut rune::Tx) {
-    default_id(s, "kokoro-82m-int8");
-}
-pub fn default_kokoro_fp16(s: &mut StudioState, _: &mut rune::Tx) {
-    default_id(s, "kokoro-82m-fp16");
-}
-pub fn default_piper(s: &mut StudioState, _: &mut rune::Tx) {
-    default_id(s, "piper-en-us-lessac");
-}
-pub fn default_f5(s: &mut StudioState, _: &mut rune::Tx) {
-    default_id(s, "f5-tts-fp16");
-}
-pub fn default_chatterbox(s: &mut StudioState, _: &mut rune::Tx) {
-    default_id(s, "chatterbox-turbo");
-}
-pub fn default_qwen(s: &mut StudioState, _: &mut rune::Tx) {
-    default_id(s, "qwen3-tts-0.6b");
+
+/// Delete a downloaded model after the user confirms.
+pub fn remove_model(state: &mut StudioState, id: &str) {
+    if let Some(tx) = &state.job_tx {
+        state.confirm_remove = None;
+        let _ = tx.send(StudioJob::Uninstall(id.to_string()));
+        state.message = format!("Removing {id}...");
+    } else {
+        state.message = "Delete is unavailable in this window".into();
+    }
 }
 
 // -------------------------------------------------------------- settings

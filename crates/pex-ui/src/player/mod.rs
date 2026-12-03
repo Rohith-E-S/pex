@@ -64,14 +64,18 @@ fn chip_button(
     accent: bool,
     on_click: fn(&mut UiState, &mut Tx),
 ) -> El {
-    let st = stitch_theme();
     let (bg, border_color, fg, radius) = if accent {
-        (st.green_tint, st.green_border, st.green, 9999.0)
+        (
+            hex(0xffffff, 0.94),
+            hex(0xffffff, 1.0),
+            hex(0x000000, 1.0),
+            9999.0,
+        )
     } else {
         (
-            hex(0xffffff, 0.04),
-            st.border_subtle,
-            hex(0xe5e2e1, 0.92),
+            hex(0xffffff, 0.08),
+            hex(0xffffff, 0.16),
+            hex(0xffffff, 0.92),
             8.0,
         )
     };
@@ -163,23 +167,22 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         .w_full()
         .center_y()
         .gap(10.0)
-        .child(
-            el().w(8.0)
-                .h(8.0)
-                .radius(9999.0)
-                .fill(if s.error.is_some() {
-                    hex(0xffb4ab, 1.0)
-                } else {
-                    st.green
-                }),
-        )
+        .child({
+            let dot = el().w(8.0).h(8.0).radius(9999.0);
+            if s.error.is_some() {
+                dot.fill(hex(0x000000, 0.0))
+                    .border(1.5, hex(0xffffff, 0.85))
+            } else {
+                dot.fill(hex(0xffffff, 1.0))
+            }
+        })
         .child(
             text(state_label)
                 .key("state-label")
                 .grow(1.0)
                 .truncate()
                 .font(TextStyle::new(14.0, 600.0))
-                .color(st.text),
+                .color(hex(0xffffff, 0.96)),
         )
         .child(
             el().key("close")
@@ -190,7 +193,7 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
                 .h(24.0)
                 .radius(9999.0)
                 .center()
-                .fill(hex(0xffffff, 0.04))
+                .fill(hex(0xffffff, 0.08))
                 .on_press_tx(|s: &mut UiState, tx: &mut Tx| {
                     if let Some(quit_tx) = &s.quit_tx {
                         let _ = quit_tx.send(());
@@ -200,7 +203,7 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
                 .child(
                     text("×")
                         .font(TextStyle::new(14.0, 500.0))
-                        .color(st.text_muted),
+                        .color(hex(0xffffff, 0.72)),
                 ),
         );
 
@@ -214,7 +217,7 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
                 .grow(1.0)
                 .truncate()
                 .font(TextStyle::new(12.0, 400.0))
-                .color(hex(0xbccbb7, 0.72)),
+                .color(hex(0xffffff, 0.62)),
         )
         .child(chip_button("read-sel", "Read", true, |s, _| {
             s.error = None;

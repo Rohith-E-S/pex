@@ -13,7 +13,7 @@ pub fn studio_btn_styled(
     border_color: Color,
     fg: Color,
     radius: f32,
-    on_click: fn(&mut StudioState, &mut Tx),
+    on_click: impl Fn(&mut StudioState, &mut Tx) + 'static,
 ) -> El {
     el().key(key)
         .role("button")
@@ -32,7 +32,7 @@ pub fn studio_button(
     key: &str,
     label_txt: &str,
     active: bool,
-    on_click: fn(&mut StudioState, &mut Tx),
+    on_click: impl Fn(&mut StudioState, &mut Tx) + 'static,
 ) -> El {
     let st = stitch_theme();
     if active {
@@ -55,7 +55,7 @@ pub fn studio_button(
 pub fn studio_green_button(
     key: &str,
     label_txt: &str,
-    on_click: fn(&mut StudioState, &mut Tx),
+    on_click: impl Fn(&mut StudioState, &mut Tx) + 'static,
 ) -> El {
     let st = stitch_theme();
     studio_btn_styled(
@@ -72,7 +72,7 @@ pub fn studio_green_button(
 pub fn studio_white_button(
     key: &str,
     label_txt: &str,
-    on_click: fn(&mut StudioState, &mut Tx),
+    on_click: impl Fn(&mut StudioState, &mut Tx) + 'static,
 ) -> El {
     let st = stitch_theme();
     studio_btn_styled(
@@ -90,7 +90,7 @@ pub fn studio_tab_button(
     key: &str,
     label_txt: &str,
     active: bool,
-    on_click: fn(&mut StudioState, &mut Tx),
+    on_click: impl Fn(&mut StudioState, &mut Tx) + 'static,
 ) -> El {
     let st = stitch_theme();
     if active {
@@ -114,6 +114,23 @@ pub fn studio_tab_button(
             on_click,
         )
     }
+}
+
+pub fn studio_danger_button(
+    key: &str,
+    label_txt: &str,
+    on_click: impl Fn(&mut StudioState, &mut Tx) + 'static,
+) -> El {
+    let st = stitch_theme();
+    studio_btn_styled(
+        key,
+        label_txt,
+        st.danger_tint,
+        st.danger_border,
+        st.danger,
+        9999.0,
+        on_click,
+    )
 }
 
 pub fn studio_card(st: &StitchTheme) -> El {

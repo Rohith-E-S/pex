@@ -119,9 +119,7 @@ impl McpServer {
                         .get("model_id")
                         .and_then(Value::as_str)
                         .map(str::to_owned)
-                        .or_else(|| {
-                            (name == "speak_summary").then(|| cfg.default_short_model.clone())
-                        }),
+                        .or_else(|| (name == "speak_summary").then(|| cfg.default_model.clone())),
                     voice: args.get("voice").and_then(Value::as_str).map(str::to_owned),
                     speed: args.get("speed").and_then(Value::as_f64).map(|n| n as f32),
                     app_id: (name == "speak_summary")

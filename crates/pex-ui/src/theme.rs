@@ -27,6 +27,9 @@ pub struct StitchTheme {
     pub btn_bg: Color,
     pub white_pill: Color,
     pub dark_text: Color,
+    pub danger: Color,
+    pub danger_tint: Color,
+    pub danger_border: Color,
 }
 
 pub fn stitch_theme() -> StitchTheme {
@@ -34,9 +37,9 @@ pub fn stitch_theme() -> StitchTheme {
         bg: hex(0x131313, 1.0),
         card: hex(0x1a1a1a, 1.0),
         card_nested: hex(0x202020, 1.0),
-        overlay_bg: hex(0x161618, 0.98),
+        overlay_bg: hex(0x000000, 0.68),
         border: hex(0x2c2c2e, 1.0),
-        border_subtle: hex(0xffffff, 0.08),
+        border_subtle: hex(0xffffff, 0.16),
         text: hex(0xe5e2e1, 1.0),
         text_muted: hex(0x9a9a9e, 1.0),
         green: hex(0x55ee71, 1.0),
@@ -48,5 +51,8 @@ pub fn stitch_theme() -> StitchTheme {
         btn_bg: hex(0x262628, 1.0),
         white_pill: hex(0xe5e2e1, 1.0),
         dark_text: hex(0x0d140e, 1.0),
+        danger: hex(0xff6b6b, 1.0),
+        danger_tint: hex(0xff6b6b, 0.12),
+        danger_border: hex(0xff6b6b, 0.35),
     }
 }
