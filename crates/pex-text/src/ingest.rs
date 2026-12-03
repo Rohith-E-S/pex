@@ -41,7 +41,7 @@ pub fn extract_html_text(html: &str) -> (Option<String>, String) {
         .map(collapse_whitespace)
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n\n");
     (title, text)
 }
 

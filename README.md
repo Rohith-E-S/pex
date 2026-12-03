@@ -30,7 +30,7 @@
 | **Idle means idle** | Models are leased while synthesizing and unloaded after 60 seconds idle. The audio device is released too, so Pex does not hold your speakers hostage. |
 | **Built for real reading** | Chapters, bookmarks, Markdown/HTML cleanup, pronunciation rules, per-app voices and speeds — not just a text box. |
 | **Every surface you need** | A floating mini-player, a full Studio window, a scriptable CLI, MCP tools for coding agents, an OpenAI-compatible endpoint, and MPRIS2 media-key support. |
-| **Fast first word** | The first sentence is split at a clause boundary and synthesized first, while the rest of the paragraph is prepared behind it. |
+| **Natural paragraph flow** | Each paragraph is synthesized as a unit, keeping sentence context together for smoother prosody. |
 
 ---
 
@@ -99,7 +99,7 @@ pex ui --studio                      # Reader · Rules · Voices · Models
 | `pex synth --input <PATH\|URL> --output <FILE>` | Offline render to `.wav`, `.mp3`, or chaptered `.m4b` |
 | `pex ui [--studio]` | Mini-player overlay or full Studio window |
 | `pex trigger <action>` | `read-selection`, `toggle`, `duck`, `stop`, `next`, `prev`, `unload` |
-| `pex status [--json]` | Model, playback, sentence, audio stream, RSS, idle countdown |
+| `pex status [--json]` | Model, playback, paragraph, audio stream, RSS, idle countdown |
 | `pex models list\|pull\|remove\|setup-worker` | Catalog, native downloads and deletion, Python sidecar provisioning |
 | `pex voices list\|add\|remove` | Built-in voices and cloned profiles |
 | `pex rules init\|list\|test` | Pronunciation and per-app rules, with a dry-run preview |
@@ -114,7 +114,7 @@ pex ui --studio                      # Reader · Rules · Voices · Models
 
 ### Mini-player
 
-A 560 × 108 always-available overlay along the bottom edge: current sentence, pause/resume, previous/next, speed, read-selection, and a jump into Studio. It reuses the running UI instead of stacking duplicates.
+A 560 × 108 always-available overlay along the bottom edge: current paragraph, pause/resume, previous/next, speed, read-selection, and a jump into Studio. It reuses the running UI instead of stacking duplicates.
 
 ### Pex Studio
 
@@ -129,7 +129,7 @@ The full desktop window, organized into four tabs:
 
 Documents become ordered chapters, and each chapter is cleaned before it reaches the synthesizer:
 
-`Markdown · plain text · HTML · URL · EPUB spine · PDF` → chapter split → Markdown/URL hygiene → pronunciation rules → per-app overrides → sandboxed `onBeforeSpeak` hook → sentence chunks.
+`Markdown · plain text · HTML · URL · EPUB spine · PDF` → chapter split → Markdown/URL hygiene → pronunciation rules → per-app overrides → sandboxed `onBeforeSpeak` hook → paragraph chunks.
 
 `--resume` stores chapter bookmarks per source, so a 40-hour book picks up where you left it.
 
@@ -314,7 +314,6 @@ Return `null`/nothing to pass text through, a string to replace the text, or an 
 | `unified_memory_floor_mb` | `2560` | Headroom kept free on unified-memory systems |
 | `burst_short_max_chars` | `1800` | Text this short is synthesized in one burst |
 | `burst_long_window_chars` | `4500` | Window size for long-form synthesis |
-| `chunk0_min_words` | `18` | Target length of the first clause chunk |
 | `max_cpu_threads` | *(unset)* | Worker thread override; otherwise cores minus two |
 | `hygiene.strip_markdown` | `true` | Remove Markdown syntax before speaking |
 | `hygiene.collapse_urls` | `true` | Read URLs as “link to host” |
@@ -333,7 +332,6 @@ audio_drop_secs = 5
 unified_memory_floor_mb = 2560
 burst_short_max_chars = 1800
 burst_long_window_chars = 4500
-chunk0_min_words = 18
 # max_cpu_threads = 6
 
 [hygiene]
@@ -420,7 +418,7 @@ flowchart LR
 - **One owner for audio.** The daemon owns playback and model processes; CLI, UI, MCP, and HTTP are stateless clients.
 - **Length-prefixed worker protocol.** A 4-byte little-endian length + JSON header describes each message; PCM travels as a raw `f32` frame, so audio never gets base64-encoded or copied through text.
 - **Admission, not hope.** Before loading, Pex re-reads live `MemAvailable`, accounts for a unified-memory floor, and can fall back to CPU or refuse rather than swap-thrash your desktop.
-- **Chunk once, play smoothly.** Clause-0 for a fast start, sentence chunks for navigation, and one of two burst strategies: one-shot for short text, windowed for long-form.
+- **Keep paragraph context.** Each paragraph is synthesized as one utterance and is the unit for previous/next navigation. Short text plays in one burst; long text uses adaptive windows.
 - **Hooks are guests.** User JavaScript never gets the worker, the filesystem, or unbounded time.
 - **Export is a pipeline.** WAV is written directly; MP3 and M4B go through ffmpeg with FFMETADATA1 chapter markers.
 

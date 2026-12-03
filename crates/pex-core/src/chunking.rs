@@ -1,13 +1,11 @@
 use crate::config::CodeBlockMode;
 use crate::config::HygieneConfig;
 use serde::{Deserialize, Serialize};
-use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeechChunk {
     pub index: usize,
-    pub sentence_index: usize,
-    pub is_clause0: bool,
+    pub paragraph_index: usize,
     pub text: String,
 }
 
@@ -33,6 +31,12 @@ pub fn apply_default_hygiene(input: &str, cfg: &HygieneConfig) -> String {
 
     for line in input.lines() {
         let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("```") {
             if !in_code_fence {
                 in_code_fence = true;
@@ -150,60 +154,35 @@ fn collapse_urls(line: &str) -> String {
         .join(" ")
 }
 
-/// Splits text into Clause-0 (for sub-200ms TTFA) plus full-sentence Chunks 1+, then groups into adaptive bursts.
+/// Keeps paragraphs intact for synthesis, then groups them into adaptive bursts.
 pub fn plan_chunks_and_bursts(
     cleaned_text: &str,
-    chunk0_min_words: usize,
     short_max_chars: usize,
     long_window_chars: usize,
 ) -> BurstPlan {
-    let sentences: Vec<String> = cleaned_text
-        .unicode_sentences()
-        .map(|s| s.trim().to_string())
+    let paragraphs: Vec<String> = cleaned_text
+        .split("\n\n")
+        .map(str::trim)
+        .map(str::to_string)
         .filter(|s| !s.is_empty())
         .collect();
 
-    if sentences.is_empty() {
+    if paragraphs.is_empty() {
         return BurstPlan {
             strategy: BurstStrategy::SingleBurst,
             windows: vec![],
         };
     }
 
-    let mut chunks = Vec::new();
-    let first = &sentences[0];
-    if let Some((clause0, rest)) = split_first_clause(first, chunk0_min_words) {
-        chunks.push(SpeechChunk {
-            index: 0,
-            sentence_index: 0,
-            is_clause0: true,
-            text: clause0,
-        });
-        if !rest.is_empty() {
-            chunks.push(SpeechChunk {
-                index: 1,
-                sentence_index: 0,
-                is_clause0: false,
-                text: rest,
-            });
-        }
-    } else {
-        chunks.push(SpeechChunk {
-            index: 0,
-            sentence_index: 0,
-            is_clause0: false,
-            text: first.clone(),
-        });
-    }
-
-    for (sent_idx, sent) in sentences.iter().enumerate().skip(1) {
-        chunks.push(SpeechChunk {
-            index: chunks.len(),
-            sentence_index: sent_idx,
-            is_clause0: false,
-            text: sent.clone(),
-        });
-    }
+    let chunks: Vec<SpeechChunk> = paragraphs
+        .into_iter()
+        .enumerate()
+        .map(|(paragraph_index, text)| SpeechChunk {
+            index: paragraph_index,
+            paragraph_index,
+            text,
+        })
+        .collect();
 
     let total_chars: usize = chunks.iter().map(|c| c.text.len()).sum();
     if total_chars <= short_max_chars {
@@ -238,30 +217,6 @@ pub fn plan_chunks_and_bursts(
     }
 }
 
-fn split_first_clause(sentence: &str, min_words: usize) -> Option<(String, String)> {
-    let mut word_count = 0usize;
-    let mut in_word = false;
-
-    for (byte_idx, ch) in sentence.char_indices() {
-        if ch.is_whitespace() {
-            in_word = false;
-        } else if !in_word {
-            in_word = true;
-            word_count += 1;
-        }
-
-        if word_count >= min_words && matches!(ch, ',' | ':' | ';' | '—') {
-            let split_at = byte_idx + ch.len_utf8();
-            let head = sentence[..split_at].trim().to_string();
-            let tail = sentence[split_at..].trim().to_string();
-            if !tail.is_empty() {
-                return Some((head, tail));
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,21 +233,18 @@ mod tests {
     }
 
     #[test]
-    fn clause0_splits_long_opening_sentence_for_low_ttfa() {
-        let txt = "When building local voice pipelines on Linux, choosing strict idle offloading keeps memory free. Second sentence stays intact.";
-        let plan = plan_chunks_and_bursts(txt, 5, 1800, 4500);
+    fn keeps_all_sentences_in_their_paragraph() {
+        let txt = "When building local voice pipelines on Linux, choosing strict idle offloading keeps memory free. Second sentence stays intact.\n\nA new paragraph follows.";
+        let plan = plan_chunks_and_bursts(txt, 1800, 4500);
         assert_eq!(plan.strategy, BurstStrategy::SingleBurst);
         let chunks = &plan.windows[0];
-        assert!(chunks[0].is_clause0);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].paragraph_index, 0);
         assert_eq!(
             chunks[0].text,
-            "When building local voice pipelines on Linux,"
+            "When building local voice pipelines on Linux, choosing strict idle offloading keeps memory free. Second sentence stays intact."
         );
-        assert_eq!(
-            chunks[1].text,
-            "choosing strict idle offloading keeps memory free."
-        );
-        assert_eq!(chunks[2].text, "Second sentence stays intact.");
-        assert_eq!(chunks[2].sentence_index, 1);
+        assert_eq!(chunks[1].paragraph_index, 1);
+        assert_eq!(chunks[1].text, "A new paragraph follows.");
     }
 }
