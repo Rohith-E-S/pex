@@ -1,0 +1,544 @@
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+mod g2p;
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+mod tokenizer;
+
+use pex_core::ipc::{
+    WorkerRequest, WorkerResponse, f32_slice_to_le_bytes, read_json_frame, write_json_frame,
+    write_raw_frame,
+};
+use std::io;
+#[cfg(feature = "onnx")]
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncWrite, AsyncWriteExt, stdin, stdout};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    Kokoro,
+    Piper,
+}
+
+#[derive(Debug)]
+enum Backend {
+    Test,
+    #[cfg(feature = "onnx")]
+    Onnx(OnnxBackend),
+}
+
+#[derive(Debug)]
+struct LoadedModel {
+    id: String,
+    #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+    engine: Engine,
+    sample_rate: u32,
+    backend: Backend,
+}
+
+#[cfg(feature = "onnx")]
+#[derive(Debug)]
+struct OnnxBackend {
+    _environment: ort::environment::Environment,
+    session: ort::session::Session,
+    voice_path: Option<PathBuf>,
+    piper_config: Option<serde_json::Value>,
+    g2p: g2p::G2pBridge,
+}
+
+fn engine_for_id(model_id: &str) -> Result<Engine, String> {
+    if model_id.starts_with("kokoro-") {
+        Ok(Engine::Kokoro)
+    } else if model_id.starts_with("piper-") {
+        Ok(Engine::Piper)
+    } else {
+        Err(format!(
+            "Unsupported native model id '{model_id}'; expected kokoro-* or piper-*"
+        ))
+    }
+}
+
+fn sample_rate(engine: Engine) -> u32 {
+    match engine {
+        Engine::Kokoro => 24_000,
+        Engine::Piper => 22_050,
+    }
+}
+
+fn test_mode(model_dir: &str) -> bool {
+    model_dir == "__test__"
+        || std::env::var("PEX_WORKER_TEST_SYNTH").is_ok_and(|value| value == "1")
+}
+
+fn load_model(
+    model_id: String,
+    model_dir: String,
+    use_gpu: bool,
+    threads: usize,
+) -> Result<LoadedModel, String> {
+    let engine = engine_for_id(&model_id)?;
+    let rate = sample_rate(engine);
+    if test_mode(&model_dir) {
+        return Ok(LoadedModel {
+            id: model_id,
+            engine,
+            sample_rate: rate,
+            backend: Backend::Test,
+        });
+    }
+    #[cfg(feature = "onnx")]
+    {
+        let backend = load_onnx(engine, Path::new(&model_dir), use_gpu, threads)?;
+        return Ok(LoadedModel {
+            id: model_id,
+            engine,
+            sample_rate: rate,
+            backend: Backend::Onnx(backend),
+        });
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        let _ = (use_gpu, threads);
+        Err(format!(
+            "Model '{model_id}' requires the worker's 'onnx' feature; rebuild with --features onnx"
+        ))
+    }
+}
+
+#[cfg(feature = "onnx")]
+fn load_onnx(
+    engine: Engine,
+    dir: &Path,
+    use_gpu: bool,
+    threads: usize,
+) -> Result<OnnxBackend, String> {
+    use ort::session::Session;
+    if !dir.is_dir() {
+        return Err(format!("Model directory does not exist: {}", dir.display()));
+    }
+    let pending_g2p = g2p::G2pBridge::start_spawning();
+    let (model_path, voice_path, piper_config) = match engine {
+        Engine::Kokoro => {
+            let candidates = [
+                dir.join("model.onnx"),
+                dir.join("model_fp16.onnx"),
+                dir.join("model_quantized.onnx"),
+            ];
+            let model = candidates.iter().find(|p| p.is_file()).cloned().ok_or_else(|| format!("Kokoro model missing: expected model.onnx, model_fp16.onnx, or model_quantized.onnx in {}", dir.display()))?;
+            let voice = [dir.join("voices/af_heart.bin"), dir.join("af_heart.bin")]
+                .into_iter()
+                .find(|p| p.is_file())
+                .ok_or_else(|| {
+                    format!(
+                        "Kokoro voice file missing: expected voices/af_heart.bin in {}",
+                        dir.display()
+                    )
+                })?;
+            (model, Some(voice), None)
+        }
+        Engine::Piper => {
+            let model = std::fs::read_dir(dir)
+                .map_err(|e| format!("Cannot read model directory {}: {e}", dir.display()))?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|e| e == "onnx"))
+                .ok_or_else(|| {
+                    format!("Piper model missing: expected *.onnx in {}", dir.display())
+                })?;
+            let config_path = PathBuf::from(format!("{}.json", model.display()));
+            if !config_path.is_file() {
+                return Err(format!(
+                    "Piper config missing: expected {}",
+                    config_path.display()
+                ));
+            }
+            let data = std::fs::read(&config_path)
+                .map_err(|e| format!("Cannot read {}: {e}", config_path.display()))?;
+            let config = serde_json::from_slice(&data)
+                .map_err(|e| format!("Invalid Piper config {}: {e}", config_path.display()))?;
+            (model, None, Some(config))
+        }
+    };
+    let environment = ort::init()
+        .build()
+        .map_err(|e| format!("Cannot create ONNX environment: {e}"))?;
+    let mut builder =
+        Session::builder(&environment).map_err(|e| format!("Cannot create ONNX session: {e}"))?;
+    builder = builder
+        .with_intra_threads(threads.max(1))
+        .map_err(|e| format!("Cannot set ONNX thread count: {e}"))?;
+    if use_gpu {
+        tracing::warn!(
+            "GPU requested; using the ONNX Runtime default execution providers available in this build"
+        );
+    }
+    let session = builder
+        .commit_from_file(&model_path)
+        .map_err(|e| format!("Cannot load ONNX model {}: {e}", model_path.display()))?;
+    Ok(OnnxBackend {
+        _environment: environment,
+        session,
+        voice_path,
+        piper_config,
+        g2p: g2p::G2pBridge::finish_spawning(pending_g2p),
+    })
+}
+
+fn synthesize_test(model: &LoadedModel, text: &str, speed: f32, voice: &str) -> Vec<f32> {
+    let speed = if speed.is_finite() && speed > 0.0 {
+        speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let duration = (text.chars().count().max(1) as f32 * 0.075 / speed).max(0.04);
+    let count = (duration * model.sample_rate as f32) as usize;
+    let seed = text.bytes().chain(voice.bytes()).fold(0u32, |acc, byte| {
+        acc.wrapping_mul(31).wrapping_add(byte as u32)
+    });
+    let frequency = 170.0 + (seed % 90) as f32;
+    (0..count)
+        .map(|i| {
+            let t = i as f32 / model.sample_rate as f32;
+            let envelope = (1.0 - (i as f32 / count.max(1) as f32)).min(1.0);
+            (std::f32::consts::TAU * frequency * t).sin() * 0.15 * envelope
+        })
+        .collect()
+}
+
+#[cfg(feature = "onnx")]
+fn resolve_kokoro_voice_path(default_voice: &Path, voice: &str) -> PathBuf {
+    let trimmed = voice.trim();
+    if !trimmed.is_empty() && !trimmed.contains('/') && !trimmed.contains('\\') {
+        if let Some(parent) = default_voice.parent() {
+            let candidate = parent.join(format!("{trimmed}.bin"));
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    default_voice.to_path_buf()
+}
+
+#[cfg(feature = "onnx")]
+fn synthesize_onnx(
+    model: &mut LoadedModel,
+    text: &str,
+    voice: &str,
+    speed: f32,
+) -> Result<Vec<f32>, String> {
+    use ort::{inputs, value::Tensor};
+    let Backend::Onnx(backend) = &mut model.backend else {
+        unreachable!()
+    };
+    let speed = if speed.is_finite() && speed > 0.0 {
+        speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let ipa = backend
+        .g2p
+        .phonemize(model.engine == Engine::Kokoro, voice, text);
+    let tokens = match model.engine {
+        Engine::Kokoro => tokenizer::kokoro_ids_from_phonemes(&ipa),
+        Engine::Piper => tokenizer::piper_ids_from_phonemes(&ipa, backend.piper_config.as_ref()),
+    };
+    if tokens.is_empty() {
+        return Err("Text produced no phoneme tokens".to_string());
+    }
+    let output = match model.engine {
+        Engine::Kokoro => {
+            let voice_file = resolve_kokoro_voice_path(
+                backend
+                    .voice_path
+                    .as_ref()
+                    .ok_or("Kokoro voice file unavailable")?,
+                voice,
+            );
+            let voice_data =
+                std::fs::read(&voice_file).map_err(|e| format!("Cannot read voice data: {e}"))?;
+            if voice_data.len() % 4 != 0 || voice_data.len() < 256 * 4 {
+                return Err(
+                    "Kokoro voice data size invalid; expected multiples of 256 f32s".into(),
+                );
+            }
+            let raw_floats: Vec<f32> = voice_data
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            let slots = raw_floats.len() / 256;
+            let slot = tokens.len().saturating_sub(2).min(slots.saturating_sub(1));
+            let style_vec = raw_floats[slot * 256..(slot + 1) * 256].to_vec();
+            let voice_tensor =
+                Tensor::from_array(([1, 256], style_vec)).map_err(|e| e.to_string())?;
+            let token_tensor =
+                Tensor::from_array(([1, tokens.len()], tokens)).map_err(|e| e.to_string())?;
+            let speed_tensor = Tensor::from_array(([1], vec![speed])).map_err(|e| e.to_string())?;
+            let outputs = backend.session.run(inputs!["input_ids" => token_tensor, "style" => voice_tensor, "speed" => speed_tensor]).map_err(|e| format!("Kokoro inference failed: {e}"))?;
+            outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| e.to_string())?
+                .1
+                .to_vec()
+        }
+        Engine::Piper => {
+            let config = backend
+                .piper_config
+                .as_ref()
+                .ok_or("Piper config unavailable")?;
+            let rate = config
+                .pointer("/audio/sample_rate")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(22_050) as u32;
+            model.sample_rate = rate;
+            let length =
+                Tensor::from_array(([1], vec![tokens.len() as i64])).map_err(|e| e.to_string())?;
+            let noise_scale = config
+                .pointer("/inference/noise_scale")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.667) as f32;
+            let noise_w = config
+                .pointer("/inference/noise_w")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.8) as f32;
+            let length_scale = 1.0 / speed;
+            let ids_tensor =
+                Tensor::from_array(([1, tokens.len()], tokens)).map_err(|e| e.to_string())?;
+            let scales_tensor = Tensor::from_array(([3], vec![noise_scale, length_scale, noise_w]))
+                .map_err(|e| e.to_string())?;
+            let outputs = backend.session.run(inputs!["input" => ids_tensor, "input_lengths" => length, "scales" => scales_tensor]).map_err(|e| format!("Piper inference failed: {e}"))?;
+            outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| e.to_string())?
+                .1
+                .to_vec()
+        }
+    };
+    let _ = voice;
+    Ok(trim_edge_silence(output, model.sample_rate))
+}
+
+#[cfg(feature = "onnx")]
+fn trim_edge_silence(samples: Vec<f32>, sample_rate: u32) -> Vec<f32> {
+    const THRESHOLD: f32 = 0.008;
+    let Some(first) = samples.iter().position(|&s| s.abs() > THRESHOLD) else {
+        return samples;
+    };
+    let Some(last) = samples.iter().rposition(|&s| s.abs() > THRESHOLD) else {
+        return samples;
+    };
+    let lead_pad = (sample_rate / 40) as usize; // 25 ms lead-in
+    let trail_pad = (sample_rate / 8) as usize; // 125 ms sentence tail
+    let start = first.saturating_sub(lead_pad);
+    let end = (last + 1 + trail_pad).min(samples.len());
+    let mut trimmed = samples[start..end].to_vec();
+    let fade = ((sample_rate / 200) as usize).min(trimmed.len() / 2); // 5 ms edge fade
+    for i in 0..fade {
+        let gain = (i + 1) as f32 / (fade + 1) as f32;
+        trimmed[i] *= gain;
+        let tail_idx = trimmed.len() - 1 - i;
+        trimmed[tail_idx] *= gain;
+    }
+    trimmed
+}
+
+async fn handle_request<W: AsyncWrite + Unpin>(
+    request: WorkerRequest,
+    loaded: &mut Option<LoadedModel>,
+    writer: &mut W,
+) -> io::Result<bool> {
+    match request {
+        WorkerRequest::LoadModel {
+            model_id,
+            model_dir,
+            use_gpu,
+            threads,
+        } => match load_model(model_id, model_dir, use_gpu, threads) {
+            Ok(model) => {
+                let response = WorkerResponse::Loaded {
+                    model_id: model.id.clone(),
+                    sample_rate: model.sample_rate,
+                    backend: if matches!(&model.backend, Backend::Test) {
+                        "test".into()
+                    } else {
+                        "onnx".into()
+                    },
+                };
+                *loaded = Some(model);
+                write_json_frame(writer, &response).await?;
+            }
+            Err(message) => write_json_frame(writer, &WorkerResponse::Error { message }).await?,
+        },
+        WorkerRequest::Synthesize {
+            text,
+            voice,
+            speed,
+            reference_audio: _,
+            reference_text: _,
+        } => {
+            let Some(model) = loaded.as_mut() else {
+                write_json_frame(
+                    writer,
+                    &WorkerResponse::Error {
+                        message: "No model is loaded".into(),
+                    },
+                )
+                .await?;
+                return Ok(true);
+            };
+            let audio_result = match &model.backend {
+                Backend::Test => Ok(synthesize_test(model, &text, speed, &voice)),
+                #[cfg(feature = "onnx")]
+                Backend::Onnx(_) => synthesize_onnx(model, &text, &voice, speed),
+            };
+            match audio_result {
+                Ok(samples) => {
+                    let bytes = f32_slice_to_le_bytes(&samples);
+                    write_json_frame(
+                        writer,
+                        &WorkerResponse::AudioChunk {
+                            sample_rate: model.sample_rate,
+                            pcm_f32_le_bytes: bytes.len(),
+                        },
+                    )
+                    .await?;
+                    write_raw_frame(writer, &bytes).await?;
+                }
+                Err(message) => {
+                    write_json_frame(writer, &WorkerResponse::Error { message }).await?
+                }
+            }
+        }
+        WorkerRequest::Shutdown => {
+            *loaded = None;
+            write_json_frame(writer, &WorkerResponse::Bye).await?;
+            writer.flush().await?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn worker_loop<R, W>(reader: &mut R, writer: &mut W) -> io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut loaded = None;
+    while let Some(request) = read_json_frame::<_, WorkerRequest>(reader).await? {
+        if !handle_request(request, &mut loaded, writer).await? {
+            return Ok(());
+        }
+    }
+    drop(loaded);
+    write_json_frame(writer, &WorkerResponse::Bye).await?;
+    writer.flush().await
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .finish();
+    let _ = tracing::subscriber::set_global_default(subscriber);
+    worker_loop(&mut stdin(), &mut stdout()).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pex_core::ipc::{read_json_frame, read_raw_frame};
+    use tokio::io::duplex;
+
+    #[test]
+    fn test_synth_is_repeatable_and_speed_scales_duration() {
+        let model = load_model("kokoro-test".into(), "__test__".into(), false, 1).unwrap();
+        let normal = synthesize_test(&model, "hello world", 1.0, "af_heart");
+        let fast = synthesize_test(&model, "hello world", 2.0, "af_heart");
+        assert!(fast.len() < normal.len());
+        assert_eq!(
+            normal,
+            synthesize_test(&model, "hello world", 1.0, "af_heart")
+        );
+    }
+
+    #[test]
+    fn test_load_errors_for_unsupported_model() {
+        assert!(
+            load_model("qwen-model".into(), "__test__".into(), false, 1)
+                .unwrap_err()
+                .contains("Unsupported")
+        );
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn trim_edge_silence_removes_long_kokoro_padding_without_clipping_speech() {
+        let mut samples = vec![0.0; 12_000]; // 500 ms lead
+        samples.extend(vec![0.35; 24_000]); // 1000 ms speech
+        samples.extend(vec![0.0; 16_000]); // 667 ms trail
+        let trimmed = trim_edge_silence(samples, 24_000);
+        // 25 ms (600) + 1000 ms (24000) + 125 ms (3000) = 27600 samples
+        assert_eq!(trimmed.len(), 27_600);
+    }
+
+    #[tokio::test]
+    async fn test_request_load_synthesize_and_shutdown_frames() {
+        let (mut client, server) = duplex(1 << 20);
+        let (mut worker_reader, mut worker_writer) = tokio::io::split(server);
+        let task = tokio::spawn(async move {
+            worker_loop(&mut worker_reader, &mut worker_writer)
+                .await
+                .unwrap();
+        });
+        write_json_frame(
+            &mut client,
+            &WorkerRequest::LoadModel {
+                model_id: "kokoro-test".into(),
+                model_dir: "__test__".into(),
+                use_gpu: false,
+                threads: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let loaded: WorkerResponse = read_json_frame(&mut client).await.unwrap().unwrap();
+        assert!(matches!(
+            loaded,
+            WorkerResponse::Loaded {
+                sample_rate: 24_000,
+                ..
+            }
+        ));
+        write_json_frame(
+            &mut client,
+            &WorkerRequest::Synthesize {
+                text: "Hi".into(),
+                voice: "af_heart".into(),
+                speed: 1.0,
+                reference_audio: None,
+                reference_text: None,
+            },
+        )
+        .await
+        .unwrap();
+        let audio: WorkerResponse = read_json_frame(&mut client).await.unwrap().unwrap();
+        let WorkerResponse::AudioChunk {
+            pcm_f32_le_bytes, ..
+        } = audio
+        else {
+            panic!("expected audio response")
+        };
+        let payload = read_raw_frame(&mut client).await.unwrap().unwrap();
+        assert_eq!(payload.len(), pcm_f32_le_bytes);
+        write_json_frame(&mut client, &WorkerRequest::Shutdown)
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_json_frame::<_, WorkerResponse>(&mut client)
+                .await
+                .unwrap(),
+            Some(WorkerResponse::Bye)
+        ));
+        task.await.unwrap();
+    }
+}

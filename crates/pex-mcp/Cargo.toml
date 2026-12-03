@@ -1,0 +1,12 @@
+[package]
+name = "pex-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+pex-core = { path = "../pex-core" }
+pex-daemon = { path = "../pex-daemon" }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std"] }

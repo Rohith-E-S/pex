@@ -1,0 +1,12 @@
+[package]
+name = "pex-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cpal.workspace = true
+hound.workspace = true
+pex-core = { path = "../pex-core" }
+tokio.workspace = true
+tracing.workspace = true

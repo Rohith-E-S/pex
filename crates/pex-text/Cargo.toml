@@ -1,0 +1,16 @@
+[package]
+name = "pex-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+epub = "2.1"
+pdf-extract = "0.12"
+pex-core = { path = "../pex-core" }
+regex = "1.13"
+rquickjs = "0.15"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

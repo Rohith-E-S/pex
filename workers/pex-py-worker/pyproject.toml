@@ -1,0 +1,11 @@
+[project]
+name = "pex-py-worker"
+version = "0.1.0"
+description = "Optional Python speech synthesis worker for Pex"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+f5 = ["f5-tts", "soundfile"]
+chatterbox = ["chatterbox-tts", "soundfile"]
+qwen3 = ["qwen-tts", "soundfile"]
