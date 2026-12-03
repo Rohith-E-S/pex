@@ -264,19 +264,26 @@ fn synthesize_onnx(
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
             let slots = raw_floats.len() / 256;
-            let slot = tokens.len().saturating_sub(2).min(slots.saturating_sub(1));
-            let style_vec = raw_floats[slot * 256..(slot + 1) * 256].to_vec();
-            let voice_tensor =
-                Tensor::from_array(([1, 256], style_vec)).map_err(|e| e.to_string())?;
-            let token_tensor =
-                Tensor::from_array(([1, tokens.len()], tokens)).map_err(|e| e.to_string())?;
-            let speed_tensor = Tensor::from_array(([1], vec![speed])).map_err(|e| e.to_string())?;
-            let outputs = backend.session.run(inputs!["input_ids" => token_tensor, "style" => voice_tensor, "speed" => speed_tensor]).map_err(|e| format!("Kokoro inference failed: {e}"))?;
-            outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| e.to_string())?
-                .1
-                .to_vec()
+            let mut samples = Vec::new();
+            for tokens in tokenizer::kokoro_id_batches(&ipa, tokenizer::KOKORO_MAX_TOKENS) {
+                let slot = tokens.len().saturating_sub(2).min(slots.saturating_sub(1));
+                let style_vec = raw_floats[slot * 256..(slot + 1) * 256].to_vec();
+                let voice_tensor =
+                    Tensor::from_array(([1, 256], style_vec)).map_err(|e| e.to_string())?;
+                let token_tensor =
+                    Tensor::from_array(([1, tokens.len()], tokens)).map_err(|e| e.to_string())?;
+                let speed_tensor =
+                    Tensor::from_array(([1], vec![speed])).map_err(|e| e.to_string())?;
+                let outputs = backend.session.run(inputs!["input_ids" => token_tensor, "style" => voice_tensor, "speed" => speed_tensor]).map_err(|e| format!("Kokoro inference failed: {e}"))?;
+                samples.extend(
+                    outputs[0]
+                        .try_extract_tensor::<f32>()
+                        .map_err(|e| e.to_string())?
+                        .1
+                        .to_vec(),
+                );
+            }
+            samples
         }
         Engine::Piper => {
             let config = backend
