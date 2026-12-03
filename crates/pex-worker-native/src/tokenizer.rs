@@ -276,7 +276,7 @@ pub fn kokoro_ids_from_phonemes(ipa: &str) -> Vec<i64> {
     ids.push(0); // Kokoro BOS '$'
     for ch in ipa.chars() {
         if let Some(id) = kokoro_char_id(ch) {
-            if ids.len() >= 510 {
+            if ids.len() >= KOKORO_MAX_TOKENS {
                 break;
             }
             ids.push(id);
@@ -284,6 +284,38 @@ pub fn kokoro_ids_from_phonemes(ipa: &str) -> Vec<i64> {
     }
     ids.push(0); // Kokoro EOS '$'
     ids
+}
+
+/// Maximum token count Kokoro-82M can synthesize in one pass (including BOS/EOS).
+pub const KOKORO_MAX_TOKENS: usize = 510;
+
+/// Split IPA into word-aligned Kokoro token batches, so long text is synthesized in
+/// several passes instead of being silently truncated at the model's 510-token window.
+pub fn kokoro_id_batches(ipa: &str, max_tokens: usize) -> Vec<Vec<i64>> {
+    let budget = max_tokens.saturating_sub(2).max(1);
+    let mut batches: Vec<Vec<i64>> = Vec::new();
+    let mut current: Vec<i64> = Vec::new();
+    for word in ipa.split(' ') {
+        let ids: Vec<i64> = word.chars().filter_map(kokoro_char_id).collect();
+        if ids.is_empty() {
+            continue;
+        }
+        if !current.is_empty() && current.len() + 1 + ids.len() > budget {
+            batches.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(kokoro_char_id(' ').unwrap_or(16));
+        }
+        current.extend(ids);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    for batch in &mut batches {
+        batch.insert(0, 0); // Kokoro BOS '$'
+        batch.push(0); // Kokoro EOS '$'
+    }
+    batches
 }
 
 #[cfg(test)]
@@ -665,6 +697,36 @@ mod tests {
         assert_eq!(
             phonemize_english_ipa("42", true),
             phonemize_english_ipa("forty two", true)
+        );
+    }
+
+    #[test]
+    fn kokoro_batches_split_long_text_without_dropping_words() {
+        let ipa = "wˈʌn tˈu θɹˈi fˈɔɹ fˈaɪv sˈɪks";
+        let single = kokoro_id_batches(ipa, KOKORO_MAX_TOKENS);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0], kokoro_ids_from_phonemes(ipa));
+
+        let batches = kokoro_id_batches(ipa, 8);
+        assert!(batches.len() > 1);
+        for batch in &batches {
+            assert!(
+                batch.len() <= 8,
+                "batch exceeds the model window: {batch:?}"
+            );
+            assert_eq!(batch.first().copied(), Some(0));
+            assert_eq!(batch.last().copied(), Some(0));
+        }
+        // Word separators are model padding, so compare content with them collapsed.
+        let content =
+            |ids: &[i64]| -> Vec<i64> { ids.iter().copied().filter(|id| *id != 16).collect() };
+        let joined: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| b[1..b.len() - 1].to_vec())
+            .collect();
+        assert_eq!(
+            content(&joined),
+            content(&single[0][1..single[0].len() - 1])
         );
     }
 }
