@@ -1,0 +1,320 @@
+//! Every Studio callback: transport, document loading, model management, and settings.
+//!
+//! These are free functions (not closures) because `on_press_tx` takes a `fn` pointer.
+
+use std::path::{Path, PathBuf};
+
+use pex_core::config::{CodeBlockMode, PexConfig};
+use pex_core::ipc::DaemonRequest;
+use pex_core::voices::VoiceStore;
+use pex_text::ingest;
+use pex_text::rules::RulesConfig;
+
+use crate::capture::capture_selected_text;
+
+use super::StudioState;
+use super::jobs::StudioJob;
+
+// ---------------------------------------------------------------- voices
+
+pub fn reload_voices(state: &mut StudioState, _: &mut rune::Tx) {
+    match VoiceStore::load_or_default() {
+        Ok(store) => {
+            state.cloned_voices = store.voices;
+            state.message = format!("Loaded {} saved voice profiles", state.cloned_voices.len());
+        }
+        Err(error) => state.message = format!("Could not reload voices: {error}"),
+    }
+}
+
+pub fn preview_voice(state: &mut StudioState, _: &mut rune::Tx) {
+    state.send(DaemonRequest::Speak {
+        text: "Hello, this is a preview of the selected voice.".into(),
+        model_id: None,
+        voice: Some(state.config.default_voice.clone()),
+        speed: Some(state.config.default_speed),
+        app_id: Some("pex-studio".into()),
+        coalesce: false,
+    });
+    state.message = format!("Previewing {}", state.config.default_voice);
+}
+
+// ------------------------------------------------------------- documents
+
+pub fn read_selection_into_studio(state: &mut StudioState, _: &mut rune::Tx) {
+    match capture_selected_text() {
+        Ok(Some((txt, app_id))) => {
+            state.document = ingest::ingest_markdown("Selected text", "Browser / Selection", &txt);
+            state.selected_chapter = 0;
+            state.target.text = txt.clone();
+            state.send(DaemonRequest::Speak {
+                text: txt,
+                model_id: None,
+                voice: Some(state.config.default_voice.clone()),
+                speed: Some(state.config.default_speed),
+                app_id,
+                coalesce: false,
+            });
+            state.message = "Speaking captured selection".into();
+        }
+        Ok(None) => {
+            state.message = "No selected or copied text found".into();
+        }
+        Err(err) => {
+            state.message = format!("Capture failed: {err}");
+        }
+    }
+}
+
+pub fn load_document(state: &mut StudioState, _: &mut rune::Tx) {
+    let target = state.target.text.trim().to_string();
+    if target.is_empty() {
+        state.message = "Enter a source path, URL, or paste text".into();
+        return;
+    }
+    let result = if Path::new(&target).exists()
+        || target.starts_with("http://")
+        || target.starts_with("https://")
+    {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+            .and_then(|runtime| {
+                runtime
+                    .block_on(ingest::ingest_target(&target))
+                    .map_err(|e| e.to_string())
+            })
+    } else {
+        Ok(ingest::ingest_markdown(
+            "Pasted text",
+            "Pasted text",
+            &target,
+        ))
+    };
+    match result {
+        Ok(doc) if !doc.chapters.is_empty() => {
+            state.message = format!("Loaded {}", doc.source);
+            state.document = doc;
+            state.selected_chapter = 0;
+        }
+        Ok(_) => state.message = "No readable text found".into(),
+        Err(err) => state.message = format!("Could not load source: {err}"),
+    }
+}
+
+pub fn select_chapter(state: &mut StudioState, index: usize) {
+    state.selected_chapter = index;
+}
+
+// -------------------------------------------------------------- playback
+
+pub fn speak_chapter(state: &mut StudioState, _: &mut rune::Tx) {
+    if let Some(chapter) = state.document.chapters.get(state.selected_chapter) {
+        state.send(DaemonRequest::Speak {
+            text: chapter.text.clone(),
+            model_id: None,
+            voice: Some(state.config.default_voice.clone()),
+            speed: Some(state.config.default_speed),
+            app_id: Some("pex-studio".into()),
+            coalesce: false,
+        });
+        state.message = format!("Speaking {}", chapter.title);
+    }
+}
+
+pub fn pause_resume(state: &mut StudioState, _: &mut rune::Tx) {
+    if state.status.playback_state.eq_ignore_ascii_case("playing") {
+        state.send(DaemonRequest::Pause);
+    } else {
+        state.send(DaemonRequest::Resume);
+    }
+}
+
+pub fn stop_playback(state: &mut StudioState, _: &mut rune::Tx) {
+    state.send(DaemonRequest::Stop);
+}
+
+pub fn unload_model(state: &mut StudioState, _: &mut rune::Tx) {
+    state.send(DaemonRequest::UnloadModel);
+}
+
+// ---------------------------------------------------------------- export
+
+pub fn export_audio(state: &mut StudioState, format: &'static str) {
+    if let Some(tx) = &state.job_tx {
+        if let Some(chapter) = state.document.chapters.get(state.selected_chapter) {
+            let _ = tx.send(StudioJob::Export {
+                format,
+                title: chapter.title.clone(),
+                text: chapter.text.clone(),
+            });
+            state.message = "Exporting...".into();
+        } else {
+            state.message = "There is no chapter to export".into();
+        }
+    } else {
+        state.message = "Export is unavailable in this window".into();
+    }
+}
+
+pub fn export_m4b(state: &mut StudioState, _: &mut rune::Tx) {
+    export_audio(state, "m4b");
+}
+
+pub fn export_wav(state: &mut StudioState, _: &mut rune::Tx) {
+    export_audio(state, "wav");
+}
+
+// ---------------------------------------------------------------- models
+
+pub fn install_model(state: &mut StudioState, id: &str) {
+    if let Some(tx) = &state.job_tx {
+        let _ = tx.send(StudioJob::Install(id.to_string()));
+        state.message = format!("Installing {id}...");
+    } else {
+        state.message = "Install is unavailable in this window".into();
+    }
+}
+
+pub fn set_default_model(state: &mut StudioState, id: &str) {
+    state.config.default_short_model = id.to_string();
+    state.config.default_long_model = id.to_string();
+    state.message = match state.config.save_to(&PexConfig::config_path()) {
+        Ok(()) => format!("Default model set to {id}"),
+        Err(error) => format!("Could not save default model: {error}"),
+    };
+}
+
+pub fn install_launcher(state: &mut StudioState, _: &mut rune::Tx) {
+    let result = (|| -> std::io::Result<PathBuf> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let path = home.join(".local/share/applications/pex.desktop");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(
+            &path,
+            "[Desktop Entry]\nType=Application\nName=Pex Studio\nExec=pex ui --studio\nTerminal=false\nCategories=Audio;Utility;\n",
+        )?;
+        Ok(path)
+    })();
+    state.message = match result {
+        Ok(path) => format!("Installed launcher at {}", path.display()),
+        Err(error) => format!("Could not install launcher: {error}"),
+    };
+}
+
+/// Store a new default speed in the in-memory config (persisted by "Save").
+pub fn set_speed(state: &mut StudioState, speed: f32) {
+    state.config.default_speed = speed;
+}
+
+/// Store a new idle-offload timeout in the in-memory config (persisted by "Save").
+pub fn set_idle_offload(state: &mut StudioState, seconds: u64) {
+    state.config.idle_unload_secs = seconds;
+}
+
+// fn-pointer adapters, since the value to set cannot be captured.
+pub fn speed_08(s: &mut StudioState, _: &mut rune::Tx) {
+    set_speed(s, 0.8);
+}
+pub fn speed_10(s: &mut StudioState, _: &mut rune::Tx) {
+    set_speed(s, 1.0);
+}
+pub fn speed_125(s: &mut StudioState, _: &mut rune::Tx) {
+    set_speed(s, 1.25);
+}
+pub fn speed_15(s: &mut StudioState, _: &mut rune::Tx) {
+    set_speed(s, 1.5);
+}
+pub fn speed_20(s: &mut StudioState, _: &mut rune::Tx) {
+    set_speed(s, 2.0);
+}
+pub fn offload_30(s: &mut StudioState, _: &mut rune::Tx) {
+    set_idle_offload(s, 30);
+}
+pub fn offload_60(s: &mut StudioState, _: &mut rune::Tx) {
+    set_idle_offload(s, 60);
+}
+pub fn offload_120(s: &mut StudioState, _: &mut rune::Tx) {
+    set_idle_offload(s, 120);
+}
+pub fn install_id(s: &mut StudioState, id: &str) {
+    install_model(s, id);
+}
+pub fn default_id(s: &mut StudioState, id: &str) {
+    set_default_model(s, id);
+}
+pub fn install_kokoro_int8(s: &mut StudioState, _: &mut rune::Tx) {
+    install_id(s, "kokoro-82m-int8");
+}
+pub fn install_kokoro_fp16(s: &mut StudioState, _: &mut rune::Tx) {
+    install_id(s, "kokoro-82m-fp16");
+}
+pub fn install_piper(s: &mut StudioState, _: &mut rune::Tx) {
+    install_id(s, "piper-en-us-lessac");
+}
+pub fn install_f5(s: &mut StudioState, _: &mut rune::Tx) {
+    install_id(s, "f5-tts-fp16");
+}
+pub fn install_chatterbox(s: &mut StudioState, _: &mut rune::Tx) {
+    install_id(s, "chatterbox-turbo");
+}
+pub fn install_qwen(s: &mut StudioState, _: &mut rune::Tx) {
+    install_id(s, "qwen3-tts-0.6b");
+}
+pub fn default_kokoro_int8(s: &mut StudioState, _: &mut rune::Tx) {
+    default_id(s, "kokoro-82m-int8");
+}
+pub fn default_kokoro_fp16(s: &mut StudioState, _: &mut rune::Tx) {
+    default_id(s, "kokoro-82m-fp16");
+}
+pub fn default_piper(s: &mut StudioState, _: &mut rune::Tx) {
+    default_id(s, "piper-en-us-lessac");
+}
+pub fn default_f5(s: &mut StudioState, _: &mut rune::Tx) {
+    default_id(s, "f5-tts-fp16");
+}
+pub fn default_chatterbox(s: &mut StudioState, _: &mut rune::Tx) {
+    default_id(s, "chatterbox-turbo");
+}
+pub fn default_qwen(s: &mut StudioState, _: &mut rune::Tx) {
+    default_id(s, "qwen3-tts-0.6b");
+}
+
+// -------------------------------------------------------------- settings
+
+pub fn toggle_strip_markdown(state: &mut StudioState, _: &mut rune::Tx) {
+    state.config.hygiene.strip_markdown = !state.config.hygiene.strip_markdown;
+}
+
+pub fn toggle_collapse_urls(state: &mut StudioState, _: &mut rune::Tx) {
+    state.config.hygiene.collapse_urls = !state.config.hygiene.collapse_urls;
+}
+
+pub fn cycle_code_mode(state: &mut StudioState, _: &mut rune::Tx) {
+    state.config.hygiene.code_block_mode = match state.config.hygiene.code_block_mode {
+        CodeBlockMode::Skip => CodeBlockMode::Summarize,
+        CodeBlockMode::Summarize => CodeBlockMode::Read,
+        CodeBlockMode::Read => CodeBlockMode::Skip,
+    };
+}
+
+pub fn load_default_rules(state: &mut StudioState, _: &mut rune::Tx) {
+    state.rules = RulesConfig::default_examples();
+    state.message = "Loaded example rules".into();
+}
+
+pub fn save_configs(state: &mut StudioState, _: &mut rune::Tx) {
+    let result = state
+        .config
+        .save_to(&PexConfig::config_path())
+        .and_then(|_| state.rules.save_to(&RulesConfig::path()));
+    state.message = match result {
+        Ok(()) => "Saved config.toml and rules.toml".into(),
+        Err(e) => format!("Save failed: {e}"),
+    };
+}
