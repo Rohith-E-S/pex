@@ -263,14 +263,14 @@ impl fmt::Display for PlaybackState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioSnapshot {
     pub playback_state: PlaybackState,
-    pub current_sentence: usize,
-    pub total_sentences: usize,
+    pub current_paragraph: usize,
+    pub total_paragraphs: usize,
     pub stream_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioSegment {
-    pub sentence_index: usize,
+    pub paragraph_index: usize,
     pub sample_rate: u32,
     pub samples: Vec<f32>,
 }
@@ -384,7 +384,7 @@ struct PlayerState {
     position: usize,
     sample_offset: usize,
     playback_state: PlaybackState,
-    current_sentence: usize,
+    current_paragraph: usize,
     bridge_speed: f32,
     output_sample_rate: Option<u32>,
     stream_active: bool,
@@ -421,7 +421,7 @@ impl AudioPlayer {
             position: 0,
             sample_offset: 0,
             playback_state: PlaybackState::Idle,
-            current_sentence: 0,
+            current_paragraph: 0,
             bridge_speed: 1.0,
             output_sample_rate: None,
             stream_active: false,
@@ -502,7 +502,7 @@ impl AudioPlayer {
                 self.arm_drop_timer();
                 return Ok(());
             }
-            state.current_sentence = state.segments[state.position].sentence_index;
+            state.current_paragraph = state.segments[state.position].paragraph_index;
             state.playback_state = PlaybackState::Playing;
             drop(state);
             self.ensure_stream();
@@ -539,22 +539,22 @@ impl AudioPlayer {
         drop(s);
         self.arm_drop_timer();
     }
-    pub async fn next_sentence(&self) {
+    pub async fn next_paragraph(&self) {
         let mut s = self.inner.state.lock().unwrap();
         if s.position + 1 < s.segments.len() {
             s.position += 1;
             s.sample_offset = 0;
-            s.current_sentence = s.segments[s.position].sentence_index;
+            s.current_paragraph = s.segments[s.position].paragraph_index;
         }
         drop(s);
         self.ensure_stream();
     }
-    pub async fn prev_sentence(&self) {
+    pub async fn prev_paragraph(&self) {
         let mut s = self.inner.state.lock().unwrap();
         if s.position > 0 {
             s.position -= 1;
             s.sample_offset = 0;
-            s.current_sentence = s.segments[s.position].sentence_index;
+            s.current_paragraph = s.segments[s.position].paragraph_index;
         }
         drop(s);
         self.ensure_stream();
@@ -589,13 +589,13 @@ impl AudioPlayer {
         let total = s
             .segments
             .iter()
-            .map(|x| x.sentence_index)
+            .map(|x| x.paragraph_index)
             .collect::<HashSet<_>>()
             .len();
         AudioSnapshot {
             playback_state: s.playback_state,
-            current_sentence: if total == 0 { 0 } else { s.current_sentence },
-            total_sentences: total,
+            current_paragraph: if total == 0 { 0 } else { s.current_paragraph },
+            total_paragraphs: total,
             stream_active: s.stream_active,
         }
     }
@@ -845,7 +845,8 @@ fn fill_output<T: Copy>(
                         state.position += 1;
                         state.sample_offset = 0;
                         if state.position < state.segments.len() {
-                            state.current_sentence = state.segments[state.position].sentence_index;
+                            state.current_paragraph =
+                                state.segments[state.position].paragraph_index;
                         } else {
                             state.playback_state = PlaybackState::Idle;
                         }
@@ -999,25 +1000,25 @@ mod tests {
     fn segments() -> Vec<AudioSegment> {
         (0..3)
             .map(|i| AudioSegment {
-                sentence_index: i + 10,
+                paragraph_index: i + 10,
                 sample_rate: 16_000,
                 samples: vec![0.0; 100],
             })
             .collect()
     }
     #[tokio::test]
-    async fn sentence_seek_updates_snapshot() {
+    async fn paragraph_seek_updates_snapshot() {
         let player = AudioPlayer::new_headless(10);
         player.enqueue_segments(segments(), true).await.unwrap();
-        assert_eq!(player.snapshot().await.current_sentence, 10);
-        player.next_sentence().await;
-        assert_eq!(player.snapshot().await.current_sentence, 11);
-        player.next_sentence().await;
-        assert_eq!(player.snapshot().await.current_sentence, 12);
-        player.next_sentence().await;
-        assert_eq!(player.snapshot().await.current_sentence, 12);
-        player.prev_sentence().await;
-        assert_eq!(player.snapshot().await.current_sentence, 11);
+        assert_eq!(player.snapshot().await.current_paragraph, 10);
+        player.next_paragraph().await;
+        assert_eq!(player.snapshot().await.current_paragraph, 11);
+        player.next_paragraph().await;
+        assert_eq!(player.snapshot().await.current_paragraph, 12);
+        player.next_paragraph().await;
+        assert_eq!(player.snapshot().await.current_paragraph, 12);
+        player.prev_paragraph().await;
+        assert_eq!(player.snapshot().await.current_paragraph, 11);
     }
     #[tokio::test]
     async fn drops_headless_stream_after_idle_timeout() {
@@ -1040,14 +1041,14 @@ mod tests {
     fn resamples_queued_segments_on_stream_open() {
         let mut state = PlayerState {
             segments: vec![AudioSegment {
-                sentence_index: 0,
+                paragraph_index: 0,
                 sample_rate: 24_000,
                 samples: vec![0.25; 24_000],
             }],
             position: 0,
             sample_offset: 12_000,
             playback_state: PlaybackState::Playing,
-            current_sentence: 0,
+            current_paragraph: 0,
             bridge_speed: 1.0,
             output_sample_rate: None,
             stream_active: false,
@@ -1065,7 +1066,7 @@ mod tests {
         player
             .enqueue_segments(
                 vec![AudioSegment {
-                    sentence_index: 0,
+                    paragraph_index: 0,
                     sample_rate: 24_000,
                     samples: vec![0.1; 4_800],
                 }],
@@ -1078,7 +1079,7 @@ mod tests {
         player
             .enqueue_segments(
                 vec![AudioSegment {
-                    sentence_index: 1,
+                    paragraph_index: 1,
                     sample_rate: 24_000,
                     samples: vec![0.1; 4_800],
                 }],
@@ -1114,7 +1115,7 @@ impl AudioPlayer {
                     position: 0,
                     sample_offset: 0,
                     playback_state: PlaybackState::Idle,
-                    current_sentence: 0,
+                    current_paragraph: 0,
                     bridge_speed: 1.0,
                     output_sample_rate: None,
                     stream_active: false,

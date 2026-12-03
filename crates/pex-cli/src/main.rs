@@ -163,12 +163,12 @@ enum Commands {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Skip to the next sentence.
+    /// Skip to the next paragraph.
     Next {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Return to the previous sentence.
+    /// Return to the previous paragraph.
     Prev {
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -624,7 +624,7 @@ fn print_status(status: &DaemonStatus) {
     );
     println!("Playback:     {}", status.playback_state);
     println!(
-        "Sentence:     {}/{}",
+        "Paragraph:    {}/{}",
         if status.total_sentences == 0 {
             0
         } else {

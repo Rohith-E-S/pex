@@ -147,9 +147,9 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         "Idle · Highlight text to read".to_string()
     };
 
-    let sentence_txt = if s.status.total_sentences > 0 {
+    let paragraph_txt = if s.status.total_sentences > 0 {
         format!(
-            "Sentence {} / {}",
+            "Paragraph {} / {}",
             (s.status.current_sentence + 1).min(s.status.total_sentences),
             s.status.total_sentences
         )
@@ -212,8 +212,8 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         .center_y()
         .gap(8.0)
         .child(
-            text(sentence_txt)
-                .key("sentence-label")
+            text(paragraph_txt)
+                .key("paragraph-label")
                 .grow(1.0)
                 .truncate()
                 .font(TextStyle::new(12.0, 400.0))

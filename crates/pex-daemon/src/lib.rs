@@ -493,7 +493,6 @@ impl PexDaemon {
         }
         let plan = plan_chunks_and_bursts(
             &cleaned,
-            config.chunk0_min_words,
             config.burst_short_max_chars,
             config.burst_long_window_chars,
         );
@@ -505,10 +504,17 @@ impl PexDaemon {
         let audio = self.audio.clone();
         let task = tokio::spawn(async move {
             let mut first_chunk = true;
+            let mut startup_buffer = Vec::new();
+            let mut startup_seconds = 0.0;
             for window in plan.windows {
                 let lease = match lifecycle.acquire_lease(&model_id).await {
                     Ok(lease) => lease,
                     Err(error) => {
+                        if first_chunk && !startup_buffer.is_empty() {
+                            let _ = audio
+                                .enqueue_segments(std::mem::take(&mut startup_buffer), true)
+                                .await;
+                        }
                         tracing::error!("speech model acquisition failed: {error}");
                         return;
                     }
@@ -518,22 +524,48 @@ impl PexDaemon {
                         match worker.synthesize(&chunk.text, &voice, speed).await {
                             Ok(audio) => audio,
                             Err(error) => {
+                                if first_chunk && !startup_buffer.is_empty() {
+                                    let _ = audio
+                                        .enqueue_segments(std::mem::take(&mut startup_buffer), true)
+                                        .await;
+                                }
                                 tracing::error!("speech synthesis failed: {error}");
                                 return;
                             }
                         };
                     let segment = AudioSegment {
-                        sentence_index: chunk.sentence_index,
+                        paragraph_index: chunk.paragraph_index,
                         sample_rate,
                         samples,
                     };
-                    if let Err(error) = audio.enqueue_segments(vec![segment], first_chunk).await {
+                    if first_chunk {
+                        startup_seconds +=
+                            segment.samples.len() as f64 / f64::from(segment.sample_rate.max(1));
+                        startup_buffer.push(segment);
+                        if startup_seconds < 6.0 {
+                            continue;
+                        }
+                        if let Err(error) = audio
+                            .enqueue_segments(std::mem::take(&mut startup_buffer), true)
+                            .await
+                        {
+                            tracing::error!("audio enqueue failed: {error}");
+                            return;
+                        }
+                        first_chunk = false;
+                        continue;
+                    }
+                    if let Err(error) = audio.enqueue_segments(vec![segment], false).await {
                         tracing::error!("audio enqueue failed: {error}");
                         return;
                     }
-                    first_chunk = false;
                 }
                 drop(lease);
+            }
+            if first_chunk && !startup_buffer.is_empty() {
+                if let Err(error) = audio.enqueue_segments(startup_buffer, true).await {
+                    tracing::error!("audio enqueue failed: {error}");
+                }
             }
         });
         *self.speech.lock().await = Some(ActiveSpeech { handle: task });
@@ -584,15 +616,15 @@ impl PexDaemon {
                 }
             }
             DaemonRequest::NextSentence => {
-                self.audio.next_sentence().await;
+                self.audio.next_paragraph().await;
                 DaemonResponse::Ok {
-                    message: "advanced to next sentence".into(),
+                    message: "advanced to next paragraph".into(),
                 }
             }
             DaemonRequest::PrevSentence => {
-                self.audio.prev_sentence().await;
+                self.audio.prev_paragraph().await;
                 DaemonResponse::Ok {
-                    message: "moved to previous sentence".into(),
+                    message: "moved to previous paragraph".into(),
                 }
             }
             DaemonRequest::SetSpeed { speed } => {
@@ -628,8 +660,8 @@ impl PexDaemon {
                     model_state: lifecycle.state.to_string(),
                     idle_remaining_secs: lifecycle.idle_remaining_secs,
                     playback_state: audio.playback_state.to_string(),
-                    current_sentence: audio.current_sentence,
-                    total_sentences: audio.total_sentences,
+                    current_sentence: audio.current_paragraph,
+                    total_sentences: audio.total_paragraphs,
                     audio_stream_active: audio.stream_active,
                     rss_mb: Self::status_rss_mb(),
                 })
@@ -679,7 +711,6 @@ impl PexDaemon {
         let chosen_speed = speed.or(prepared.speed).unwrap_or(config.default_speed);
         let plan = plan_chunks_and_bursts(
             &prepared.cleaned_text,
-            config.chunk0_min_words,
             config.burst_short_max_chars,
             config.burst_long_window_chars,
         );

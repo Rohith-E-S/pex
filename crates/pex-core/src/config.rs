@@ -38,7 +38,6 @@ pub struct PexConfig {
     pub unified_memory_floor_mb: u64,
     pub burst_short_max_chars: usize,
     pub burst_long_window_chars: usize,
-    pub chunk0_min_words: usize,
     pub max_cpu_threads: Option<usize>,
     pub hygiene: HygieneConfig,
 }
@@ -55,7 +54,6 @@ impl Default for PexConfig {
             unified_memory_floor_mb: 2560,
             burst_short_max_chars: 1800,
             burst_long_window_chars: 4500,
-            chunk0_min_words: 18,
             max_cpu_threads: None,
             hygiene: HygieneConfig::default(),
         }

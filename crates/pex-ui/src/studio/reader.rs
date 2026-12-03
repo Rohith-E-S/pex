@@ -157,9 +157,9 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                 .child(chapters),
         );
 
-    let sentence_progress = if s.status.total_sentences > 0 {
+    let paragraph_progress = if s.status.total_sentences > 0 {
         format!(
-            "{} / {}",
+            "Paragraph {} / {}",
             (s.status.current_sentence + 1).min(s.status.total_sentences),
             s.status.total_sentences
         )
@@ -173,7 +173,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                 .center_y()
                 .gap(10.0)
                 .child(
-                    text(sentence_progress)
+                    text(paragraph_progress)
                         .font(TextStyle::new(11.0, 400.0))
                         .color(st.text_muted),
                 )
