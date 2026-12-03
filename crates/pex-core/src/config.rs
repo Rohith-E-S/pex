@@ -77,6 +77,19 @@ impl PexConfig {
             .join("pex")
     }
 
+    /// Cache root for regenerable files (voice previews, thumbnails).
+    pub fn cache_dir() -> PathBuf {
+        dirs::cache_dir()
+            .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
+            .unwrap_or_else(|| Self::data_dir())
+            .join("pex")
+    }
+
+    /// `$XDG_CACHE_HOME/pex/voice_previews` — one WAV per `<model>_<voice>`.
+    pub fn voice_previews_dir() -> PathBuf {
+        Self::cache_dir().join("voice_previews")
+    }
+
     pub fn models_dir() -> PathBuf {
         Self::data_dir().join("models")
     }

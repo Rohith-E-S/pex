@@ -14,9 +14,10 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     let mut voice_rows = col().w(374.0).gap(6.0);
     for model in &catalog {
         for voice in &model.voices {
-            let selected = s.config.default_voice == *voice;
+            let selected = s.config.default_voice == *voice && s.config.default_model == model.id;
             let label = format!("{} · {}", model.display_name, voice);
             let voice_name = voice.clone();
+            let model_id = model.id.clone();
             voice_rows = voice_rows.child(
                 el().key(format!("curated-voice-{}-{voice}", model.id))
                     .role("button")
@@ -32,6 +33,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                     })
                     .border(1.0, if selected { st.green_border } else { st.border })
                     .on_press_tx(move |state: &mut StudioState, _| {
+                        state.config.default_model = model_id.clone();
                         state.config.default_voice = voice_name.clone();
                     })
                     .child(
@@ -182,17 +184,11 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                 .border(1.0, st.border)
                 .gap(8.0)
                 .child(
-                    text(
-                        if s.cloned_voices.is_empty() && selected_profile.is_none() {
-                            metadata
-                        } else {
-                            metadata
-                        },
-                    )
-                    .key("selected-voice-metadata")
-                    .grow(1.0)
-                    .font(TextStyle::new(11.0, 400.0))
-                    .color(st.text_muted),
+                    text(metadata)
+                        .key("selected-voice-metadata")
+                        .grow(1.0)
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(st.text_muted),
                 )
                 .child(el().w(6.0).h(6.0).radius(9999.0).fill(st.green)),
         )

@@ -4,6 +4,7 @@ pub mod config;
 pub mod download;
 pub mod hardware;
 pub mod ipc;
+pub mod jobs;
 pub mod lifecycle;
 pub mod voices;
 
@@ -25,6 +26,8 @@ pub enum PexError {
     Audio(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("cancelled")]
+    Cancelled,
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
 }

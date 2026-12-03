@@ -16,10 +16,8 @@ use super::{StudioState, studio_spec};
 pub fn run_headless(socket: PathBuf, args: Vec<String>) {
     rune::run_windows_with_args(RunOptions::default(), args, move |_| {
         let (action_tx, action_rx) = mpsc::channel::<DaemonRequest>();
-        let init_state = StudioState {
-            action_tx: Some(action_tx),
-            ..Default::default()
-        };
+        let mut init_state = StudioState::with_handoff();
+        init_state.action_tx = Some(action_tx);
         let app = App::new(studio_spec()).init(move || init_state);
         let actions_socket = socket.clone();
         std::thread::spawn(move || {
@@ -39,11 +37,9 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
     rune::run_windows_with_args(RunOptions::default(), args, move |_| {
         let (action_tx, action_rx) = mpsc::channel::<DaemonRequest>();
         let (job_tx, job_rx) = mpsc::channel::<StudioJob>();
-        let init_state = StudioState {
-            action_tx: Some(action_tx),
-            job_tx: Some(job_tx),
-            ..Default::default()
-        };
+        let mut init_state = StudioState::with_handoff();
+        init_state.action_tx = Some(action_tx);
+        init_state.job_tx = Some(job_tx);
         let app = App::new(studio_spec()).init(move || init_state);
         let handle = app.handle();
 

@@ -379,6 +379,108 @@ pub fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<()> {
     Ok(())
 }
 
+/// Read a mono WAV file and downmix multi-channel input.
+///
+/// Supports float32 (the format Pex writes) and 8/16/24/32-bit PCM.
+pub fn read_wav(path: &Path) -> Result<(u32, Vec<f32>)> {
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|e| PexError::Audio(format!("failed to open {}: {e}", path.display())))?;
+    let spec = reader.spec();
+    let samples = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| PexError::Audio(e.to_string()))?,
+        hound::SampleFormat::Int => match spec.bits_per_sample {
+            8 => reader
+                .samples::<i8>()
+                .map(|sample| sample.map(|v| v as f32 / 128.0))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| PexError::Audio(e.to_string()))?,
+            16 => reader
+                .samples::<i16>()
+                .map(|sample| sample.map(|v| v as f32 / 32768.0))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| PexError::Audio(e.to_string()))?,
+            24 => reader
+                .samples::<i32>()
+                .map(|sample| sample.map(|v| v as f32 / 8_388_608.0))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| PexError::Audio(e.to_string()))?,
+            32 => reader
+                .samples::<i32>()
+                .map(|sample| sample.map(|v| v as f32 / 2_147_483_648.0))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| PexError::Audio(e.to_string()))?,
+            bits => {
+                return Err(PexError::Audio(format!(
+                    "unsupported {bits}-bit PCM in {}",
+                    path.display()
+                )));
+            }
+        },
+    };
+    let channels = spec.channels.max(1) as usize;
+    let samples = if channels == 1 {
+        samples
+    } else {
+        samples
+            .chunks(channels)
+            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+            .collect()
+    };
+    Ok((spec.sample_rate, samples))
+}
+
+/// Play a WAV file through the default output device and wait for it to finish.
+///
+/// Intended for short UI previews; prefer `AudioPlayer` directly for speech.
+pub async fn play_wav_file(path: &Path) -> Result<()> {
+    play_wav_file_cancellable(path, || false).await
+}
+
+/// Like [`play_wav_file`], but stops promptly when `cancelled` returns true.
+pub async fn play_wav_file_cancellable(path: &Path, cancelled: impl Fn() -> bool) -> Result<()> {
+    let (sample_rate, samples) = read_wav(path)?;
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let duration_secs = samples.len() as f64 / sample_rate.max(1) as f64;
+    let player = AudioPlayer::new(0);
+    player
+        .enqueue_segments(
+            vec![AudioSegment {
+                paragraph_index: 0,
+                sample_rate,
+                samples,
+            }],
+            true,
+        )
+        .await?;
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs_f64((duration_secs + 5.0).max(1.0));
+    loop {
+        if cancelled() {
+            player.stop().await;
+            return Err(PexError::Cancelled);
+        }
+        if player.snapshot().await.playback_state == PlaybackState::Idle {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            player.stop().await;
+            return Err(PexError::Audio(format!(
+                "timed out playing {}",
+                path.display()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Let the output device consume the final callback buffer.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    Ok(())
+}
+
 struct PlayerState {
     segments: Vec<AudioSegment>,
     position: usize,
@@ -558,6 +660,31 @@ impl AudioPlayer {
         }
         drop(s);
         self.ensure_stream();
+    }
+
+    /// Jump to the first queued segment of `paragraph_index`.
+    ///
+    /// Returns false (without mutating playback) when that paragraph is not
+    /// buffered yet, which is the normal case while synthesis is still streaming.
+    pub async fn seek_paragraph(&self, paragraph_index: usize) -> bool {
+        let (found, playing) = {
+            let mut s = self.inner.state.lock().unwrap();
+            let Some(position) = s
+                .segments
+                .iter()
+                .position(|segment| segment.paragraph_index == paragraph_index)
+            else {
+                return false;
+            };
+            s.position = position;
+            s.sample_offset = 0;
+            s.current_paragraph = paragraph_index;
+            (true, s.playback_state == PlaybackState::Playing)
+        };
+        if playing {
+            self.ensure_stream();
+        }
+        found
     }
     pub async fn set_bridge_speed(&self, new_speed: f32) {
         let speed = if new_speed.is_finite() {
@@ -931,6 +1058,29 @@ mod tests {
     }
 
     #[test]
+    fn reads_24_bit_pcm_at_full_scale() {
+        for (bits, peak) in [(24, 8_388_607_i32), (32, i32::MAX)] {
+            let path = export_path("wav");
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: bits,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            for sample in [peak, 0, -peak] {
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+            let (_, samples) = read_wav(&path).unwrap();
+            assert!((samples[0] - 1.0).abs() < 0.001, "{bits}-bit peak");
+            assert_eq!(samples[1], 0.0);
+            assert!((samples[2] + 1.0).abs() < 0.001, "{bits}-bit trough");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn exports_concatenated_chapters_to_wav() {
         let path = export_path("wav");
         export_chapters(&path, 16_000, &export_chapters_fixture(), Some("Book")).unwrap();
@@ -985,6 +1135,9 @@ mod tests {
     fn writes_float_wav() {
         let path = std::env::temp_dir().join(format!("pex-audio-{}.wav", std::process::id()));
         write_wav(&path, 16_000, &[0.0, 0.5, -0.5]).unwrap();
+        let (rate, samples) = read_wav(&path).unwrap();
+        assert_eq!(rate, 16_000);
+        assert_eq!(samples, vec![0.0, 0.5, -0.5]);
         let mut reader = hound::WavReader::open(&path).unwrap();
         assert_eq!(reader.spec().sample_format, hound::SampleFormat::Float);
         assert_eq!(reader.spec().sample_rate, 16_000);
@@ -1019,6 +1172,30 @@ mod tests {
         assert_eq!(player.snapshot().await.current_paragraph, 12);
         player.prev_paragraph().await;
         assert_eq!(player.snapshot().await.current_paragraph, 11);
+    }
+
+    #[tokio::test]
+    async fn seek_paragraph_jumps_back_and_reports_unbuffered() {
+        let player = AudioPlayer::new_headless(10);
+        player.enqueue_segments(segments(), true).await.unwrap();
+        player.next_paragraph().await;
+        player.next_paragraph().await;
+        assert_eq!(player.snapshot().await.current_paragraph, 12);
+
+        assert!(player.seek_paragraph(10).await);
+        let snapshot = player.snapshot().await;
+        assert_eq!(snapshot.current_paragraph, 10);
+        assert_eq!(snapshot.playback_state, PlaybackState::Playing);
+
+        // Seeking to the already-current paragraph restarts it at offset 0.
+        assert!(player.seek_paragraph(10).await);
+        assert_eq!(player.snapshot().await.current_paragraph, 10);
+
+        // Unknown paragraph: no mutation, false return.
+        assert!(!player.seek_paragraph(99).await);
+        let after = player.snapshot().await;
+        assert_eq!(after.current_paragraph, 10);
+        assert_eq!(after.playback_state, PlaybackState::Playing);
     }
     #[tokio::test]
     async fn drops_headless_stream_after_idle_timeout() {

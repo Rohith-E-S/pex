@@ -13,6 +13,11 @@ pub enum DaemonRequest {
         app_id: Option<String>,
         #[serde(default)]
         coalesce: bool,
+        /// Zero-based paragraph chunk to start playback from. Chunks before it
+        /// are skipped during synthesis, so the daemon never seeks backwards
+        /// into audio that is not buffered yet.
+        #[serde(default)]
+        start_chunk: Option<usize>,
     },
     Pause,
     Resume,
@@ -20,12 +25,57 @@ pub enum DaemonRequest {
     Stop,
     NextSentence,
     PrevSentence,
+    /// Jump to the next paragraph chunk of the active speech.
+    NextChunk,
+    /// Jump to the previous paragraph chunk of the active speech.
+    PrevChunk,
+    /// Jump to a specific zero-based paragraph chunk, if it is still buffered.
+    SeekChunk {
+        index: usize,
+    },
+    /// Release leases and unload the model immediately, ignoring the idle timer.
+    UnloadNow,
+    /// Cancel a background job (download/export) registered in `pex_core::jobs`.
+    CancelJob {
+        id: String,
+    },
     SetSpeed {
         speed: f32,
     },
     UnloadModel,
     Status,
     ShutdownDaemon,
+}
+
+/// Coarse, UI-facing phase of the speak pipeline.
+///
+/// Derived by the daemon from audio playback, background speech tasks and the
+/// lifecycle snapshot. Error carries the last reported failure string.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechPhase {
+    #[default]
+    Idle,
+    Capturing,
+    LoadingModel,
+    Synthesizing,
+    Playing,
+    Paused,
+    Error(String),
+}
+
+impl SpeechPhase {
+    /// True while the pipeline holds (or is about to hold) a model lease or audio stream.
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Capturing
+                | Self::LoadingModel
+                | Self::Synthesizing
+                | Self::Playing
+                | Self::Paused
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +98,28 @@ pub struct DaemonStatus {
     pub total_sentences: usize,
     pub audio_stream_active: bool,
     pub rss_mb: u64,
+    /// Live pipeline phase. Older daemons omit this field (`Idle`).
+    #[serde(default)]
+    pub phase: SpeechPhase,
+    /// Short whitespace-collapsed preview of the text being spoken, when known.
+    #[serde(default)]
+    pub preview_text: Option<String>,
+    /// Zero-based index of the chunk currently being spoken.
+    ///
+    /// Chunks match `pex_core::chunking` (one `SpeechChunk` per paragraph), so
+    /// this is the paragraph chunk index. `current_sentence`/`total_sentences`
+    /// remain for older consumers.
+    #[serde(default)]
+    pub current_chunk: usize,
+    /// Total chunk count for the active speech; `0` when nothing has been queued.
+    #[serde(default)]
+    pub total_chunks: usize,
+    /// Seconds left before the idle timer offloads the model, when warm-idle.
+    #[serde(default)]
+    pub unload_in_secs: Option<u64>,
+    /// Resident set size of the worker process in MB, when a worker is running.
+    #[serde(default)]
+    pub worker_rss_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,4 +231,124 @@ pub fn le_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn status() -> DaemonStatus {
+        DaemonStatus {
+            pid: 7,
+            loaded_model: Some("kokoro-82m-int8".into()),
+            worker_pid: Some(8),
+            model_state: "active (1 leases)".into(),
+            idle_remaining_secs: None,
+            playback_state: "playing".into(),
+            current_sentence: 2,
+            total_sentences: 3,
+            audio_stream_active: true,
+            rss_mb: 42,
+            phase: SpeechPhase::Synthesizing,
+            preview_text: Some("hello there".into()),
+            current_chunk: 2,
+            total_chunks: 3,
+            unload_in_secs: Some(45),
+            worker_rss_mb: Some(210),
+        }
+    }
+
+    #[test]
+    fn round_trips_new_requests() {
+        let requests = [
+            DaemonRequest::NextChunk,
+            DaemonRequest::PrevChunk,
+            DaemonRequest::SeekChunk { index: 4 },
+            DaemonRequest::UnloadNow,
+            DaemonRequest::CancelJob {
+                id: "download:kokoro".into(),
+            },
+        ];
+        for request in requests {
+            let encoded = serde_json::to_string(&request).unwrap();
+            let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                serde_json::to_value(&request).unwrap()
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(DaemonRequest::SeekChunk { index: 2 }).unwrap(),
+            json!({"type": "seek_chunk", "index": 2})
+        );
+    }
+
+    #[test]
+    fn round_trips_status_with_new_fields() {
+        let encoded = serde_json::to_string(&status()).unwrap();
+        let decoded: DaemonStatus = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.phase, SpeechPhase::Synthesizing);
+        assert_eq!(decoded.preview_text.as_deref(), Some("hello there"));
+        assert_eq!(decoded.current_chunk, 2);
+        assert_eq!(decoded.total_chunks, 3);
+        assert_eq!(decoded.unload_in_secs, Some(45));
+        assert_eq!(decoded.worker_rss_mb, Some(210));
+        assert_eq!(decoded.current_sentence, 2);
+        assert_eq!(decoded.total_sentences, 3);
+    }
+
+    #[test]
+    fn status_from_older_daemon_defaults_new_fields() {
+        let legacy = json!({
+            "pid": 1,
+            "loaded_model": null,
+            "worker_pid": null,
+            "model_state": "unloaded",
+            "idle_remaining_secs": null,
+            "playback_state": "idle",
+            "current_sentence": 0,
+            "total_sentences": 0,
+            "audio_stream_active": false,
+            "rss_mb": 12,
+        });
+        let decoded: DaemonStatus = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.phase, SpeechPhase::Idle);
+        assert_eq!(decoded.preview_text, None);
+        assert_eq!(decoded.current_chunk, 0);
+        assert_eq!(decoded.total_chunks, 0);
+        assert_eq!(decoded.unload_in_secs, None);
+        assert_eq!(decoded.worker_rss_mb, None);
+        assert_eq!(decoded.rss_mb, 12);
+    }
+
+    #[test]
+    fn speech_phase_serializes_snake_case_and_reports_active() {
+        assert_eq!(
+            serde_json::to_value(SpeechPhase::Idle).unwrap(),
+            Value::String("idle".into())
+        );
+        assert_eq!(
+            serde_json::to_value(SpeechPhase::LoadingModel).unwrap(),
+            Value::String("loading_model".into())
+        );
+        assert_eq!(
+            serde_json::to_value(SpeechPhase::Error("boom".into())).unwrap(),
+            json!({ "error": "boom" })
+        );
+        for phase in [
+            SpeechPhase::Capturing,
+            SpeechPhase::LoadingModel,
+            SpeechPhase::Synthesizing,
+            SpeechPhase::Playing,
+            SpeechPhase::Paused,
+        ] {
+            assert!(phase.is_active(), "{phase:?} should be active");
+        }
+        for phase in [SpeechPhase::Idle, SpeechPhase::Error("boom".into())] {
+            assert!(!phase.is_active(), "{phase:?} should be inactive");
+        }
+        let decoded: SpeechPhase = serde_json::from_value(json!({"error": "boom"})).unwrap();
+        assert_eq!(decoded, SpeechPhase::Error("boom".into()));
+    }
 }
