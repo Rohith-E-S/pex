@@ -5,3 +5,5 @@ Cargo.lock
 *.mp3
 *.m4b
 .DS_Store
+__pycache__/
+*.pyc

@@ -36,6 +36,14 @@ pub struct LifecycleSnapshot {
     pub worker_pid: Option<u32>,
 }
 
+impl LifecycleSnapshot {
+    /// Seconds left before the idle worker is offloaded.
+    /// `None` unless the model is in its idle countdown.
+    pub fn unload_in_secs(&self) -> Option<u64> {
+        self.idle_remaining_secs
+    }
+}
+
 pub trait ModelBackendLifecycle: Send + Sync + 'static {
     fn load_model<'a>(
         &'a self,
@@ -250,6 +258,29 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
     }
 
     pub async fn force_unload(&self) -> Result<()> {
+        self.unload_immediately().await
+    }
+
+    /// Drop the worker right now, without waiting for the idle countdown.
+    /// Any outstanding leases are cancelled; callers must stop synthesizing first
+    /// so no new lease is acquired while the worker goes away.
+    pub async fn unload_now(&self) -> Result<()> {
+        self.unload_immediately().await
+    }
+
+    /// Seconds left before the idle worker is offloaded. Read-only: polling a
+    /// countdown must never extend the lease.
+    pub async fn idle_remaining_secs(&self) -> Option<u64> {
+        let g = self.inner.lock().await;
+        match (&g.state, g.idle_deadline) {
+            (ModelState::IdleCountdown, Some(d)) => {
+                Some(d.saturating_duration_since(Instant::now()).as_secs())
+            }
+            _ => None,
+        }
+    }
+
+    async fn unload_immediately(&self) -> Result<()> {
         {
             let mut g = self.inner.lock().await;
             if matches!(g.state, ModelState::Unloaded) {
@@ -269,6 +300,8 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
         res
     }
 
+    /// Read-only status snapshot. This never touches `idle_deadline`, so status
+    /// polling cannot keep an idle worker alive.
     pub async fn snapshot(&self) -> LifecycleSnapshot {
         let g = self.inner.lock().await;
         let idle_remaining_secs = match (&g.state, g.idle_deadline) {
@@ -361,6 +394,76 @@ mod tests {
         assert_eq!(snap.state, ModelState::Unloaded);
         assert_eq!(snap.loaded_model, None);
         assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.unloads.load(Ordering::SeqCst), 1);
+    }
+
+    fn fake_backend() -> Arc<FakeBackend> {
+        Arc::new(FakeBackend {
+            loads: AtomicUsize::new(0),
+            unloads: AtomicUsize::new(0),
+        })
+    }
+
+    #[tokio::test]
+    async fn status_polling_never_extends_the_idle_lease() {
+        let backend = fake_backend();
+        let mgr = ModelLifecycleManager::new(Arc::clone(&backend), Duration::from_millis(600));
+        let lease = mgr.acquire_lease("kokoro-82m-int8").await.unwrap();
+        drop(lease);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(mgr.snapshot().await.state, ModelState::IdleCountdown);
+
+        // A UI status loop polls every few ms; none of these reads may push the
+        // idle deadline back.
+        for _ in 0..20 {
+            let _ = mgr.snapshot().await;
+            let _ = mgr.idle_remaining_secs().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 200ms of polling + 500ms of quiet still exceeds the 600ms lease.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(mgr.snapshot().await.state, ModelState::Unloaded);
+        assert_eq!(backend.unloads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn unload_in_secs_counts_down_without_being_refreshed() {
+        let backend = fake_backend();
+        let mgr = ModelLifecycleManager::new(Arc::clone(&backend), Duration::from_millis(1500));
+        let lease = mgr.acquire_lease("kokoro-82m-int8").await.unwrap();
+        drop(lease);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let first = mgr.snapshot().await;
+        assert_eq!(first.state, ModelState::IdleCountdown);
+        assert_eq!(first.unload_in_secs(), Some(1));
+
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let later = mgr.snapshot().await;
+        assert_eq!(later.unload_in_secs(), Some(0));
+        assert_eq!(backend.unloads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unload_now_drops_the_worker_without_waiting() {
+        let backend = fake_backend();
+        let mgr = ModelLifecycleManager::new(Arc::clone(&backend), Duration::from_secs(60));
+        let lease = mgr.acquire_lease("kokoro-82m-int8").await.unwrap();
+        drop(lease);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(mgr.snapshot().await.state, ModelState::IdleCountdown);
+
+        mgr.unload_now().await.unwrap();
+        let snap = mgr.snapshot().await;
+        assert_eq!(snap.state, ModelState::Unloaded);
+        assert_eq!(snap.loaded_model, None);
+        assert_eq!(snap.worker_pid, None);
+        assert_eq!(mgr.idle_remaining_secs().await, None);
+        assert_eq!(backend.unloads.load(Ordering::SeqCst), 1);
+
+        // Unloading an already-unloaded model is a no-op.
+        mgr.unload_now().await.unwrap();
         assert_eq!(backend.unloads.load(Ordering::SeqCst), 1);
     }
 }

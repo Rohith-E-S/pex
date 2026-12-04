@@ -8,11 +8,13 @@ use pex_core::ipc::{DaemonRequest, DaemonStatus};
 use pex_core::voices::{VoiceProfile, VoiceStore};
 use pex_text::ingest::{self, Document};
 use pex_text::rules::RulesConfig;
-use rune::{AppSpec, Cx, El, TextEdit, TextStyle, Tx, col, el, row, text};
+use rune::{AppSpec, Cx, El, TextEdit, col};
 
 use crate::theme::stitch_theme;
 
 mod actions;
+mod bar;
+mod header;
 pub mod jobs;
 mod models;
 mod reader;
@@ -30,6 +32,9 @@ pub struct StudioState {
     pub document: Document,
     pub selected_chapter: usize,
     pub target: TextEdit,
+    pub rule_test: TextEdit,
+    pub show_all_models: bool,
+    pub active_chunk_override: Option<usize>,
     pub rules: RulesConfig,
     pub config: PexConfig,
     pub cloned_voices: Vec<VoiceProfile>,
@@ -68,6 +73,9 @@ impl Default for StudioState {
             ),
             selected_chapter: 0,
             target: TextEdit::default(),
+            rule_test: TextEdit::default(),
+            show_all_models: false,
+            active_chunk_override: None,
             rules: RulesConfig::load_or_default().unwrap_or_default(),
             config,
             cloned_voices: VoiceStore::load_or_default()
@@ -89,76 +97,10 @@ impl StudioState {
     }
 }
 
-// ------------------------------------------------------------- tab switching
-
-fn studio_tab(state: &mut StudioState, tab: StudioTab) {
-    state.tab = tab;
-}
-
-fn studio_reader(state: &mut StudioState, _: &mut Tx) {
-    studio_tab(state, StudioTab::Reader);
-}
-
-fn studio_rules(state: &mut StudioState, _: &mut Tx) {
-    studio_tab(state, StudioTab::Rules);
-}
-
-fn studio_voices(state: &mut StudioState, _: &mut Tx) {
-    studio_tab(state, StudioTab::Voices);
-}
-
-fn studio_models(state: &mut StudioState, _: &mut Tx) {
-    studio_tab(state, StudioTab::Models);
-}
-
 // -------------------------------------------------------------------- window
 
 fn studio_view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
     let st = stitch_theme();
-    let idle_badge = match (s.status.model_state.as_str(), s.status.idle_remaining_secs) {
-        ("unloaded", _) => "VRAM 0 (unloaded)".to_string(),
-        (_, Some(seconds)) => format!("Offload in {seconds}s"),
-        _ => s.status.model_state.clone(),
-    };
-    let tabs = row()
-        .w_full()
-        .center_y()
-        .gap(6.0)
-        .child(widgets::studio_tab_button(
-            "tab-reader",
-            "Reader",
-            s.tab == StudioTab::Reader,
-            studio_reader,
-        ))
-        .child(widgets::studio_tab_button(
-            "tab-rules",
-            "Rules",
-            s.tab == StudioTab::Rules,
-            studio_rules,
-        ))
-        .child(widgets::studio_tab_button(
-            "tab-voices",
-            "Voices",
-            s.tab == StudioTab::Voices,
-            studio_voices,
-        ))
-        .child(widgets::studio_tab_button(
-            "tab-models",
-            "Models & Setup",
-            s.tab == StudioTab::Models,
-            studio_models,
-        ))
-        .child(el().grow(1.0))
-        .child(
-            text(format!(
-                "Daemon · {} · {}",
-                s.status.playback_state, idle_badge
-            ))
-            .key("daemon-status")
-            .font(TextStyle::new(11.0, 400.0))
-            .color(st.text_muted),
-        );
-
     let content = match s.tab {
         StudioTab::Reader => reader::view(s, &st),
         StudioTab::Rules => rules::view(s, &st),
@@ -174,44 +116,9 @@ fn studio_view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
         .py(14.0)
         .gap(10.0)
         .fill(st.bg)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text("Pex Studio")
-                        .font(TextStyle::new(15.0, 700.0))
-                        .color(st.text)
-                        .grow(1.0),
-                )
-                .child(el().w(6.0).h(6.0).radius(9999.0).fill(st.green))
-                .child(
-                    text(s.message.clone())
-                        .key("studio-message")
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(st.text_muted),
-                ),
-        )
-        .child(tabs)
+        .child(header::view(s, &st))
         .child(content)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .pt(6.0)
-                .child(
-                    text("Pex Studio · Local TTS")
-                        .grow(1.0)
-                        .font(TextStyle::new(11.0, 400.0))
-                        .color(st.text_muted),
-                )
-                .child(
-                    text("v1.0.0")
-                        .font(TextStyle::new(11.0, 400.0))
-                        .color(st.text_muted),
-                ),
-        )
+        .child(bar::view(s, &st))
 }
 
 pub fn studio_spec() -> AppSpec<StudioState> {
@@ -236,6 +143,7 @@ mod tests {
     use super::actions::preview_voice;
     use super::*;
     use pex_core::catalog::EngineKind;
+    use pex_core::ipc::DaemonPhase;
     use pex_text::rules::prepare_speech;
     use rune::{Env, Runtime};
     use std::cell::{Cell, RefCell};
@@ -736,6 +644,212 @@ mod tests {
             .expect("the 7th curated voice has a layout")
             .0;
         (card, scroll, seventh)
+    }
+
+    /// A warm worker: a model is loaded, its RSS is known, and the idle lease is counting down.
+    fn warm_status() -> DaemonStatus {
+        DaemonStatus {
+            pid: 7,
+            loaded_model: Some("kokoro-82m-fp32".into()),
+            worker_pid: Some(99),
+            model_state: "idle_countdown".into(),
+            idle_remaining_secs: Some(52),
+            playback_state: "idle".into(),
+            phase: DaemonPhase::Idle,
+            unload_in_secs: Some(52),
+            worker_rss_mb: Some(88),
+            ..DaemonStatus::default()
+        }
+    }
+
+    fn studio_runtime(
+        state: StudioState,
+    ) -> (
+        Runtime<StudioState>,
+        std::sync::mpsc::Receiver<DaemonRequest>,
+    ) {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut rt = Runtime::new(state, studio_view, (860.0, 560.0), env);
+        rt.update(|s, _| s.action_tx = Some(tx));
+        rt.frame(0.0);
+        (rt, rx)
+    }
+
+    #[test]
+    fn lifecycle_pill_reports_status_without_touching_the_daemon() {
+        let (rt, rx) = studio_runtime(StudioState {
+            status: warm_status(),
+            ..Default::default()
+        });
+        assert_eq!(
+            text_of(&rt, "lifecycle-pill-label"),
+            "Warm · 88 MB · Unloads in 52s"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "rendering the status must never ask the daemon for anything"
+        );
+
+        let (rt, _rx) = studio_runtime(StudioState::default());
+        assert_eq!(text_of(&rt, "lifecycle-pill-label"), "Idle · 0 MB");
+
+        // A long message truncates instead of pushing the pill out of the window.
+        let (rt, _rx) = studio_runtime(StudioState {
+            status: warm_status(),
+            message: "Loading a very long model name that would otherwise overflow the header \
+                      and hide the lifecycle pill entirely"
+                .into(),
+            ..Default::default()
+        });
+        let [px, py, pw, ph] = rt.presented("lifecycle-pill").expect("lifecycle-pill").0;
+        assert!(
+            px + pw <= 840.0 && py + ph <= 34.6,
+            "lifecycle pill {px}+{pw} x {py}+{ph} escaped the header"
+        );
+    }
+
+    #[test]
+    fn lifecycle_pill_click_drops_the_worker() {
+        let (mut rt, rx) = studio_runtime(StudioState {
+            status: warm_status(),
+            ..Default::default()
+        });
+        click(&mut rt, "lifecycle-pill");
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::UnloadNow)),
+            "clicking the pill must unload the worker now"
+        );
+        let message = RefCell::new(String::new());
+        rt.update(|s, _| *message.borrow_mut() = s.message.clone());
+        assert_eq!(*message.borrow(), "Unloading worker...");
+    }
+
+    #[test]
+    fn bottom_bar_transport_persists_on_every_tab() {
+        let (mut rt, rx) = studio_runtime(StudioState::default());
+        for tab in ["tab-rules", "tab-voices", "tab-models", "tab-reader"] {
+            click(&mut rt, tab);
+            for key in ["bar-play", "bar-stop", "bar-prev", "bar-next", "bar-speed"] {
+                assert!(rt.find(key).is_some(), "{tab}: {key} is missing");
+            }
+            click(&mut rt, "bar-next");
+            assert!(
+                matches!(rx.try_recv(), Ok(DaemonRequest::NextChunk)),
+                "{tab}: Next must ask for the next chunk"
+            );
+            click(&mut rt, "bar-prev");
+            assert!(
+                matches!(rx.try_recv(), Ok(DaemonRequest::PrevChunk)),
+                "{tab}: Prev must ask for the previous chunk"
+            );
+        }
+        click(&mut rt, "bar-stop");
+        assert!(matches!(rx.try_recv(), Ok(DaemonRequest::Stop)));
+
+        // The bar sits inside the window padding instead of overflowing it.
+        let [bx, by, bw, bh] = rt.presented("studio-bar").expect("studio-bar").0;
+        assert!(
+            (bx - 20.0).abs() < 0.6,
+            "bar x {bx} should be the window padding"
+        );
+        assert!(
+            (bx + bw - 840.0).abs() < 0.6,
+            "bar right {} should respect the window padding",
+            bx + bw
+        );
+        assert!(
+            by + bh <= 546.6,
+            "bar bottom {} should stay above the window's bottom padding",
+            by + bh
+        );
+    }
+
+    #[test]
+    fn bottom_bar_play_pauses_resumes_or_speaks_the_chapter() {
+        // Idle: nothing loaded, so Play starts the selected chapter.
+        let (mut rt, rx) = studio_runtime(StudioState::default());
+        click(&mut rt, "bar-play");
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::Speak { .. })),
+            "Play on an idle daemon must speak the selected chapter"
+        );
+
+        // Playing: Play becomes Pause.
+        let (mut rt, rx) = studio_runtime(StudioState {
+            status: DaemonStatus {
+                playback_state: "playing".into(),
+                phase: DaemonPhase::Playing,
+                ..warm_status()
+            },
+            ..Default::default()
+        });
+        click(&mut rt, "bar-play");
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::Pause)),
+            "Play while playing must pause"
+        );
+
+        // Paused: Play resumes.
+        rt.update(|s, _| {
+            s.status.phase = DaemonPhase::Paused;
+            s.status.playback_state = "paused".into();
+        });
+        rt.frame(0.0);
+        click(&mut rt, "bar-play");
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::Resume)),
+            "Play while paused must resume"
+        );
+    }
+
+    #[test]
+    fn bottom_bar_speed_cycles_and_applies_live() {
+        let (mut rt, rx) = studio_runtime(StudioState::default());
+        let mut speeds = Vec::new();
+        for _ in 0..5 {
+            click(&mut rt, "bar-speed");
+            let sent = Cell::new(0.0_f32);
+            match rx.try_recv() {
+                Ok(DaemonRequest::SetSpeed { speed }) => sent.set(speed),
+                other => panic!("expected SetSpeed, got {other:?}"),
+            }
+            let configured = Cell::new(0.0_f32);
+            rt.update(|s, _| configured.set(s.config.default_speed));
+            assert!(
+                (configured.get() - sent.get()).abs() < f32::EPSILON,
+                "config speed {} disagrees with the request {}",
+                configured.get(),
+                sent.get()
+            );
+            speeds.push(sent.get());
+        }
+        // 1.0 is the default, so the cycle runs 1.25 -> 1.5 -> 2.0 -> 0.8 -> 1.0.
+        for (got, want) in speeds.iter().zip([1.25, 1.5, 2.0, 0.8, 1.0]) {
+            assert!(
+                (got - want).abs() < f32::EPSILON,
+                "cycled to {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn bottom_bar_chunk_counter_uses_reported_chunks() {
+        let (rt, _rx) = studio_runtime(StudioState::default());
+        assert_eq!(text_of(&rt, "bar-chunk"), "Ready");
+
+        let (rt, _rx) = studio_runtime(StudioState {
+            status: DaemonStatus {
+                current_chunk: 3,
+                total_chunks: 24,
+                ..warm_status()
+            },
+            ..Default::default()
+        });
+        assert_eq!(text_of(&rt, "bar-chunk"), "3 / 24");
     }
 
     #[test]

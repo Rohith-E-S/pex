@@ -610,17 +610,25 @@ fn ensure_ok(response: DaemonResponse) -> anyhow::Result<()> {
 
 fn print_status(status: &DaemonStatus) {
     println!("Daemon:       running (pid {})", status.pid);
+    println!("Phase:        {}", status.phase);
     println!(
         "Model:        {}",
         status.loaded_model.as_deref().unwrap_or("none")
     );
     println!("Model state:  {}", status.model_state);
+    if let Some(preview) = status.preview_text.as_deref() {
+        println!("Preview:      {preview}");
+    }
     println!(
         "Worker PID:   {}",
         status
             .worker_pid
             .map(|pid| pid.to_string())
             .unwrap_or_else(|| "none".into())
+    );
+    println!(
+        "Chunk:        {}/{}",
+        status.current_chunk, status.total_chunks
     );
     println!("Playback:     {}", status.playback_state);
     println!(
@@ -640,10 +648,13 @@ fn print_status(status: &DaemonStatus) {
             "inactive"
         }
     );
-    if let Some(seconds) = status.idle_remaining_secs {
+    if let Some(seconds) = status.unload_in_secs.or(status.idle_remaining_secs) {
         println!("Unload in:    {seconds}s");
     }
     println!("Memory:       {} MB RSS", status.rss_mb);
+    if let Some(mb) = status.worker_rss_mb {
+        println!("Worker:       {mb} MB RSS");
+    }
 }
 
 async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyhow::Result<()> {

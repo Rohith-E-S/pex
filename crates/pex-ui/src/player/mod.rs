@@ -1,22 +1,31 @@
-//! Always-available mini-player overlay: status, transport, speed, Studio launcher.
+//! Always-available mini-player overlay: status, chunk navigation, preview, Studio launcher.
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use pex_core::config::PexConfig;
-use pex_core::ipc::{DaemonRequest, DaemonStatus};
-use rune::{AppSpec, Cx, El, TextStyle, Tx, col, el, row, text};
+use pex_core::ipc::{DaemonPhase, DaemonRequest, DaemonStatus};
+use rune::{AppSpec, Cx, El, Key, KeyEvent, TextStyle, Tx, col, el, row, text};
 
 use crate::theme::{hex, stitch_theme};
 
 pub mod run;
 
-pub const MINI_SIZE: (f32, f32) = (560.0, 108.0);
+pub const MINI_SIZE: (f32, f32) = (560.0, 126.0);
+/// Characters kept in the one-line captured-text preview.
+pub const PREVIEW_CHARS: usize = 60;
+/// Segments in the lightweight phase progress bar.
+const BAR_SEGMENTS: usize = 22;
 
 #[derive(Clone)]
 pub struct UiState {
     pub status: DaemonStatus,
     pub loading_model: Option<String>,
     pub error: Option<String>,
+    /// Full text of the last capture/spoken request, kept for the Studio handoff.
+    pub last_text: Option<String>,
+    /// Advances on every status poll so the indeterminate bar visibly moves.
+    pub spinner: usize,
     pub action_tx: Option<Sender<DaemonRequest>>,
     pub read_sel_tx: Option<Sender<()>>,
     pub quit_tx: Option<Sender<()>>,
@@ -28,19 +37,14 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             status: DaemonStatus {
-                pid: 0,
-                loaded_model: None,
-                worker_pid: None,
                 model_state: "unloaded".into(),
-                idle_remaining_secs: None,
                 playback_state: "idle".into(),
-                current_sentence: 0,
-                total_sentences: 0,
-                audio_stream_active: false,
-                rss_mb: 0,
+                ..DaemonStatus::default()
             },
             loading_model: None,
             error: None,
+            last_text: None,
+            spinner: 0,
             action_tx: None,
             read_sel_tx: None,
             quit_tx: None,
@@ -58,9 +62,165 @@ impl UiState {
     }
 }
 
-fn chip_button(
+/// Collapse all whitespace and cut to [`PREVIEW_CHARS`] characters with an ellipsis.
+///
+/// Stale clipboard captures are otherwise indistinguishable from a fresh selection, so the
+/// overlay always shows this one line.
+pub(crate) fn truncate_preview(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= PREVIEW_CHARS {
+        return normalized;
+    }
+    let mut cut: String = normalized.chars().take(PREVIEW_CHARS).collect();
+    // Cut on a word boundary without dropping to an empty preview for one long word.
+    if let Some(space) = cut.rfind(' ') {
+        cut.truncate(space);
+    }
+    let end = cut.trim_end().len();
+    cut.truncate(end);
+    cut.push_str("...");
+    cut
+}
+
+/// What the mini-player currently reads as: the last capture/spoken text, else the daemon's
+/// preview of what it is speaking.
+pub(crate) fn active_text(s: &UiState) -> Option<String> {
+    s.last_text
+        .as_ref()
+        .filter(|t| !t.trim().is_empty())
+        .cloned()
+        .or_else(|| {
+            s.status
+                .preview_text
+                .as_ref()
+                .filter(|t| !t.trim().is_empty())
+                .cloned()
+        })
+}
+
+/// Phase label plus a determinate fraction where one exists (`None` means indeterminate).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PhaseProgress {
+    pub label: String,
+    pub fraction: Option<f32>,
+}
+
+/// Coarse progress for the overlay bar/fraction, driven only by the last reported status and
+/// local loading state — polling it never touches the daemon's worker or idle lease.
+pub(crate) fn phase_progress(s: &UiState) -> PhaseProgress {
+    let fraction = chunk_fraction(s);
+    let label = |label: String| PhaseProgress {
+        label,
+        fraction: None,
+    };
+
+    if let Some(err) = s.error.as_deref() {
+        return label(format!("Error · {err}"));
+    }
+    if let Some(model) = s.loading_model.as_deref() {
+        return match model {
+            "selection" => label("Capturing selection...".into()),
+            "model" => label("Loading model...".into()),
+            other => label(format!("Loading · {other}...")),
+        };
+    }
+    match &s.status.phase {
+        DaemonPhase::Capturing => label("Capturing selection...".into()),
+        DaemonPhase::LoadingModel => label("Loading model...".into()),
+        // A legacy status without `phase` still reports the model as loading.
+        DaemonPhase::Idle if s.status.model_state == "loading" => label("Loading model...".into()),
+        DaemonPhase::Synthesizing => PhaseProgress {
+            label: "Synthesizing...".into(),
+            fraction,
+        },
+        DaemonPhase::Playing => PhaseProgress {
+            label: "Speaking...".into(),
+            fraction,
+        },
+        DaemonPhase::Paused => PhaseProgress {
+            label: "Paused".into(),
+            fraction,
+        },
+        DaemonPhase::Error(message) => label(format!("Error · {message}")),
+        DaemonPhase::Idle => label("Idle".into()),
+    }
+}
+
+fn chunk_fraction(s: &UiState) -> Option<f32> {
+    let (done, total) = if s.status.total_chunks > 0 {
+        (s.status.current_chunk, s.status.total_chunks)
+    } else if s.status.total_sentences > 0 {
+        (s.status.current_sentence + 1, s.status.total_sentences)
+    } else {
+        return None;
+    };
+    Some((done as f32 / total as f32).clamp(0.0, 1.0))
+}
+
+fn state_label(s: &UiState) -> String {
+    if s.error.is_some()
+        || s.loading_model.is_some()
+        || s.status.model_state == "loading"
+        || matches!(
+            s.status.phase,
+            DaemonPhase::Capturing | DaemonPhase::LoadingModel | DaemonPhase::Error(_)
+        )
+    {
+        return phase_progress(s).label;
+    }
+    let model = s.status.loaded_model.as_deref().unwrap_or("model");
+    if s.status.playback_state.eq_ignore_ascii_case("playing") {
+        format!("Speaking · {model}")
+    } else if s.status.playback_state.eq_ignore_ascii_case("paused") {
+        format!("Paused · {model}")
+    } else if s.status.loaded_model.is_some() {
+        format!("Idle · {model}")
+    } else {
+        "Idle · Highlight text to read".to_string()
+    }
+}
+
+fn chapter_label(s: &UiState) -> String {
+    if s.status.total_chunks > 0 {
+        format!(
+            "Chunk {} / {}",
+            s.status.current_chunk.max(1).min(s.status.total_chunks),
+            s.status.total_chunks
+        )
+    } else if s.status.total_sentences > 0 {
+        format!(
+            "Paragraph {} / {}",
+            (s.status.current_sentence + 1).min(s.status.total_sentences),
+            s.status.total_sentences
+        )
+    } else {
+        "No speech queued".to_string()
+    }
+}
+
+/// Segmented bar: filled up to `fraction`, or a moving window while `fraction` is unknown.
+fn progress_bar(fraction: Option<f32>, tick: usize) -> El {
+    let head = tick % BAR_SEGMENTS;
+    let mut bar = row().key("progress-bar").w_full().h(3.0).gap(3.0);
+    for i in 0..BAR_SEGMENTS {
+        let active = match fraction {
+            Some(f) => i < ((f * BAR_SEGMENTS as f32).ceil() as usize).max(1),
+            None => (i + BAR_SEGMENTS - head) % BAR_SEGMENTS < 5,
+        };
+        bar = bar.child(
+            el().h(3.0)
+                .grow(1.0)
+                .radius(2.0)
+                .fill(hex(0xffffff, if active { 0.88 } else { 0.14 })),
+        );
+    }
+    bar
+}
+
+fn chip(
     key: &'static str,
-    label_txt: &str,
+    glyph: &str,
+    aria: &str,
     accent: bool,
     on_click: fn(&mut UiState, &mut Tx),
 ) -> El {
@@ -81,7 +241,7 @@ fn chip_button(
     };
     el().key(key)
         .role("button")
-        .label(label_txt)
+        .label(aria)
         .hit()
         .px(11.0)
         .py(5.0)
@@ -89,74 +249,137 @@ fn chip_button(
         .fill(bg)
         .border(1.0, border_color)
         .on_press_tx(on_click)
-        .child(text(label_txt).font(TextStyle::new(12.0, 500.0)).color(fg))
+        .child(text(glyph).font(TextStyle::new(12.0, 500.0)).color(fg))
+}
+
+fn chip_button(
+    key: &'static str,
+    label_txt: &str,
+    accent: bool,
+    on_click: fn(&mut UiState, &mut Tx),
+) -> El {
+    chip(key, label_txt, label_txt, accent, on_click)
 }
 
 fn launch_studio(s: &mut UiState, _: &mut Tx) {
-    let result = std::env::current_exe()
-        .map_err(|e| e.to_string())
-        .and_then(|exe| {
-            std::process::Command::new(exe)
-                .arg("--studio")
-                .arg("--socket")
-                .arg(&s.socket)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map(|mut child| {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                })
-                .map_err(|e| e.to_string())
-        });
+    let result = spawn_studio(&s.socket);
     if let Err(err) = result {
         s.error = Some(format!("Could not open Studio: {err}"));
     }
 }
 
+/// Write the Studio handoff payload (full text plus the active chunk) beside the config.
+pub(crate) fn handoff_path() -> PathBuf {
+    PexConfig::config_dir().join("studio_handoff.json")
+}
+
+pub(crate) fn write_handoff(path: &Path, text: &str, chunk_index: usize) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let payload = serde_json::json!({ "text": text, "chunk_index": chunk_index });
+    let raw = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    std::fs::write(path, raw).map_err(|e| e.to_string())
+}
+
+fn spawn_studio(socket: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe)
+        .arg("--studio")
+        .arg("--socket")
+        .arg(socket)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|mut child| {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Hand the active text to Studio before opening it, so Studio can pick it up on boot.
+fn open_in_studio(s: &mut UiState, _: &mut Tx) {
+    let text = active_text(s).unwrap_or_default();
+    let path = handoff_path();
+    if let Err(err) = write_handoff(&path, &text, s.status.current_chunk) {
+        s.error = Some(format!("Could not write Studio handoff: {err}"));
+        return;
+    }
+    if let Err(err) = spawn_studio(&s.socket) {
+        s.error = Some(format!("Could not open Studio: {err}"));
+    }
+}
+
+fn toggle_playback(s: &UiState) {
+    let req = if s.status.playback_state.eq_ignore_ascii_case("playing") {
+        DaemonRequest::Pause
+    } else {
+        DaemonRequest::Resume
+    };
+    s.send_action(req);
+}
+
+fn close_overlay(s: &mut UiState, tx: &mut Tx) {
+    if let Some(quit_tx) = &s.quit_tx {
+        let _ = quit_tx.send(());
+    }
+    tx.quit();
+}
+
+/// App-level keys: they arrive while nothing has focus, and never steal focus themselves.
+///
+/// Left/`p` previous chunk, Right/`n` next chunk, Space play/pause, Escape/`q` close.
+pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        return false;
+    }
+    match &ev.key {
+        Key::Left => {
+            s.send_action(DaemonRequest::PrevChunk);
+            true
+        }
+        Key::Right => {
+            s.send_action(DaemonRequest::NextChunk);
+            true
+        }
+        Key::Escape => {
+            close_overlay(s, tx);
+            true
+        }
+        Key::Text(typed) => match typed.as_str() {
+            "p" => {
+                s.send_action(DaemonRequest::PrevChunk);
+                true
+            }
+            "n" => {
+                s.send_action(DaemonRequest::NextChunk);
+                true
+            }
+            " " => {
+                toggle_playback(s);
+                true
+            }
+            "q" => {
+                close_overlay(s, tx);
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
     let st = stitch_theme();
-
-    let state_label = if let Some(err) = &s.error {
-        format!("Error: {err}")
-    } else if s.status.model_state == "loading" {
-        let model = s
-            .status
-            .loaded_model
-            .as_deref()
-            .or(s.loading_model.as_deref())
-            .unwrap_or("model");
-        format!("Loading · {model}...")
-    } else if s.status.playback_state.eq_ignore_ascii_case("playing") {
-        format!(
-            "Speaking · {}",
-            s.status.loaded_model.as_deref().unwrap_or("model")
-        )
-    } else if s.status.playback_state.eq_ignore_ascii_case("paused") {
-        format!(
-            "Paused · {}",
-            s.status.loaded_model.as_deref().unwrap_or("model")
-        )
-    } else if let Some(model) = &s.loading_model {
-        format!("Loading · {model}...")
-    } else if let Some(model) = &s.status.loaded_model {
-        format!("Idle · {model}")
-    } else {
-        "Idle · Highlight text to read".to_string()
-    };
-
-    let paragraph_txt = if s.status.total_sentences > 0 {
-        format!(
-            "Paragraph {} / {}",
-            (s.status.current_sentence + 1).min(s.status.total_sentences),
-            s.status.total_sentences
-        )
-    } else {
-        "Idle".to_string()
-    };
-
+    let phase = phase_progress(s);
+    let preview = active_text(s)
+        .map(|t| truncate_preview(&t))
+        .unwrap_or_default();
     let play_label = if s.status.playback_state.eq_ignore_ascii_case("playing") {
         "Pause"
     } else {
@@ -177,7 +400,7 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
             }
         })
         .child(
-            text(state_label)
+            text(state_label(s))
                 .key("state-label")
                 .grow(1.0)
                 .truncate()
@@ -194,12 +417,7 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
                 .radius(9999.0)
                 .center()
                 .fill(hex(0xffffff, 0.08))
-                .on_press_tx(|s: &mut UiState, tx: &mut Tx| {
-                    if let Some(quit_tx) = &s.quit_tx {
-                        let _ = quit_tx.send(());
-                    }
-                    tx.quit();
-                })
+                .on_press_tx(close_overlay)
                 .child(
                     text("×")
                         .font(TextStyle::new(14.0, 500.0))
@@ -207,32 +425,54 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
                 ),
         );
 
+    let preview_line = text(if preview.is_empty() {
+        "No captured text yet".to_string()
+    } else {
+        preview
+    })
+    .key("preview-text")
+    .w_full()
+    .truncate()
+    .font(TextStyle::new(12.0, 400.0))
+    .color(hex(0xffffff, if s.error.is_some() { 0.55 } else { 0.74 }));
+
     let controls = row()
         .w_full()
         .center_y()
-        .gap(8.0)
+        .gap(6.0)
         .child(
-            text(paragraph_txt)
+            text(chapter_label(s))
                 .key("paragraph-label")
                 .grow(1.0)
                 .truncate()
                 .font(TextStyle::new(12.0, 400.0))
                 .color(hex(0xffffff, 0.62)),
         )
-        .child(chip_button("read-sel", "Read", true, |s, _| {
+        .child(chip(
+            "prev-chunk",
+            "Prev",
+            "Previous chunk",
+            false,
+            |s, _| {
+                s.error = None;
+                s.send_action(DaemonRequest::PrevChunk);
+            },
+        ))
+        .child(chip_button("toggle", play_label, false, |s, _| {
+            toggle_playback(s);
+        }))
+        .child(chip("next-chunk", "Next", "Next chunk", false, |s, _| {
             s.error = None;
+            s.send_action(DaemonRequest::NextChunk);
+        }))
+        .child(chip_button("read-sel", "Read", true, |s, _| {
+            // Show capture feedback right away; the capture runs on a background thread.
+            s.error = None;
+            s.status.phase = DaemonPhase::Capturing;
             s.loading_model = Some("selection".into());
             if let Some(tx) = &s.read_sel_tx {
                 let _ = tx.send(());
             }
-        }))
-        .child(chip_button("toggle", play_label, false, |s, _| {
-            let req = if s.status.playback_state.eq_ignore_ascii_case("playing") {
-                DaemonRequest::Pause
-            } else {
-                DaemonRequest::Resume
-            };
-            s.send_action(req);
         }))
         .child(chip_button(
             "speed",
@@ -246,19 +486,27 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
                 });
             },
         ))
-        .child(chip_button("studio", "Studio", false, launch_studio));
+        .child(chip_button("studio", "Studio", false, launch_studio))
+        .child(chip_button(
+            "mini-open-studio",
+            "Open",
+            false,
+            open_in_studio,
+        ));
 
     col()
         .key("mini-player")
         .w_full()
         .h_full()
-        .px(20.0)
-        .py(14.0)
-        .gap(12.0)
+        .px(18.0)
+        .py(12.0)
+        .gap(8.0)
         .radius(16.0)
         .fill(st.overlay_bg)
         .border(1.0, st.border_subtle)
         .child(header)
+        .child(preview_line)
+        .child(progress_bar(phase.fraction, s.spinner))
         .child(controls)
 }
 
@@ -269,23 +517,38 @@ pub fn app_spec() -> AppSpec<UiState> {
             ("loading", |s| {
                 s.status.model_state = "loading".into();
                 s.status.loaded_model = Some("kokoro-82m-int8".into());
+                s.status.phase = DaemonPhase::LoadingModel;
+            }),
+            ("capturing", |s| {
+                s.status.phase = DaemonPhase::Capturing;
+                s.loading_model = Some("selection".into());
+                s.status.preview_text = Some(
+                    "The quick brown fox jumps over the lazy dog, which is exactly the stale clipboard text this preview is meant to expose to the reader."
+                        .into(),
+                );
             }),
             ("playing", |s| {
                 s.status.loaded_model = Some("kokoro-82m-int8".into());
                 s.status.model_state = "idle_countdown".into();
                 s.status.idle_remaining_secs = Some(52);
                 s.status.playback_state = "playing".into();
+                s.status.phase = DaemonPhase::Playing;
                 s.status.current_sentence = 1;
                 s.status.total_sentences = 5;
+                s.status.current_chunk = 2;
+                s.status.total_chunks = 6;
+                s.status.preview_text = Some("The quick brown fox jumps over the lazy dog".into());
             }),
             ("paused", |s| {
                 s.status.loaded_model = None;
                 s.status.model_state = "unloaded".into();
                 s.status.playback_state = "paused".into();
+                s.status.phase = DaemonPhase::Paused;
                 s.status.current_sentence = 2;
                 s.status.total_sentences = 5;
             }),
         ],
+        on_key: Some(on_key),
         ..AppSpec::new("Pex Mini-Player", MINI_SIZE, UiState::default, view)
     }
 }
@@ -293,15 +556,12 @@ pub fn app_spec() -> AppSpec<UiState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Runtime};
+    use rune::{Env, Mods, Runtime};
     use std::sync::mpsc;
 
-    #[test]
-    fn mini_player_buttons_dispatch_daemon_actions() {
-        let (tx, rx) = mpsc::channel();
-        let state = UiState {
+    fn test_state() -> UiState {
+        UiState {
             status: DaemonStatus {
-                pid: 1,
                 loaded_model: Some("kokoro-82m-int8".into()),
                 worker_pid: Some(99),
                 model_state: "idle_countdown".into(),
@@ -311,25 +571,43 @@ mod tests {
                 total_sentences: 4,
                 audio_stream_active: true,
                 rss_mb: 10,
+                pid: 1,
+                phase: DaemonPhase::Playing,
+                preview_text: Some("The quick brown fox".into()),
+                current_chunk: 1,
+                total_chunks: 4,
+                unload_in_secs: None,
+                worker_rss_mb: Some(88),
             },
-            loading_model: None,
-            error: None,
+            ..Default::default()
+        }
+    }
+
+    fn runtime(state: UiState) -> Runtime<UiState> {
+        Runtime::new(
+            state,
+            view,
+            MINI_SIZE,
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        )
+    }
+
+    #[test]
+    fn mini_player_buttons_dispatch_daemon_actions() {
+        let (tx, rx) = mpsc::channel();
+        let state = UiState {
             action_tx: Some(tx),
-            read_sel_tx: None,
-            quit_tx: None,
-            socket: PexConfig::socket_path(),
-            speed_index: 0,
+            ..test_state()
         };
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(state, view, MINI_SIZE, env);
+        let mut rt = runtime(state);
         rt.frame(0.0);
 
-        let (tx, ty) = rt.find("toggle").unwrap();
-        rt.pointer_down(tx, ty);
-        rt.pointer_up(tx, ty);
+        let (tx_, ty) = rt.find("toggle").unwrap();
+        rt.pointer_down(tx_, ty);
+        rt.pointer_up(tx_, ty);
         rt.frame(1.0 / 60.0);
         assert!(matches!(rx.try_recv(), Ok(DaemonRequest::Pause)));
 
@@ -347,19 +625,21 @@ mod tests {
         let (sel_tx, sel_rx) = mpsc::channel();
         let state = UiState {
             read_sel_tx: Some(sel_tx),
+            status: DaemonStatus {
+                playback_state: "idle".into(),
+                ..DaemonStatus::default()
+            },
             ..Default::default()
         };
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(state, view, MINI_SIZE, env);
+        let mut rt = runtime(state);
         rt.frame(0.0);
         let (rx, ry) = rt.find("read-sel").unwrap();
         rt.pointer_down(rx, ry);
         rt.pointer_up(rx, ry);
         rt.frame(1.0 / 60.0);
         assert!(sel_rx.try_recv().is_ok());
+        assert_eq!(rt.state.status.phase, DaemonPhase::Capturing);
+        assert_eq!(rt.state.loading_model.as_deref(), Some("selection"));
     }
 
     #[test]
@@ -369,11 +649,7 @@ mod tests {
             quit_tx: Some(quit_tx),
             ..Default::default()
         };
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(state, view, MINI_SIZE, env);
+        let mut rt = runtime(state);
         rt.frame(0.0);
         let (cx, cy) = rt.find("close").unwrap();
         assert!((0.0..=MINI_SIZE.0).contains(&cx));
@@ -391,11 +667,7 @@ mod tests {
             action_tx: Some(tx),
             ..Default::default()
         };
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(state.clone(), view, MINI_SIZE, env);
+        let mut rt = runtime(state);
         rt.frame(0.0);
         let (x, y) = rt.find("speed").unwrap();
         rt.pointer_down(x, y);
@@ -404,5 +676,151 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(DaemonRequest::SetSpeed { speed }) if (speed - 1.25).abs() < f32::EPSILON)
         );
+    }
+
+    #[test]
+    fn chunk_buttons_dispatch_prev_and_next_chunk() {
+        let (tx, rx) = mpsc::channel();
+        let state = UiState {
+            action_tx: Some(tx),
+            ..test_state()
+        };
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+
+        for (key, expected) in [
+            ("prev-chunk", DaemonRequest::PrevChunk),
+            ("next-chunk", DaemonRequest::NextChunk),
+        ] {
+            let (x, y) = rt.find(key).unwrap();
+            assert!((0.0..=MINI_SIZE.0).contains(&x), "{key} inside width");
+            assert!((0.0..=MINI_SIZE.1).contains(&y), "{key} inside height");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            let got = rx.try_recv().expect("chunk request");
+            assert_eq!(
+                std::mem::discriminant(&got),
+                std::mem::discriminant(&expected),
+                "{key} dispatched {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_shortcuts_navigate_chunks_toggle_and_close() {
+        let (tx, rx) = mpsc::channel();
+        let (quit_tx, quit_rx) = mpsc::channel();
+        let state = UiState {
+            action_tx: Some(tx),
+            quit_tx: Some(quit_tx),
+            ..test_state()
+        };
+        let mut rt = runtime(state);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        for key in [Key::Right, Key::Text("n".into())] {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(matches!(rx.try_recv(), Ok(DaemonRequest::NextChunk)));
+        }
+        for key in [Key::Left, Key::Text("p".into())] {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(matches!(rx.try_recv(), Ok(DaemonRequest::PrevChunk)));
+        }
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rx.try_recv(), Ok(DaemonRequest::Pause)));
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(quit_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn preview_truncates_to_one_line() {
+        let wrapped = "  The   quick\n brown\tfox \n jumps over the lazy dog and then keeps going \
+                      past sixty characters so the preview has to be cut down somewhere.";
+        let preview = truncate_preview(wrapped);
+        assert!(preview.starts_with("The quick brown fox"), "{preview}");
+        assert!(preview.ends_with("..."), "{preview}");
+        assert!(
+            !preview.contains('\n') && !preview.contains("  "),
+            "{preview}"
+        );
+        assert!(preview.chars().count() <= PREVIEW_CHARS + 3, "{preview}");
+
+        assert_eq!(truncate_preview("  short\n text "), "short text");
+        assert_eq!(truncate_preview("   "), "");
+    }
+
+    #[test]
+    fn preview_text_falls_back_to_daemon_status() {
+        let mut s = UiState::default();
+        assert_eq!(active_text(&s), None);
+        s.status.preview_text = Some("from status".into());
+        assert_eq!(active_text(&s).as_deref(), Some("from status"));
+        s.last_text = Some("last captured".into());
+        assert_eq!(active_text(&s).as_deref(), Some("last captured"));
+    }
+
+    #[test]
+    fn studio_handoff_writes_text_and_chunk_index() {
+        let dir = std::env::temp_dir().join(format!("pex-handoff-{}", std::process::id()));
+        let path = dir.join("studio_handoff.json");
+        write_handoff(&path, "Hello handoff", 3).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["text"], "Hello handoff");
+        assert_eq!(parsed["chunk_index"], 3);
+        assert!(handoff_path().ends_with("studio_handoff.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_in_studio_button_is_present() {
+        let mut rt = runtime(test_state());
+        rt.frame(0.0);
+        assert!(rt.find("mini-open-studio").is_some());
+    }
+
+    #[test]
+    fn phase_progress_prefers_immediate_capture_feedback() {
+        let mut s = UiState::default();
+        s.loading_model = Some("selection".into());
+        s.status.phase = DaemonPhase::Idle;
+        assert_eq!(phase_progress(&s).label, "Capturing selection...");
+        assert!(phase_progress(&s).fraction.is_none());
+
+        s.loading_model = None;
+        s.status.phase = DaemonPhase::Capturing;
+        assert_eq!(phase_progress(&s).label, "Capturing selection...");
+
+        s.status.phase = DaemonPhase::LoadingModel;
+        assert_eq!(phase_progress(&s).label, "Loading model...");
+
+        s.status.phase = DaemonPhase::Synthesizing;
+        s.status.current_chunk = 2;
+        s.status.total_chunks = 4;
+        let progress = phase_progress(&s);
+        assert_eq!(progress.label, "Synthesizing...");
+        assert_eq!(progress.fraction, Some(0.5));
+
+        s.error = Some("no selection".into());
+        assert!(phase_progress(&s).label.contains("no selection"));
     }
 }

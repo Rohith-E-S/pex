@@ -315,7 +315,7 @@ fn empty_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pex_core::ipc::{DaemonStatus, write_json_frame};
+    use pex_core::ipc::{DaemonPhase, DaemonStatus, write_json_frame};
     use tokio::{net::UnixListener, task::JoinHandle};
 
     async fn mock_daemon(responses: Vec<DaemonResponse>) -> (PathBuf, JoinHandle<()>) {
@@ -356,6 +356,12 @@ mod tests {
             total_sentences: 0,
             audio_stream_active: false,
             rss_mb: 1,
+            phase: DaemonPhase::Idle,
+            preview_text: None,
+            current_chunk: 0,
+            total_chunks: 0,
+            unload_in_secs: None,
+            worker_rss_mb: None,
         }
     }
 

@@ -265,6 +265,9 @@ pub struct AudioSnapshot {
     pub playback_state: PlaybackState,
     pub current_paragraph: usize,
     pub total_paragraphs: usize,
+    /// 1-based index of the chunk (queued segment) being played; 0 when the queue is empty.
+    pub current_chunk: usize,
+    pub total_chunks: usize,
     pub stream_active: bool,
 }
 
@@ -559,6 +562,19 @@ impl AudioPlayer {
         drop(s);
         self.ensure_stream();
     }
+    /// Jump to a 1-based chunk (queued segment) index, clamped to the queue.
+    pub async fn seek_chunk(&self, index: usize) {
+        let mut s = self.inner.state.lock().unwrap();
+        if s.segments.is_empty() {
+            return;
+        }
+        let target = index.clamp(1, s.segments.len()) - 1;
+        s.position = target;
+        s.sample_offset = 0;
+        s.current_paragraph = s.segments[target].paragraph_index;
+        drop(s);
+        self.ensure_stream();
+    }
     pub async fn set_bridge_speed(&self, new_speed: f32) {
         let speed = if new_speed.is_finite() {
             new_speed.clamp(0.5, 3.0)
@@ -596,6 +612,12 @@ impl AudioPlayer {
             playback_state: s.playback_state,
             current_paragraph: if total == 0 { 0 } else { s.current_paragraph },
             total_paragraphs: total,
+            current_chunk: if s.segments.is_empty() {
+                0
+            } else {
+                (s.position + 1).min(s.segments.len())
+            },
+            total_chunks: s.segments.len(),
             stream_active: s.stream_active,
         }
     }
@@ -1019,6 +1041,29 @@ mod tests {
         assert_eq!(player.snapshot().await.current_paragraph, 12);
         player.prev_paragraph().await;
         assert_eq!(player.snapshot().await.current_paragraph, 11);
+    }
+    #[tokio::test]
+    async fn chunk_seek_clamps_to_the_queued_segments() {
+        let player = AudioPlayer::new_headless(10);
+        player.enqueue_segments(segments(), true).await.unwrap();
+        let snapshot = player.snapshot().await;
+        assert_eq!(snapshot.total_chunks, 3);
+        assert_eq!(snapshot.current_chunk, 1);
+
+        player.seek_chunk(3).await;
+        let snapshot = player.snapshot().await;
+        assert_eq!(snapshot.current_chunk, 3);
+        assert_eq!(snapshot.current_paragraph, 12);
+
+        player.seek_chunk(99).await;
+        assert_eq!(player.snapshot().await.current_chunk, 3);
+        player.seek_chunk(0).await;
+        assert_eq!(player.snapshot().await.current_chunk, 1);
+        assert_eq!(player.snapshot().await.current_paragraph, 10);
+
+        player.stop().await;
+        assert_eq!(player.snapshot().await.current_chunk, 0);
+        assert_eq!(player.snapshot().await.total_chunks, 0);
     }
     #[tokio::test]
     async fn drops_headless_stream_after_idle_timeout() {
