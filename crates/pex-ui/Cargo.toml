@@ -9,6 +9,7 @@ name = "pex-ui"
 path = "src/main.rs"
 
 [dependencies]
+pex-audio = { path = "../pex-audio" }
 pex-core = { path = "../pex-core" }
 pex-platform = { path = "../pex-platform" }
 pex-text = { path = "../pex-text" }

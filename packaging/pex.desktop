@@ -9,3 +9,16 @@ Icon=pex
 Terminal=false
 Categories=AudioVideo;Utility;
 Keywords=tts;speech;read;aloud;voice;
+Actions=ReadSelection;OpenStudio;StopPlayback;
+
+[Desktop Action ReadSelection]
+Name=Read Selection Aloud
+Exec=pex trigger read-selection
+
+[Desktop Action OpenStudio]
+Name=Open Pex Studio
+Exec=pex ui --studio
+
+[Desktop Action StopPlayback]
+Name=Stop Playback
+Exec=pex stop

@@ -2,19 +2,24 @@
 
 use pex_core::config::CodeBlockMode;
 use pex_text::rules::prepare_speech;
-use rune::{El, TextStyle, Tx, col, el, row, text};
+use rune::tok::type_;
+use rune::{El, TextStyle, Tx, col, el, row, text, text_input};
 
 use crate::theme::StitchTheme;
 
 use super::StudioState;
 use super::actions::{
-    cycle_code_mode, load_default_rules, save_configs, toggle_collapse_urls, toggle_strip_markdown,
+    cycle_code_mode, load_default_rules, save_configs, speak_rule_test, toggle_collapse_urls,
+    toggle_strip_markdown,
 };
 use super::widgets::{studio_button, studio_card, studio_green_button};
 
 pub fn view(s: &StudioState, st: &StitchTheme) -> El {
-    let preview_source =
-        "# Example heading\nVisit https://example.com and read `cargo test` with k8s.";
+    let preview_source = if s.rule_test_text.text.trim().is_empty() {
+        "# Example heading\nVisit https://example.com and read `cargo test` with k8s."
+    } else {
+        s.rule_test_text.text.as_str()
+    };
     let preview = prepare_speech(
         preview_source,
         Some("pex-studio"),
@@ -149,7 +154,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
             cycle_code_mode,
         ))
         .child(
-            studio_card(&st)
+            studio_card(st)
                 .child(
                     row()
                         .w_full()
@@ -181,7 +186,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                 ),
         )
         .child(
-            studio_card(&st)
+            studio_card(st)
                 .child(
                     row()
                         .w_full()
@@ -229,7 +234,21 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                 ),
         )
         .child(
-            studio_card(&st)
+            text_input(&s.rule_test_text, type_::BODY)
+                .key("rule-test-input")
+                .label("Text to test")
+                .placeholder("Type or paste text to hear with these rules", st.text_dim)
+                .color(st.text)
+                .w_full()
+                .h(52.0)
+                .padding(8.0)
+                .radius(8.0)
+                .fill(st.base)
+                .border(1.0, st.border)
+                .on_edit(|state: &mut StudioState| &mut state.rule_test_text),
+        )
+        .child(
+            studio_card(st)
                 .grow(1.0)
                 .child(
                     row()
@@ -289,6 +308,12 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                     "Load Defaults",
                     false,
                     load_default_rules,
+                ))
+                .child(studio_button(
+                    "speak-rule-test",
+                    "Speak Test",
+                    false,
+                    speak_rule_test,
                 ))
                 .child(studio_green_button(
                     "save-config",

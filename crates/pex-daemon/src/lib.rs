@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use pex_audio::{AudioPlayer, AudioSegment, ExportChapter, export_chapters};
+use pex_audio::{AudioPlayer, AudioSegment, ExportChapter, PlaybackState, export_chapters};
 use pex_core::{
     PexError, Result,
     catalog::{EngineKind, RuntimeKind, find_model, installed_models},
@@ -15,10 +15,10 @@ use pex_core::{
     config::PexConfig,
     hardware::{HardwareProfile, LoadFitDecision},
     ipc::{
-        DaemonRequest, DaemonResponse, DaemonStatus, WorkerRequest, WorkerResponse,
+        DaemonRequest, DaemonResponse, DaemonStatus, SpeechPhase, WorkerRequest, WorkerResponse,
         le_bytes_to_f32_vec, read_json_frame, read_raw_frame, write_json_frame,
     },
-    lifecycle::{ModelBackendLifecycle, ModelLifecycleManager},
+    lifecycle::{ModelBackendLifecycle, ModelLifecycleManager, ModelState},
     voices::VoiceStore,
 };
 use pex_text::{
@@ -343,6 +343,42 @@ struct ActiveSpeech {
     handle: JoinHandle<()>,
 }
 
+/// Metadata advertised through `DaemonStatus` for the active speech.
+///
+/// Kept separate from [`ActiveSpeech`] so the spawned pipeline task can report
+/// failures while the status handler only needs a short lock.
+#[derive(Default)]
+struct SpeechMeta {
+    preview_text: Option<String>,
+    total_chunks: usize,
+    startup_phase: SpeechPhase,
+    error: Option<String>,
+}
+
+/// Collapse whitespace runs inside each paragraph while keeping paragraph
+/// breaks (`\n\n`), so `pex_core::chunking` still yields one chunk per paragraph.
+fn normalize_whitespace(text: &str) -> String {
+    text.split("\n\n")
+        .map(|paragraph| paragraph.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|paragraph| !paragraph.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// At most 80 chars of the whitespace-collapsed speech text, ellipsis included.
+fn preview_of(text: &str) -> Option<String> {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    let total = flat.chars().count();
+    let mut preview: String = flat.chars().take(79).collect();
+    if total > 79 {
+        preview.push('…');
+    }
+    Some(preview)
+}
+
 pub struct PexDaemon {
     config: PexConfig,
     active_speed: Mutex<f32>,
@@ -350,6 +386,7 @@ pub struct PexDaemon {
     lifecycle: Arc<ModelLifecycleManager<WorkerProcessBackend>>,
     worker: Arc<WorkerProcessBackend>,
     speech: Mutex<Option<ActiveSpeech>>,
+    speech_meta: Arc<Mutex<SpeechMeta>>,
 }
 
 impl PexDaemon {
@@ -381,7 +418,12 @@ impl PexDaemon {
             lifecycle,
             worker,
             speech: Mutex::new(None),
+            speech_meta: Arc::new(Mutex::new(SpeechMeta::default())),
         })
+    }
+
+    async fn reset_speech_meta(&self) {
+        *self.speech_meta.lock().await = SpeechMeta::default();
     }
 
     async fn cancel_speech(&self) {
@@ -391,25 +433,25 @@ impl PexDaemon {
         self.audio.stop().await;
     }
 
-    fn status_rss_mb() -> u64 {
-        let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
-            return 0;
-        };
-        let Some(resident_pages) = statm
+    /// Resident set size of `pid` in MB, or None when `/proc` is unavailable.
+    fn pid_rss_mb(pid: u32) -> Option<u64> {
+        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let resident_pages = statm
             .split_whitespace()
             .nth(1)
-            .and_then(|v| v.parse::<u64>().ok())
-        else {
-            return 0;
-        };
+            .and_then(|v| v.parse::<u64>().ok())?;
         #[cfg(target_os = "linux")]
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         #[cfg(not(target_os = "linux"))]
         let page_size = 4096;
         if page_size <= 0 {
-            return 0;
+            return None;
         }
-        resident_pages.saturating_mul(page_size as u64) / (1024 * 1024)
+        Some(resident_pages.saturating_mul(page_size as u64) / (1024 * 1024))
+    }
+
+    fn status_rss_mb() -> u64 {
+        Self::pid_rss_mb(std::process::id()).unwrap_or(0)
     }
 
     fn effective_config(&self) -> PexConfig {
@@ -448,8 +490,17 @@ impl PexDaemon {
         voice: Option<String>,
         speed: Option<f32>,
         app_id: Option<String>,
+        start_chunk: Option<usize>,
     ) -> Result<()> {
         self.cancel_speech().await;
+        // Publish "Capturing" while text preparation runs; the chunk plan may reset it.
+        {
+            let mut meta = self.speech_meta.lock().await;
+            *meta = SpeechMeta {
+                startup_phase: SpeechPhase::Capturing,
+                ..SpeechMeta::default()
+            };
+        }
         let config = self.effective_config();
         let rules = RulesConfig::load_or_default().unwrap_or_default();
         let prepared = prepare_speech(&text, app_id.as_deref(), &config.hygiene, &rules);
@@ -472,9 +523,11 @@ impl PexDaemon {
             },
         )?;
         if hook.skip {
+            self.reset_speech_meta().await;
             return Ok(());
         }
-        let cleaned = hook.text;
+        let cleaned = normalize_whitespace(&hook.text);
+        let preview = preview_of(&cleaned);
         let model_id = hook.model_id.unwrap_or(base_model);
         let voice = hook.voice.unwrap_or(base_voice);
         let speed = hook.speed.unwrap_or(base_speed);
@@ -497,16 +550,51 @@ impl PexDaemon {
             config.burst_long_window_chars,
         );
         if plan.windows.is_empty() {
+            self.reset_speech_meta().await;
             return Ok(());
+        }
+        let total_chunks: usize = plan.windows.iter().map(Vec::len).sum();
+        if let Some(start) = start_chunk
+            && start >= total_chunks
+        {
+            return Err(PexError::Config(format!(
+                "chunk {start} is out of range for {total_chunks} chunks"
+            )));
+        }
+        // Read-only snapshot: polling state must never renew a lease or delay offload.
+        let lifecycle_snapshot = self.lifecycle.snapshot().await;
+        let model_ready = lifecycle_snapshot.loaded_model.as_deref() == Some(model_id.as_str())
+            && matches!(
+                lifecycle_snapshot.state,
+                ModelState::Active { .. } | ModelState::IdleCountdown
+            );
+        {
+            let mut meta = self.speech_meta.lock().await;
+            meta.preview_text = preview;
+            meta.total_chunks = total_chunks;
+            meta.startup_phase = if model_ready {
+                SpeechPhase::Synthesizing
+            } else {
+                SpeechPhase::LoadingModel
+            };
+            meta.error = None;
         }
         let lifecycle = Arc::clone(&self.lifecycle);
         let worker = Arc::clone(&self.worker);
         let audio = self.audio.clone();
+        let speech_meta = Arc::clone(&self.speech_meta);
         let task = tokio::spawn(async move {
+            let start_chunk = start_chunk.unwrap_or(0);
             let mut first_chunk = true;
             let mut startup_buffer = Vec::new();
             let mut startup_seconds = 0.0;
             for window in plan.windows {
+                if window
+                    .last()
+                    .is_some_and(|chunk| chunk.paragraph_index < start_chunk)
+                {
+                    continue;
+                }
                 let lease = match lifecycle.acquire_lease(&model_id).await {
                     Ok(lease) => lease,
                     Err(error) => {
@@ -516,10 +604,17 @@ impl PexDaemon {
                                 .await;
                         }
                         tracing::error!("speech model acquisition failed: {error}");
+                        speech_meta.lock().await.error =
+                            Some(format!("model acquisition failed: {error}"));
                         return;
                     }
                 };
                 for chunk in window {
+                    // Starting mid-chapter: synthesize only from the requested
+                    // paragraph onward, keeping absolute chunk indices visible.
+                    if chunk.paragraph_index < start_chunk {
+                        continue;
+                    }
                     let (sample_rate, samples) =
                         match worker.synthesize(&chunk.text, &voice, speed).await {
                             Ok(audio) => audio,
@@ -530,6 +625,8 @@ impl PexDaemon {
                                         .await;
                                 }
                                 tracing::error!("speech synthesis failed: {error}");
+                                speech_meta.lock().await.error =
+                                    Some(format!("synthesis failed: {error}"));
                                 return;
                             }
                         };
@@ -550,6 +647,8 @@ impl PexDaemon {
                             .await
                         {
                             tracing::error!("audio enqueue failed: {error}");
+                            speech_meta.lock().await.error =
+                                Some(format!("audio enqueue failed: {error}"));
                             return;
                         }
                         first_chunk = false;
@@ -557,15 +656,19 @@ impl PexDaemon {
                     }
                     if let Err(error) = audio.enqueue_segments(vec![segment], false).await {
                         tracing::error!("audio enqueue failed: {error}");
+                        speech_meta.lock().await.error =
+                            Some(format!("audio enqueue failed: {error}"));
                         return;
                     }
                 }
                 drop(lease);
             }
-            if first_chunk && !startup_buffer.is_empty() {
-                if let Err(error) = audio.enqueue_segments(startup_buffer, true).await {
-                    tracing::error!("audio enqueue failed: {error}");
-                }
+            if first_chunk
+                && !startup_buffer.is_empty()
+                && let Err(error) = audio.enqueue_segments(startup_buffer, true).await
+            {
+                tracing::error!("audio enqueue failed: {error}");
+                speech_meta.lock().await.error = Some(format!("audio enqueue failed: {error}"));
             }
         });
         *self.speech.lock().await = Some(ActiveSpeech { handle: task });
@@ -581,7 +684,11 @@ impl PexDaemon {
                 speed,
                 app_id,
                 coalesce: _,
-            } => match self.speak(text, model_id, voice, speed, app_id).await {
+                start_chunk,
+            } => match self
+                .speak(text, model_id, voice, speed, app_id, start_chunk)
+                .await
+            {
                 Ok(()) => DaemonResponse::Ok {
                     message: "speech queued".into(),
                 },
@@ -611,6 +718,7 @@ impl PexDaemon {
             },
             DaemonRequest::Stop => {
                 self.cancel_speech().await;
+                self.reset_speech_meta().await;
                 DaemonResponse::Ok {
                     message: "stopped".into(),
                 }
@@ -627,6 +735,29 @@ impl PexDaemon {
                     message: "moved to previous paragraph".into(),
                 }
             }
+            DaemonRequest::NextChunk => {
+                self.audio.next_paragraph().await;
+                DaemonResponse::Ok {
+                    message: "next chunk".into(),
+                }
+            }
+            DaemonRequest::PrevChunk => {
+                self.audio.prev_paragraph().await;
+                DaemonResponse::Ok {
+                    message: "previous chunk".into(),
+                }
+            }
+            DaemonRequest::SeekChunk { index } => {
+                if self.audio.seek_paragraph(index).await {
+                    DaemonResponse::Ok {
+                        message: format!("seeked to chunk {index}"),
+                    }
+                } else {
+                    DaemonResponse::Error {
+                        message: format!("chunk {index} is not buffered yet"),
+                    }
+                }
+            }
             DaemonRequest::SetSpeed { speed } => {
                 let clamped = if speed.is_finite() {
                     speed.clamp(0.5, 3.0)
@@ -641,6 +772,7 @@ impl PexDaemon {
             }
             DaemonRequest::UnloadModel => {
                 self.cancel_speech().await;
+                self.reset_speech_meta().await;
                 match self.lifecycle.force_unload().await {
                     Ok(()) => DaemonResponse::Ok {
                         message: "model unloaded".into(),
@@ -650,9 +782,58 @@ impl PexDaemon {
                     },
                 }
             }
+            DaemonRequest::UnloadNow => {
+                self.cancel_speech().await;
+                self.reset_speech_meta().await;
+                match self.lifecycle.unload_now().await {
+                    Ok(()) => DaemonResponse::Ok {
+                        message: "model unloaded now".into(),
+                    },
+                    Err(error) => DaemonResponse::Error {
+                        message: error.to_string(),
+                    },
+                }
+            }
+            DaemonRequest::CancelJob { id } => {
+                if pex_core::jobs::global().cancel(&id) {
+                    DaemonResponse::Ok {
+                        message: format!("cancelled job {id}"),
+                    }
+                } else {
+                    DaemonResponse::Error {
+                        message: format!("no active job {id}"),
+                    }
+                }
+            }
             DaemonRequest::Status => {
+                // Everything below is read-only: no lease acquisition, no worker wait.
                 let lifecycle = self.lifecycle.snapshot().await;
                 let audio = self.audio.snapshot().await;
+                let meta = self.speech_meta.lock().await;
+                let speech_running = self
+                    .speech
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(|active| !active.handle.is_finished());
+                // Natural completion leaves the final audio snapshot in place, so
+                // clear the advertised chunk metadata once nothing is playing.
+                let completed = meta.total_chunks > 0
+                    && !speech_running
+                    && audio.playback_state == PlaybackState::Idle;
+                // Error wins, then real audio playback, then the startup pipeline phase.
+                let phase = if let Some(error) = &meta.error {
+                    SpeechPhase::Error(error.clone())
+                } else if audio.playback_state == PlaybackState::Playing {
+                    SpeechPhase::Playing
+                } else if audio.playback_state == PlaybackState::Paused {
+                    SpeechPhase::Paused
+                } else if speech_running {
+                    meta.startup_phase.clone()
+                } else {
+                    SpeechPhase::Idle
+                };
+                let worker_rss_mb = lifecycle.worker_pid.and_then(Self::pid_rss_mb);
                 DaemonResponse::Status(DaemonStatus {
                     pid: std::process::id(),
                     loaded_model: lifecycle.loaded_model,
@@ -660,10 +841,33 @@ impl PexDaemon {
                     model_state: lifecycle.state.to_string(),
                     idle_remaining_secs: lifecycle.idle_remaining_secs,
                     playback_state: audio.playback_state.to_string(),
-                    current_sentence: audio.current_paragraph,
-                    total_sentences: audio.total_paragraphs,
+                    current_sentence: if completed {
+                        0
+                    } else {
+                        audio.current_paragraph
+                    },
+                    total_sentences: if completed { 0 } else { audio.total_paragraphs },
                     audio_stream_active: audio.stream_active,
                     rss_mb: Self::status_rss_mb(),
+                    phase,
+                    preview_text: if completed {
+                        None
+                    } else {
+                        meta.preview_text.clone()
+                    },
+                    current_chunk: if completed {
+                        0
+                    } else {
+                        audio.current_paragraph
+                    },
+                    // Never shrink as segments stream in.
+                    total_chunks: if completed {
+                        0
+                    } else {
+                        meta.total_chunks.max(audio.total_paragraphs)
+                    },
+                    unload_in_secs: lifecycle.idle_remaining_secs,
+                    worker_rss_mb,
                 })
             }
             DaemonRequest::ShutdownDaemon => {
@@ -819,17 +1023,170 @@ mod tests {
         PexDaemon::new(config, test_hardware(), true, true)
     }
 
-    #[tokio::test]
-    async fn status_reports_unloaded_and_audio_state() {
-        let daemon = daemon();
+    fn speak_request(text: &str) -> DaemonRequest {
+        DaemonRequest::Speak {
+            text: text.into(),
+            model_id: None,
+            voice: None,
+            speed: None,
+            app_id: None,
+            coalesce: false,
+            start_chunk: None,
+        }
+    }
+
+    async fn status_of(daemon: &Arc<PexDaemon>) -> DaemonStatus {
         let response = daemon.handle_request(DaemonRequest::Status).await;
         let DaemonResponse::Status(status) = response else {
             panic!("expected status")
         };
+        status
+    }
+
+    #[tokio::test]
+    async fn status_reports_unloaded_and_audio_state() {
+        let daemon = daemon();
+        let status = status_of(&daemon).await;
         assert_eq!(status.pid, std::process::id());
         assert_eq!(status.model_state, "unloaded");
         assert_eq!(status.playback_state, "idle");
         assert!(status.rss_mb > 0);
+        assert_eq!(status.phase, SpeechPhase::Idle);
+        assert_eq!(status.preview_text, None);
+        assert_eq!(status.current_chunk, 0);
+        assert_eq!(status.total_chunks, 0);
+        assert_eq!(status.unload_in_secs, None);
+        assert_eq!(status.worker_rss_mb, None);
+    }
+
+    #[test]
+    fn normalizes_whitespace_and_caps_preview() {
+        let normalized = normalize_whitespace("a   b\n\tc\n\n\n\nd\n");
+        assert_eq!(normalized, "a b c\n\nd");
+        assert_eq!(preview_of("  \n\t "), None);
+
+        let long = "word ".repeat(40);
+        let preview = preview_of(&long).unwrap();
+        assert_eq!(preview.chars().count(), 80);
+        assert!(preview.ends_with('…'));
+
+        let short = preview_of("short text").unwrap();
+        assert_eq!(short, "short text");
+    }
+
+    #[tokio::test]
+    async fn speak_publishes_preview_and_active_phase() {
+        let daemon = daemon();
+        let text = "First paragraph about   local speech.\n\nSecond paragraph\nwith a wrapped\nline.\n\nThird paragraph closes the burst.";
+        assert!(matches!(
+            daemon.handle_request(speak_request(text)).await,
+            DaemonResponse::Ok { .. }
+        ));
+
+        let status = status_of(&daemon).await;
+        let preview = status.preview_text.expect("preview is published");
+        assert!(!preview.is_empty());
+        assert!(
+            preview.chars().count() <= 80,
+            "preview too long: {} chars",
+            preview.chars().count()
+        );
+        assert!(
+            !preview.contains("  "),
+            "whitespace runs collapsed: {preview:?}"
+        );
+        assert!(
+            status.total_chunks >= 1,
+            "total_chunks = {}",
+            status.total_chunks
+        );
+        assert_eq!(status.total_chunks, 3, "one chunk per paragraph");
+        assert!(
+            !matches!(status.phase, SpeechPhase::Idle),
+            "phase right after queuing: {:?}",
+            status.phase
+        );
+
+        assert!(matches!(
+            daemon.handle_request(DaemonRequest::UnloadModel).await,
+            DaemonResponse::Ok { .. }
+        ));
+        let after = status_of(&daemon).await;
+        assert_eq!(after.preview_text, None);
+        assert_eq!(after.total_chunks, 0);
+        assert_eq!(after.phase, SpeechPhase::Idle);
+    }
+
+    #[tokio::test]
+    async fn seek_chunk_zero_is_ok_when_buffered_and_documented_otherwise() {
+        let daemon = daemon();
+        assert!(matches!(
+            daemon
+                .handle_request(speak_request("Seek to the first chunk."))
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+
+        match daemon
+            .handle_request(DaemonRequest::SeekChunk { index: 0 })
+            .await
+        {
+            DaemonResponse::Ok { message } => {
+                assert!(message.contains('0'), "unexpected message: {message}");
+                assert_eq!(status_of(&daemon).await.current_chunk, 0);
+            }
+            DaemonResponse::Error { message } => {
+                assert!(
+                    message.contains("not buffered yet"),
+                    "unexpected error: {message}"
+                );
+                let status = status_of(&daemon).await;
+                assert!(status.current_chunk <= status.total_chunks.max(1));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let _ = daemon.handle_request(DaemonRequest::Stop).await;
+        let _ = daemon.handle_request(DaemonRequest::UnloadNow).await;
+    }
+
+    #[tokio::test]
+    async fn unload_now_offloads_when_idle() {
+        let daemon = daemon();
+        assert!(matches!(
+            daemon.handle_request(DaemonRequest::UnloadNow).await,
+            DaemonResponse::Ok { .. }
+        ));
+        let status = status_of(&daemon).await;
+        assert_eq!(status.model_state, "unloaded");
+        assert_eq!(status.loaded_model, None);
+        assert_eq!(status.unload_in_secs, None);
+        assert_eq!(status.phase, SpeechPhase::Idle);
+    }
+
+    #[tokio::test]
+    async fn cancel_job_reports_unknown_and_cancels_registered_jobs() {
+        let daemon = daemon();
+        let unknown = daemon
+            .handle_request(DaemonRequest::CancelJob {
+                id: "does-not-exist".into(),
+            })
+            .await;
+        assert!(matches!(
+            unknown,
+            DaemonResponse::Error { ref message } if message.contains("no active job")
+        ));
+
+        let id = format!("test-download-{}", std::process::id());
+        let token = pex_core::jobs::global().register(id.clone());
+        assert!(matches!(
+            daemon
+                .handle_request(DaemonRequest::CancelJob { id: id.clone() })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+        assert!(token.is_cancelled());
+        pex_core::jobs::global().finish(&id);
     }
 
     #[tokio::test]
@@ -843,6 +1200,7 @@ mod tests {
                 speed: None,
                 app_id: None,
                 coalesce: false,
+                start_chunk: None,
             })
             .await;
         assert!(matches!(response, DaemonResponse::Ok { .. }));
@@ -855,6 +1213,7 @@ mod tests {
                     speed: None,
                     app_id: None,
                     coalesce: false,
+                    start_chunk: None,
                 })
                 .await,
             DaemonResponse::Ok { .. }

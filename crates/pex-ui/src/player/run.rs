@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use pex_core::ipc::{DaemonRequest, DaemonResponse};
+use pex_core::ipc::{DaemonRequest, DaemonResponse, SpeechPhase};
 use rune::{
     Align, App, DisplayTarget, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement,
     OverlaySpec, RendererKind, RunOptions, ScreenEdge, WindowOptions, WindowSpec,
 };
 
+use super::{handle_key, poll, preview_line};
 use crate::capture::capture_selected_text;
 use crate::daemon::{send_sync_request, start_daemon_if_needed};
 use crate::player::{MINI_SIZE, UiState, app_spec, view};
@@ -24,6 +25,7 @@ pub fn run_headless(socket: PathBuf, loading_model: Option<String>, args: Vec<St
         };
         if loading_model.is_some() {
             init_state.status.model_state = "loading".into();
+            init_state.begin_local_phase(SpeechPhase::LoadingModel);
         }
         let app = App::new(app_spec()).init(move || init_state);
         vec![
@@ -55,11 +57,23 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
         };
         if loading_model.is_some() {
             init_state.status.model_state = "loading".into();
+            init_state.begin_local_phase(SpeechPhase::LoadingModel);
         }
 
         let mut app = App::new(app_spec()).windowless();
         let pill = app.overlay(
             OverlaySpec::new("Pex Mini-Player", MINI_SIZE, view)
+                // On-demand: showing the pill never focuses it or steals keys.
+                // While focused, keys are handled by `handle_key` (Left/Right,
+                // h/l, Space, Enter, Escape) without activating the app.
+                //
+                // Wayland: Rune's on-demand keyboard interactivity needs a
+                // layer-shell v4 compositor. Older compositors (and XWayland)
+                // cannot grant keys without focusing; there the pill remains
+                // pointer-driven and keyboard shortcuts work once focused by a
+                // click. `KeyPolicy::None` is deliberately avoided so keyboard
+                // navigation is possible, but no `request_keys` call is made at
+                // startup, preserving the non-activating policy.
                 .options(OverlayOptions {
                     display: DisplayTarget::Primary,
                     placement: Some(OverlayPlacement::Edge {
@@ -69,10 +83,12 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                         inset: 0.0,
                     }),
                     level: OverlayLevel::AboveOverlays,
-                    keys: rune::KeyPolicy::None,
+                    keys: rune::KeyPolicy::OnDemand,
                     input: OverlayInput::Regions,
                     ..Default::default()
                 })
+                .poll(poll)
+                .on_key(handle_key)
                 .renderer(RendererKind::Cpu),
             init_state,
         );
@@ -108,6 +124,15 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
             while read_sel_rx.recv().is_ok() {
                 match capture_selected_text() {
                     Ok(Some((text, app_id))) => {
+                        let text_for_state = text.clone();
+                        let preview_for_state = preview_line(&text);
+                        pill_read.update(move |s, _| {
+                            s.last_text = Some(text_for_state);
+                            s.status.preview_text = Some(preview_for_state);
+                            s.loading_model = None;
+                            s.error = None;
+                            s.begin_local_phase(SpeechPhase::LoadingModel);
+                        });
                         let req = DaemonRequest::Speak {
                             text,
                             model_id: None,
@@ -115,25 +140,35 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                             speed: None,
                             app_id,
                             coalesce: false,
+                            start_chunk: None,
                         };
                         match send_sync_request(&socket_for_read, &req) {
                             Ok(DaemonResponse::Error { message }) => {
                                 pill_read.update(move |s, _| {
+                                    s.pending_label = None;
+                                    s.pending_ticks = 0;
                                     s.loading_model = None;
+                                    s.status.phase = SpeechPhase::Error(message.clone());
                                     s.error = Some(message);
                                 });
                             }
                             Err(err) => {
                                 pill_read.update(move |s, _| {
+                                    s.pending_label = None;
+                                    s.pending_ticks = 0;
                                     s.loading_model = None;
+                                    s.status.phase = SpeechPhase::Error(err.clone());
                                     s.error = Some(err);
                                 });
                             }
                             Ok(DaemonResponse::Ok { .. }) => {
+                                // `Speak` is accepted; synthesis starts while the
+                                // next status snapshot may still say Idle.
                                 pill_read.update(|s, _| {
-                                    if s.loading_model.as_deref() == Some("selection") {
-                                        s.loading_model = Some("model".into());
+                                    if let Some(text) = s.last_text.clone() {
+                                        s.status.preview_text = Some(preview_line(&text));
                                     }
+                                    s.begin_local_phase(SpeechPhase::Synthesizing);
                                 });
                             }
                             Ok(_) => {}
@@ -141,12 +176,16 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                     }
                     Ok(None) => {
                         pill_read.update(|s, _| {
+                            s.pending_label = None;
+                            s.pending_ticks = 0;
                             s.loading_model = None;
                             s.error = Some("No highlighted text or clipboard found".into());
                         });
                     }
                     Err(err) => {
                         pill_read.update(move |s, _| {
+                            s.pending_label = None;
+                            s.pending_ticks = 0;
                             s.loading_model = None;
                             s.error = Some(err);
                         });
@@ -158,18 +197,32 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
         let pill_poll = pill.clone();
         std::thread::spawn(move || {
             loop {
+                // Read-only: Status never speaks, so it cannot renew an idle lease.
                 match send_sync_request(&socket_for_poll, &DaemonRequest::Status) {
-                    Ok(DaemonResponse::Status(status)) => {
+                    Ok(DaemonResponse::Status(mut status)) => {
                         pill_poll.update(move |s, _| {
-                            s.status = status;
-                            if s.status.model_state == "loading"
-                                || s.status.playback_state.eq_ignore_ascii_case("playing")
+                            if status.phase.is_active()
+                                || matches!(status.phase, SpeechPhase::Error(_))
                             {
+                                s.pending_label = None;
+                                s.pending_ticks = 0;
+                            } else if s.pending_label.is_some() {
+                                if s.pending_ticks > 0 {
+                                    s.pending_ticks -= 1;
+                                    // Keep the locally started phase until the
+                                    // daemon snapshot catches up.
+                                    status.phase = s.status.phase.clone();
+                                } else {
+                                    s.pending_label = None;
+                                }
+                            }
+                            s.status = status;
+                            if s.status.phase.is_active() {
                                 s.error = None;
                             }
-                            if s.status.loaded_model.is_some()
-                                || (s.loading_model.as_deref() != Some("selection")
-                                    && s.status.model_state == "unloaded")
+                            if s.pending_label.is_none()
+                                && (s.status.loaded_model.is_some()
+                                    || s.status.model_state == "unloaded")
                             {
                                 s.loading_model = None;
                             }

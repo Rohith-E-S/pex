@@ -369,6 +369,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                         speed,
                         app_id: None,
                         coalesce: false,
+                        start_chunk: None,
                     },
                 )
                 .await?,
@@ -467,6 +468,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                         speed,
                         app_id: None,
                         coalesce: false,
+                        start_chunk: None,
                     },
                 )
                 .await?,
@@ -673,6 +675,7 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
                     speed: None,
                     app_id: captured.app.map(|a| a.app_id),
                     coalesce: false,
+                    start_chunk: None,
                 },
             )
             .await?,
@@ -986,7 +989,7 @@ async fn run_setup(requested_model: Option<String>, install_launcher: bool) -> a
             .unwrap_or_else(|| "pex".to_string());
         let desktop_path = apps_dir.join("pex.desktop");
         let desktop_entry = format!(
-            "[Desktop Entry]\nType=Application\nName=Pex Studio\nComment=Local-first Text-to-Speech\nExec={exe} ui --studio\nTerminal=false\nCategories=AudioVideo;Utility;\n"
+            "[Desktop Entry]\nType=Application\nName=Pex Studio\nComment=Local-first Text-to-Speech\nExec={exe} ui --studio\nTerminal=false\nCategories=AudioVideo;Utility;\nActions=ReadSelection;OpenStudio;StopPlayback;\n\n[Desktop Action ReadSelection]\nName=Read Selection Aloud\nExec={exe} trigger read-selection\n\n[Desktop Action OpenStudio]\nName=Open Pex Studio\nExec={exe} ui --studio\n\n[Desktop Action StopPlayback]\nName=Stop Playback\nExec={exe} stop\n"
         );
         std::fs::write(&desktop_path, desktop_entry)?;
         println!("Installed desktop launcher: {}", desktop_path.display());

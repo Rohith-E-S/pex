@@ -249,6 +249,16 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
         res
     }
 
+    /// Release every active lease and unload the worker immediately.
+    ///
+    /// Unlike the idle reaper this ignores the idle timer, so UI "unload now"
+    /// actions take effect at once. Status polling never acquires or renews
+    /// leases; it only reads the state snapshot via [`Self::snapshot`], so
+    /// observing the daemon cannot postpone this offload.
+    pub async fn unload_now(&self) -> Result<()> {
+        self.force_unload().await
+    }
+
     pub async fn force_unload(&self) -> Result<()> {
         {
             let mut g = self.inner.lock().await;
@@ -339,6 +349,45 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_idle_remaining_and_unload_now_offloads() {
+        let backend = Arc::new(FakeBackend {
+            loads: AtomicUsize::new(0),
+            unloads: AtomicUsize::new(0),
+        });
+        let mgr = ModelLifecycleManager::new(Arc::clone(&backend), Duration::from_secs(120));
+
+        {
+            let _lease = mgr.acquire_lease("kokoro-82m-int8").await.unwrap();
+        }
+        // Give the lease drop a chance to run on the runtime.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let warm = mgr.snapshot().await;
+        assert!(matches!(warm.state, ModelState::IdleCountdown));
+        let remaining = warm.idle_remaining_secs.expect("idle countdown is visible");
+        assert!(
+            remaining > 0 && remaining <= 120,
+            "remaining was {remaining}"
+        );
+
+        // Polling the snapshot repeatedly must not extend or cancel the countdown.
+        for _ in 0..3 {
+            let _ = mgr.snapshot().await;
+        }
+        assert_eq!(backend.unloads.load(Ordering::SeqCst), 0);
+
+        mgr.unload_now().await.unwrap();
+        let after = mgr.snapshot().await;
+        assert_eq!(after.state, ModelState::Unloaded);
+        assert_eq!(after.loaded_model, None);
+        assert_eq!(after.idle_remaining_secs, None);
+        assert_eq!(backend.unloads.load(Ordering::SeqCst), 1);
+
+        // Idempotent when already unloaded.
+        mgr.unload_now().await.unwrap();
+        assert_eq!(backend.unloads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
