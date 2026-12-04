@@ -1,5 +1,10 @@
 //! Reader tab: document source, chapter list, paragraph chunks, transport, export.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, OnceLock};
+
+use pex_core::ipc::DaemonStatus;
 use pex_text::ingest::Chapter;
 use pex_text::rules::prepare_speech;
 use rune::tok::type_;
@@ -24,15 +29,48 @@ pub(super) fn chunk_paragraphs(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// True while `index` is the chunk the daemon is currently speaking.
+pub(super) fn is_chunk_active(status: &DaemonStatus, index: usize) -> bool {
+    status.phase.is_active() && status.total_chunks > 0 && status.current_chunk == index
+}
+
+/// Prepared chunk cache for [`chapter_chunks`], keyed by chapter content and
+/// the hygiene/rules config `prepare_speech` applies.
+type ChunksCache = Mutex<Option<(u64, Vec<String>)>>;
+
+fn chunks_cache() -> &'static ChunksCache {
+    static CACHE: OnceLock<ChunksCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn chunks_cache_key(state: &StudioState, chapter: &Chapter) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    chapter.title.hash(&mut hasher);
+    chapter.text.hash(&mut hasher);
+    format!("{:?}", state.config.hygiene).hash(&mut hasher);
+    format!("{:?}", state.rules).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Apply the same hygiene/rules pass the daemon runs before planning chunks.
 pub(super) fn chapter_chunks(state: &StudioState, chapter: &Chapter) -> Vec<String> {
+    let key = chunks_cache_key(state, chapter);
+    let cache = chunks_cache();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_key, chunks)) = guard.as_ref() && *cached_key == key {
+        return chunks.clone();
+    }
     let prepared = prepare_speech(
         &chapter.text,
         Some("pex-studio"),
         &state.config.hygiene,
         &state.rules,
     );
-    chunk_paragraphs(&prepared.cleaned_text)
+    let chunks = chunk_paragraphs(&prepared.cleaned_text);
+    *guard = Some((key, chunks.clone()));
+    chunks
 }
 
 fn preview_text(text: &str, limit: usize) -> String {
@@ -204,7 +242,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         .unwrap_or_default();
     let mut chunk_rows = col().w_full().gap(3.0);
     for (i, chunk) in chunks.iter().enumerate() {
-        let active = s.status.current_chunk == i;
+        let active = is_chunk_active(&s.status, i);
         let selected = s.selected_chunk == i;
         let preview = preview_text(chunk, 180);
         let (fill, border, fg) = if active {

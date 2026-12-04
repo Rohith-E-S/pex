@@ -993,6 +993,31 @@ fn fill_output<T: Copy>(
     }
 }
 
+impl AudioPlayer {
+    #[cfg(test)]
+    fn create_with_duration(drop_after: Duration, headless: bool) -> Self {
+        // Construct directly so timer behavior can be tested without waiting seconds.
+        Self {
+            inner: Arc::new(PlayerInner {
+                state: Arc::new(Mutex::new(PlayerState {
+                    segments: Vec::new(),
+                    position: 0,
+                    sample_offset: 0,
+                    playback_state: PlaybackState::Idle,
+                    current_paragraph: 0,
+                    bridge_speed: 1.0,
+                    output_sample_rate: None,
+                    stream_active: false,
+                })),
+                stream_tx: std::sync::mpsc::channel().0,
+                timer_generation: AtomicU64::new(0),
+                drop_after,
+                headless,
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1278,30 +1303,5 @@ mod tests {
         assert!(f32_48k.0 < i32_48k.0);
         assert!(rank_output_spec(SampleFormat::F64, 2, 48_000, 48_000).is_none());
         assert!(rank_output_spec(SampleFormat::F32, 0, 48_000, 48_000).is_none());
-    }
-}
-
-impl AudioPlayer {
-    #[cfg(test)]
-    fn create_with_duration(drop_after: Duration, headless: bool) -> Self {
-        // Construct directly so timer behavior can be tested without waiting seconds.
-        Self {
-            inner: Arc::new(PlayerInner {
-                state: Arc::new(Mutex::new(PlayerState {
-                    segments: Vec::new(),
-                    position: 0,
-                    sample_offset: 0,
-                    playback_state: PlaybackState::Idle,
-                    current_paragraph: 0,
-                    bridge_speed: 1.0,
-                    output_sample_rate: None,
-                    stream_active: false,
-                })),
-                stream_tx: std::sync::mpsc::channel().0,
-                timer_generation: AtomicU64::new(0),
-                drop_after,
-                headless,
-            }),
-        }
     }
 }

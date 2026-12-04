@@ -946,7 +946,6 @@ mod tests {
         status.phase = SpeechPhase::Playing;
         status.total_chunks = 3;
         status.current_chunk = 0;
-        status.phase = pex_core::ipc::SpeechPhase::Playing;
         let mut state = StudioState {
             tab: StudioTab::Reader,
             status,
@@ -985,6 +984,24 @@ mod tests {
 
         click(&mut rt, "lifecycle-pill");
         assert!(matches!(rx.try_recv(), Ok(DaemonRequest::UnloadNow)));
+    }
+
+    #[test]
+    fn is_chunk_active_ignores_idle_chunk_zero() {
+        let mut status = crate::player::UiState::default().status;
+        status.phase = SpeechPhase::Idle;
+        status.current_chunk = 0;
+        status.total_chunks = 0;
+        assert!(!reader::is_chunk_active(&status, 0));
+
+        status.phase = SpeechPhase::Playing;
+        status.total_chunks = 3;
+        status.current_chunk = 1;
+        assert!(!reader::is_chunk_active(&status, 0));
+        assert!(reader::is_chunk_active(&status, 1));
+
+        status.current_chunk = 0;
+        assert!(reader::is_chunk_active(&status, 0));
     }
 
     #[test]

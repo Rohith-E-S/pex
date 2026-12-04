@@ -207,7 +207,7 @@ fn preview_voice(
     speed: f32,
     handle: &AppHandle<StudioState>,
 ) {
-    let cache = preview_cache_path(&model_id, &voice);
+    let cache = preview_cache_path(&model_id, &voice, speed);
     let settings = SynthSettings {
         model_id: Some(model_id),
         voice: Some(voice.clone()),
@@ -219,11 +219,13 @@ fn preview_voice(
         if token.is_cancelled() {
             return Err("Cancelled".into());
         }
-        if cache.is_file() && play_cached(&cache, &token).is_ok() {
-            return Ok("Played cached preview".into());
+        match play_cached_preview(&cache, &token, |path| play_cached(path, &token)) {
+            CachedPlayback::Played => return Ok("Played cached preview".into()),
+            // Cancelling playback must not throw away a perfectly good cache.
+            CachedPlayback::Cancelled => return Err("Cancelled".into()),
+            // Missing or corrupt: fall through and re-synthesize.
+            CachedPlayback::Unplayable => {}
         }
-        // A corrupt cache entry should not wedge future previews.
-        let _ = std::fs::remove_file(&cache);
         if token.is_cancelled() {
             return Err("Cancelled".into());
         }
@@ -262,8 +264,15 @@ fn preview_voice(
     });
 }
 
-pub(super) fn preview_cache_path(model_id: &str, voice: &str) -> PathBuf {
-    PexConfig::voice_previews_dir().join(format!("{}_{}.wav", sanitize(model_id), sanitize(voice)))
+pub(super) fn preview_cache_path(model_id: &str, voice: &str, speed: f32) -> PathBuf {
+    // Speed is part of the key, so changing the default speed re-renders instead
+    // of replaying a preview made at the old speed.
+    let speed_tag = (speed.max(0.0) * 100.0).round() as u32;
+    PexConfig::voice_previews_dir().join(format!(
+        "{}_{}_speed{speed_tag:03}.wav",
+        sanitize(model_id),
+        sanitize(voice)
+    ))
 }
 
 fn sanitize(value: &str) -> String {
@@ -279,6 +288,38 @@ fn sanitize(value: &str) -> String {
         .collect()
 }
 
+/// What came of trying to play a cached preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedPlayback {
+    /// The cache played to completion.
+    Played,
+    /// The user cancelled mid-playback: the cache is still valid, keep it.
+    Cancelled,
+    /// The cache was missing or unplayable and has been removed.
+    Unplayable,
+}
+
+/// Play a cached preview, keeping the file on cancellation and deleting it only
+/// when it cannot be played at all. `play` is injected so tests need no audio
+/// device and no real WAV.
+fn play_cached_preview<F>(cache: &Path, token: &CancelToken, play: F) -> CachedPlayback
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    if !cache.is_file() {
+        return CachedPlayback::Unplayable;
+    }
+    match play(cache) {
+        Ok(()) => CachedPlayback::Played,
+        Err(_) if token.is_cancelled() => CachedPlayback::Cancelled,
+        Err(_) => {
+            // A corrupt cache entry should not wedge future previews.
+            let _ = std::fs::remove_file(cache);
+            CachedPlayback::Unplayable
+        }
+    }
+}
+
 /// Play a cached preview on the default output device, bypassing the daemon so
 /// the idle-unload lease is never touched.
 fn play_cached(path: &Path, token: &CancelToken) -> Result<(), String> {
@@ -291,4 +332,76 @@ fn play_cached(path: &Path, token: &CancelToken) -> Result<(), String> {
             token.is_cancelled()
         }))
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_cache_file(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "pex-preview-cache-{}-{tag}-{nonce}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"RIFF").unwrap();
+        path
+    }
+
+    #[test]
+    fn preview_cache_path_keys_on_speed() {
+        let normal = preview_cache_path("kokoro-82m-int8", "af_bella", 1.0);
+        let fast = preview_cache_path("kokoro-82m-int8", "af_bella", 1.5);
+        assert_ne!(normal, fast);
+        assert_eq!(
+            normal,
+            preview_cache_path("kokoro-82m-int8", "af_bella", 1.0)
+        );
+        assert_eq!(fast, preview_cache_path("kokoro-82m-int8", "af_bella", 1.5));
+
+        let normal_name = normal.to_string_lossy().into_owned();
+        let fast_name = fast.to_string_lossy().into_owned();
+        assert!(normal_name.ends_with("_speed100.wav"), "{normal_name}");
+        assert!(fast_name.ends_with("_speed150.wav"), "{fast_name}");
+        assert_ne!(
+            normal,
+            preview_cache_path("kokoro-82m-int8", "af_nicole", 1.0)
+        );
+    }
+
+    #[test]
+    fn cancelling_cached_playback_keeps_the_cache() {
+        let cache = temp_cache_file("cancel");
+        let token = CancelToken::new();
+        token.cancel();
+
+        let played = play_cached_preview(&cache, &token, |_| Err("cancelled".into()));
+        assert_eq!(played, CachedPlayback::Cancelled);
+        assert!(cache.is_file(), "a cancelled preview must keep its cache");
+        let _ = std::fs::remove_file(&cache);
+    }
+
+    #[test]
+    fn failing_cached_playback_removes_the_corrupt_cache() {
+        let cache = temp_cache_file("corrupt");
+        let token = CancelToken::new();
+
+        let played = play_cached_preview(&cache, &token, |_| Err("decode error".into()));
+        assert_eq!(played, CachedPlayback::Unplayable);
+        assert!(!cache.is_file(), "an unplayable cache must be removed");
+    }
+
+    #[test]
+    fn successful_cached_playback_keeps_the_cache() {
+        let cache = temp_cache_file("ok");
+        let token = CancelToken::new();
+
+        let played = play_cached_preview(&cache, &token, |_| Ok(()));
+        assert_eq!(played, CachedPlayback::Played);
+        assert!(cache.is_file());
+        let _ = std::fs::remove_file(&cache);
+    }
 }

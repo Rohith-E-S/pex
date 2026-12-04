@@ -1,5 +1,8 @@
 //! Models & Setup tab: hardware guard, speed/offload defaults, model install/default.
 
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use pex_core::catalog::{ModelSpec, RuntimeKind, curated_catalog, find_model};
 use pex_core::config::PexConfig;
 use pex_core::hardware::HardwareProfile;
@@ -41,8 +44,26 @@ pub(super) fn recommended_model_id(hardware: &HardwareProfile, floor_mb: u64) ->
     "piper-en-us-lessac".into()
 }
 
+/// Hardware detection spawns `nvidia-smi` and reads sysfs, so cache it briefly.
+fn cached_hardware() -> HardwareProfile {
+    const TTL: Duration = Duration::from_secs(5);
+    static CACHE: OnceLock<Mutex<Option<(Instant, HardwareProfile)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((at, profile)) = guard.as_ref()
+        && at.elapsed() < TTL
+    {
+        return profile.clone();
+    }
+    let profile = HardwareProfile::detect();
+    *guard = Some((Instant::now(), profile.clone()));
+    profile
+}
+
 pub fn view(s: &StudioState, st: &StitchTheme) -> El {
-    let hardware = HardwareProfile::detect();
+    let hardware = cached_hardware();
     let guard_pct = if hardware.available_ram_mb > 0 {
         ((s.config.unified_memory_floor_mb as f32 / hardware.available_ram_mb as f32) * 100.0)
             .min(100.0)

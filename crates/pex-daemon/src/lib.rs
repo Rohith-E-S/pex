@@ -663,11 +663,12 @@ impl PexDaemon {
                 }
                 drop(lease);
             }
-            if first_chunk && !startup_buffer.is_empty() {
-                if let Err(error) = audio.enqueue_segments(startup_buffer, true).await {
-                    tracing::error!("audio enqueue failed: {error}");
-                    speech_meta.lock().await.error = Some(format!("audio enqueue failed: {error}"));
-                }
+            if first_chunk
+                && !startup_buffer.is_empty()
+                && let Err(error) = audio.enqueue_segments(startup_buffer, true).await
+            {
+                tracing::error!("audio enqueue failed: {error}");
+                speech_meta.lock().await.error = Some(format!("audio enqueue failed: {error}"));
             }
         });
         *self.speech.lock().await = Some(ActiveSpeech { handle: task });

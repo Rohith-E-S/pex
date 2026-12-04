@@ -49,7 +49,7 @@ pub fn preview_voice(state: &mut StudioState, _: &mut rune::Tx) {
                 .map(|model| model.id)
         })
         .unwrap_or_else(|| state.config.default_model.clone());
-    let cache = preview_cache_path(&model_id, &voice);
+    let cache = preview_cache_path(&model_id, &voice, state.config.default_speed);
 
     let job_id = new_job_id("preview");
     let cancel = global().register(job_id.clone());
