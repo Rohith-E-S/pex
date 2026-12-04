@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use pex_core::catalog::curated_catalog;
 use pex_core::config::{CodeBlockMode, PexConfig};
 use pex_core::ipc::DaemonRequest;
 use pex_core::voices::VoiceStore;
@@ -28,15 +29,31 @@ pub fn reload_voices(state: &mut StudioState, _: &mut rune::Tx) {
 }
 
 pub fn preview_voice(state: &mut StudioState, _: &mut rune::Tx) {
+    let model = curated_catalog()
+        .into_iter()
+        .find(|model| model.id == state.config.default_model);
+    // Speaking an uninstalled model silently fails in the daemon; say why instead.
+    if let Some(model) = &model
+        && !model.is_installed(&PexConfig::models_dir())
+    {
+        state.message = format!(
+            "{} is not installed — install it in Models & Setup",
+            model.display_name
+        );
+        return;
+    }
     state.send(DaemonRequest::Speak {
         text: "Hello, this is a preview of the selected voice.".into(),
-        model_id: None,
+        model_id: Some(state.config.default_model.clone()),
         voice: Some(state.config.default_voice.clone()),
         speed: Some(state.config.default_speed),
         app_id: Some("pex-studio".into()),
         coalesce: false,
     });
-    state.message = format!("Previewing {}", state.config.default_voice);
+    state.message = format!(
+        "Previewing {} on {}",
+        state.config.default_voice, state.config.default_model
+    );
 }
 
 // ------------------------------------------------------------- documents
@@ -179,6 +196,17 @@ pub fn install_model(state: &mut StudioState, id: &str) {
 
 pub fn set_default_model(state: &mut StudioState, id: &str) {
     state.config.default_model = id.to_string();
+    // Keep the selected voice valid for the new model, so switching models never leaves a
+    // voice that belongs to another engine highlighted (or nothing highlighted at all).
+    if let Some(model) = curated_catalog().into_iter().find(|model| model.id == id) {
+        let curated = model.voices.contains(&state.config.default_voice);
+        let cloned = state.cloned_voices.iter().any(|profile| {
+            profile.id == state.config.default_voice && profile.engine == model.engine
+        });
+        if !curated && !cloned && !model.voices.is_empty() {
+            state.config.default_voice = model.voices[0].clone();
+        }
+    }
     state.message = match state.config.save_to(&PexConfig::config_path()) {
         Ok(()) => format!("Default model set to {id}"),
         Err(error) => format!("Could not save default model: {error}"),
