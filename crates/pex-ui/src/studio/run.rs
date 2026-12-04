@@ -39,11 +39,12 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
     rune::run_windows_with_args(RunOptions::default(), args, move |_| {
         let (action_tx, action_rx) = mpsc::channel::<DaemonRequest>();
         let (job_tx, job_rx) = mpsc::channel::<StudioJob>();
-        let init_state = StudioState {
+        let mut init_state = StudioState {
             action_tx: Some(action_tx),
             job_tx: Some(job_tx),
             ..Default::default()
         };
+        super::actions::apply_studio_handoff(&mut init_state);
         let app = App::new(studio_spec()).init(move || init_state);
         let handle = app.handle();
 

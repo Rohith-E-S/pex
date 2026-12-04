@@ -1,18 +1,34 @@
 //! Boot the mini-player: as a desktop overlay, or as a plain debug window.
+//!
+//! Overlay behaviour, and what this `rune` rev (675da8c) supports natively:
+//!
+//! - Wayland `zwlr_layer_shell_v1` **is** supported: `ConfiguredOverlay::wayland_layer`,
+//!   `exclusive_zone` and `span_edge` configure a real layer surface (no XWayland/toplevel
+//!   fallback needed on Hyprland, Sway, KDE, ...). We sit on `WaylandLayer::Overlay` so the pill
+//!   stays above fullscreen windows, with `ExclusiveZone::None` so it reserves no space and stays
+//!   clear of bars/docks, and `span_edge(false)` so it keeps the pill's own width.
+//! - `KeyPolicy::None` + `OverlayInput::Regions`: showing or clicking the pill never takes
+//!   keyboard focus from the user's app; only elements marked `.hit()` receive pointer input.
+//!   Shortcuts therefore ride on `AppSpec::on_key` / `UiState::on_key`, which the debug window
+//!   (`--snap`, `--tree`, ...) and headless tests deliver; the overlay surface itself would only
+//!   see keys after an explicit `OverlayHandle::request_keys`, which this app never calls.
+//! - `RunOptions { accessory: true }` keeps macOS from activating the app at launch (ignored on
+//!   Linux).
 
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use pex_core::ipc::{DaemonRequest, DaemonResponse};
+use pex_core::ipc::{DaemonPhase, DaemonRequest, DaemonResponse};
 use rune::{
-    Align, App, DisplayTarget, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement,
-    OverlaySpec, RendererKind, RunOptions, ScreenEdge, WindowOptions, WindowSpec,
+    Align, App, DisplayTarget, ExclusiveZone, OverlayInput, OverlayLevel, OverlayOptions,
+    OverlayPlacement, OverlaySpec, RendererKind, RunOptions, ScreenEdge, WaylandLayer,
+    WindowOptions, WindowSpec,
 };
 
 use crate::capture::capture_selected_text;
 use crate::daemon::{send_sync_request, start_daemon_if_needed};
-use crate::player::{MINI_SIZE, UiState, app_spec, view};
+use crate::player::{MINI_SIZE, UiState, app_spec, on_key, view};
 
 /// Debug window used by `--snap`, `--tree`, and other rune flags.
 pub fn run_headless(socket: PathBuf, loading_model: Option<String>, args: Vec<String>) {
@@ -24,6 +40,7 @@ pub fn run_headless(socket: PathBuf, loading_model: Option<String>, args: Vec<St
         };
         if loading_model.is_some() {
             init_state.status.model_state = "loading".into();
+            init_state.status.phase = DaemonPhase::LoadingModel;
         }
         let app = App::new(app_spec()).init(move || init_state);
         vec![
@@ -37,7 +54,10 @@ pub fn run_headless(socket: PathBuf, loading_model: Option<String>, args: Vec<St
 
 /// Bottom-edge overlay pill with background status polling.
 pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<String>) {
-    start_daemon_if_needed(&socket);
+    // Start the daemon off the boot path so the overlay is on screen immediately.
+    let socket_for_daemon = socket.clone();
+    std::thread::spawn(move || start_daemon_if_needed(&socket_for_daemon));
+
     let socket_for_poll = socket.clone();
     let socket_for_actions = socket;
 
@@ -55,6 +75,7 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
         };
         if loading_model.is_some() {
             init_state.status.model_state = "loading".into();
+            init_state.status.phase = DaemonPhase::LoadingModel;
         }
 
         let mut app = App::new(app_spec()).windowless();
@@ -73,7 +94,11 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                     input: OverlayInput::Regions,
                     ..Default::default()
                 })
-                .renderer(RendererKind::Cpu),
+                .renderer(RendererKind::Cpu)
+                .wayland_layer(WaylandLayer::Overlay)
+                .exclusive_zone(ExclusiveZone::None)
+                .span_edge(false)
+                .on_key(on_key),
             init_state,
         );
         pill.show();
@@ -108,6 +133,15 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
             while read_sel_rx.recv().is_ok() {
                 match capture_selected_text() {
                     Ok(Some((text, app_id))) => {
+                        let full_text = text.clone();
+                        // Show the capture and the loading phase before the blocking round trip,
+                        // so the overlay never looks stalled while the daemon queues the job.
+                        pill_read.update(move |s, _| {
+                            s.last_text = Some(full_text);
+                            s.error = None;
+                            s.loading_model = Some("model".into());
+                            s.status.phase = DaemonPhase::LoadingModel;
+                        });
                         let req = DaemonRequest::Speak {
                             text,
                             model_id: None,
@@ -120,12 +154,14 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                             Ok(DaemonResponse::Error { message }) => {
                                 pill_read.update(move |s, _| {
                                     s.loading_model = None;
+                                    s.status.phase = DaemonPhase::Idle;
                                     s.error = Some(message);
                                 });
                             }
                             Err(err) => {
                                 pill_read.update(move |s, _| {
                                     s.loading_model = None;
+                                    s.status.phase = DaemonPhase::Idle;
                                     s.error = Some(err);
                                 });
                             }
@@ -142,12 +178,14 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                     Ok(None) => {
                         pill_read.update(|s, _| {
                             s.loading_model = None;
+                            s.status.phase = DaemonPhase::Idle;
                             s.error = Some("No highlighted text or clipboard found".into());
                         });
                     }
                     Err(err) => {
                         pill_read.update(move |s, _| {
                             s.loading_model = None;
+                            s.status.phase = DaemonPhase::Idle;
                             s.error = Some(err);
                         });
                     }
@@ -162,6 +200,9 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                     Ok(DaemonResponse::Status(status)) => {
                         pill_poll.update(move |s, _| {
                             s.status = status;
+                            // Drives the indeterminate progress bar; status polls never load a
+                            // model or extend the daemon's idle-unload lease.
+                            s.spinner = s.spinner.wrapping_add(1);
                             if s.status.model_state == "loading"
                                 || s.status.playback_state.eq_ignore_ascii_case("playing")
                             {

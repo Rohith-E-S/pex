@@ -1,7 +1,17 @@
-//! Reader tab: document source, chapter list, transport, export.
+//! Reader tab: document source, chapter list, chunked reader, transport, export.
+//!
+//! The chunk list mirrors what the daemon synthesizes: `prepare_speech` cleans the chapter text
+//! and `plan_chunks_and_bursts` splits it into the same paragraphs, so a chunk rendered here is
+//! the chunk `DaemonStatus::current_chunk` / `DaemonRequest::SeekChunk` count.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pex_core::chunking::plan_chunks_and_bursts;
+use pex_core::ipc::DaemonRequest;
+use pex_text::bookmarks::{Bookmark, BookmarkStore};
+use pex_text::rules::prepare_speech;
 use rune::tok::type_;
-use rune::{Color, El, TextStyle, col, el, row, text, text_input};
+use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input};
 
 use crate::theme::StitchTheme;
 
@@ -11,6 +21,139 @@ use super::actions::{
     select_chapter, speak_chapter, stop_playback, unload_model,
 };
 use super::widgets::{studio_button, studio_card};
+
+/// Key of the chunk list viewport, used by the auto-scroll reveal.
+const CHUNKS_VIEWPORT: &str = "reader-chunks";
+
+/// The daemon's view of a chapter: cleaned text split into the chunks it will synthesize.
+pub fn chapter_chunks(s: &StudioState) -> Vec<String> {
+    let Some(chapter) = s.document.chapters.get(s.selected_chapter) else {
+        return Vec::new();
+    };
+    let prepared = prepare_speech(
+        &chapter.text,
+        Some("pex-studio"),
+        &s.config.hygiene,
+        &s.rules,
+    );
+    let plan = plan_chunks_and_bursts(
+        &prepared.cleaned_text,
+        s.config.burst_short_max_chars,
+        s.config.burst_long_window_chars,
+    );
+    plan.windows
+        .into_iter()
+        .flatten()
+        .map(|chunk| chunk.text)
+        .collect()
+}
+
+/// The 1-based chunk to highlight: what the daemon reports, else the last clicked chunk.
+pub fn active_chunk_index(s: &StudioState) -> Option<usize> {
+    if s.status.current_chunk > 0 {
+        Some(s.status.current_chunk)
+    } else {
+        s.active_chunk_override
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Jump the active speech to `one_based`, remember the spot, and say what happened.
+fn select_chunk(state: &mut StudioState, one_based: usize) {
+    state.active_chunk_override = Some(one_based);
+    state.send(DaemonRequest::SeekChunk { index: one_based });
+
+    let path = BookmarkStore::path();
+    let mut store = BookmarkStore::load_from(&path).unwrap_or_default();
+    store.upsert(Bookmark {
+        source: state.document.source.clone(),
+        chapter_index: state.selected_chapter,
+        sentence_index: one_based.saturating_sub(1),
+        updated_unix_secs: unix_now(),
+    });
+    state.message = match store.save_to(&path) {
+        Ok(()) => format!("Playing chunk {one_based} · bookmarked"),
+        Err(error) => format!("Playing chunk {one_based} · bookmark not saved: {error}"),
+    };
+}
+
+fn chunk_row(st: &StitchTheme, one_based: usize, text_of_chunk: &str, is_active: bool) -> El {
+    let key = format!("reader-chunk-{one_based}");
+    let mut row_el = el()
+        .key(key)
+        .role("button")
+        .label(format!("Chunk {one_based}"))
+        .hit()
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(if is_active {
+            st.green_tint
+        } else {
+            st.card_nested
+        })
+        .border(
+            1.0,
+            if is_active {
+                st.green_border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .on_press_tx(move |state: &mut StudioState, tx: &mut Tx| {
+            select_chunk(state, one_based);
+            tx.scroll_center_in(CHUNKS_VIEWPORT, format!("reader-chunk-{one_based}"));
+        })
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    el().px(6.0)
+                        .py(2.0)
+                        .radius(9999.0)
+                        .fill(if is_active { st.green_fill } else { st.border })
+                        .child(
+                            text(one_based.to_string())
+                                .font(TextStyle::new(10.0, 600.0))
+                                .color(if is_active {
+                                    st.dark_text
+                                } else {
+                                    st.text_muted
+                                }),
+                        ),
+                )
+                .child(
+                    text(text_of_chunk.to_string())
+                        .wrap()
+                        .grow(1.0)
+                        .font(TextStyle::new(12.0, if is_active { 500.0 } else { 400.0 }))
+                        .color(if is_active { st.text } else { st.text_muted }),
+                ),
+        );
+    if is_active {
+        // This marker only exists for the active chunk, so it mounts on every chunk advance
+        // (and on the first one). Rune has no "follow this key" viewport spec, so the mount
+        // hook asks the viewport to glide the row to its centre: `Tx::scroll_center_in` runs
+        // the same spring a `scroll_into_view` does, and it only fires on a chunk change, so
+        // the reader can still scroll away on its own.
+        let target = format!("reader-chunk-{one_based}");
+        row_el = row_el.child(
+            el().key(format!("reader-chunk-{one_based}-active"))
+                .on_mount(move |_: &mut StudioState, tx: &mut Tx| {
+                    tx.scroll_center_in(CHUNKS_VIEWPORT, target.clone());
+                }),
+        );
+    }
+    row_el
+}
 
 pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     let mut chapters = col().w_full().gap(4.0);
@@ -131,30 +274,101 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                 )),
         );
 
+    let chunks = chapter_chunks(s);
+    let active = active_chunk_index(s);
+    let mut chunk_rows = col().w_full().gap(6.0);
+    for (offset, chunk_text) in chunks.iter().enumerate() {
+        let one_based = offset + 1;
+        chunk_rows = chunk_rows.child(chunk_row(
+            &st,
+            one_based,
+            chunk_text,
+            active == Some(one_based),
+        ));
+    }
+    let chunk_count = chunks.len();
+    if chunk_count == 0 {
+        chunk_rows = chunk_rows.child(
+            text("Load a chapter to read it chunk by chunk")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(st.text_muted),
+        );
+    }
+    let chapter_words = s
+        .document
+        .chapters
+        .get(s.selected_chapter)
+        .map(|c| c.text.split_whitespace().count())
+        .unwrap_or(0);
+
     let chapters_card = studio_card(&st)
         .grow(1.0)
+        .min_h(0.0)
         .child(
             row()
                 .w_full()
                 .center_y()
                 .child(
-                    text("Chapters")
+                    text("Chapters & chunks")
                         .grow(1.0)
                         .font(TextStyle::new(13.0, 600.0))
                         .color(st.text),
                 )
                 .child(
-                    text("Select a chapter to synthesize")
+                    text(format!("{chunk_count} chunks · {chapter_words} words"))
                         .font(TextStyle::new(11.0, 400.0))
                         .color(st.text_muted),
                 ),
         )
         .child(
-            col()
+            row()
                 .w_full()
                 .grow(1.0)
-                .scroll(rune::ScrollSpec::default())
-                .child(chapters),
+                .min_h(0.0)
+                .gap(12.0)
+                .child(
+                    col()
+                        .w(220.0)
+                        .min_h(0.0)
+                        .gap(4.0)
+                        .scroll(ScrollSpec::default())
+                        .child(chapters),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .child(
+                                    text("Click a chunk to play from there")
+                                        .grow(1.0)
+                                        .font(TextStyle::new(11.0, 400.0))
+                                        .color(st.text_muted),
+                                )
+                                .child(
+                                    text(match active {
+                                        Some(index) => format!("chunk {index} / {chunk_count}"),
+                                        None => format!("0 / {chunk_count}"),
+                                    })
+                                    .font(TextStyle::new(11.0, 500.0))
+                                    .color(st.text_muted),
+                                ),
+                        )
+                        .child(
+                            col()
+                                .key(CHUNKS_VIEWPORT)
+                                .w_full()
+                                .grow(1.0)
+                                .min_h(0.0)
+                                .gap(6.0)
+                                .scroll(ScrollSpec::default())
+                                .child(chunk_rows),
+                        ),
+                ),
         );
 
     let paragraph_progress = if s.status.total_sentences > 0 {
@@ -229,4 +443,292 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         .child(source_card)
         .child(chapters_card)
         .child(controls_card)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::StudioTab;
+    use pex_text::ingest;
+    use rune::{Cx, Env, Runtime};
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::sync::mpsc::{Receiver, channel};
+
+    fn reader_view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
+        view(s, &crate::theme::stitch_theme())
+    }
+
+    fn book(markdown: &str) -> ingest::Document {
+        ingest::ingest_markdown("Test book", "test-book.md", markdown)
+    }
+
+    fn reader(markdown: &str, size: (f32, f32)) -> (Runtime<StudioState>, Receiver<DaemonRequest>) {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let (tx, rx) = channel();
+        let mut rt = Runtime::new(
+            StudioState {
+                tab: StudioTab::Reader,
+                document: book(markdown),
+                ..Default::default()
+            },
+            reader_view,
+            size,
+            env,
+        );
+        rt.update(|s, _| s.action_tx = Some(tx));
+        rt.frame(0.0);
+        (rt, rx)
+    }
+
+    fn click(rt: &mut Runtime<StudioState>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("{key} is not on screen"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn text_of(rt: &Runtime<StudioState>, key: &str) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+            .and_then(|element| element.text)
+            .unwrap_or_default()
+    }
+
+    /// Restores the user's real bookmarks file when a test that clicks a chunk ends.
+    struct BookmarksGuard {
+        path: PathBuf,
+        previous: Option<Vec<u8>>,
+    }
+
+    impl BookmarksGuard {
+        fn new() -> Self {
+            let path = BookmarkStore::path();
+            let previous = std::fs::read(&path).ok();
+            Self { path, previous }
+        }
+    }
+
+    impl Drop for BookmarksGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(bytes) => {
+                    if let Some(parent) = self.path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&self.path, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+
+    const THREE_PARAGRAPHS: &str = "# One\n\nFirst paragraph of the chapter.\n\nSecond paragraph of the chapter.\n\nThird paragraph of the chapter.\n";
+
+    #[test]
+    fn reader_renders_one_row_per_chunk_of_the_daemon_plan() {
+        let (rt, rx) = reader(THREE_PARAGRAPHS, (1200.0, 900.0));
+
+        // One paragraph per chunk, exactly what the daemon synthesizes for this chapter.
+        for one_based in 1..=3 {
+            assert!(
+                rt.find(&format!("reader-chunk-{one_based}")).is_some(),
+                "reader-chunk-{one_based} is not rendered"
+            );
+        }
+        assert!(
+            rt.find("reader-chunk-4").is_none(),
+            "a chapter with 3 paragraphs must not render a 4th chunk"
+        );
+        assert!(
+            text_of(&rt, "reader-chunk-2").is_empty(),
+            "the chunk text belongs to a child, not the row itself"
+        );
+        let texts = rt
+            .elements()
+            .into_iter()
+            .filter(|element| !element.exiting)
+            .filter_map(|element| element.text)
+            .collect::<Vec<_>>();
+        assert!(
+            texts.contains(&"Second paragraph of the chapter.".to_string()),
+            "the second chunk's text is missing from {texts:?}"
+        );
+
+        // Existing reader controls keep working alongside the chunk list.
+        for key in [
+            "document-source",
+            "source-input",
+            "load-document",
+            "read-selection",
+            "speak-chapter",
+            "pause-resume",
+            "stop-playback",
+            "unload-model",
+            "export-m4b",
+            "export-wav",
+            "chapter-0",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} disappeared from the reader");
+        }
+
+        assert!(
+            rx.try_recv().is_err(),
+            "rendering the reader must never talk to the daemon"
+        );
+    }
+
+    #[test]
+    fn reader_windowed_plan_still_lists_every_chunk_in_order() {
+        // A tiny burst budget forces several synth windows; the reader shows one row per chunk.
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(
+            StudioState {
+                tab: StudioTab::Reader,
+                document: book(THREE_PARAGRAPHS),
+                ..Default::default()
+            },
+            reader_view,
+            (1200.0, 900.0),
+            env,
+        );
+        rt.update(|s, _| {
+            s.config.burst_short_max_chars = 10;
+            s.config.burst_long_window_chars = 20;
+        });
+        rt.frame(0.0);
+
+        let chapter = &rt.state.document.chapters[0];
+        let prepared = prepare_speech(
+            &chapter.text,
+            Some("pex-studio"),
+            &rt.state.config.hygiene,
+            &rt.state.rules,
+        );
+        let plan = plan_chunks_and_bursts(
+            &prepared.cleaned_text,
+            rt.state.config.burst_short_max_chars,
+            rt.state.config.burst_long_window_chars,
+        );
+        let planned = plan.windows.iter().map(Vec::len).sum::<usize>();
+        assert!(planned > 1, "the tiny burst budget should window the plan");
+        assert_eq!(chapter_chunks(&rt.state).len(), planned);
+        for one_based in 1..=planned {
+            assert!(rt.find(&format!("reader-chunk-{one_based}")).is_some());
+        }
+        assert!(rt.find(&format!("reader-chunk-{}", planned + 1)).is_none());
+    }
+
+    #[test]
+    fn clicking_a_chunk_seeks_the_daemon_and_bookmarks_the_spot() {
+        let _bookmarks = BookmarksGuard::new();
+        let (mut rt, rx) = reader(THREE_PARAGRAPHS, (1200.0, 900.0));
+        assert!(rx.try_recv().is_err(), "idle rendering must stay silent");
+
+        click(&mut rt, "reader-chunk-2");
+
+        match rx.try_recv() {
+            Ok(DaemonRequest::SeekChunk { index }) => assert_eq!(index, 2),
+            other => panic!("clicking a chunk must ask to seek it, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+
+        let state = RefCell::new((None, String::new()));
+        rt.update(|s, _| {
+            *state.borrow_mut() = (s.active_chunk_override, s.message.clone());
+        });
+        let (override_index, message) = state.borrow().clone();
+        assert_eq!(override_index, Some(2));
+        assert!(
+            message.contains("chunk 2"),
+            "message {message:?} should confirm the chunk"
+        );
+
+        let store = BookmarkStore::load_from(&BookmarkStore::path()).expect("bookmarks saved");
+        let bookmark = store
+            .get(&rt.state.document.source)
+            .expect("bookmark saved");
+        assert_eq!(bookmark.chapter_index, 0);
+        assert_eq!(bookmark.sentence_index, 1);
+
+        // The clicked chunk is the highlighted one.
+        assert!(rt.find("reader-chunk-2-active").is_some());
+        assert!(rt.find("reader-chunk-1-active").is_none());
+    }
+
+    #[test]
+    fn active_chunk_follows_the_daemon_and_glides_into_view() {
+        let markdown = format!(
+            "# Chapter\n\n{}",
+            (1..=30)
+                .map(|i| format!("Paragraph number {i} of the long chapter."))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        );
+        let (mut rt, rx) = reader(&markdown, (1200.0, 720.0));
+        assert!(
+            rt.find("reader-chunk-1-active").is_none(),
+            "nothing is highlighted while the daemon is idle"
+        );
+
+        rt.update(|s, _| s.status.current_chunk = 25);
+        let [_, vy, _, vh] = rt.presented(CHUNKS_VIEWPORT).expect("chunk viewport").0;
+        let [_, start_y, _, _] = rt.presented("reader-chunk-25").expect("chunk 25").0;
+        assert!(
+            start_y > vy + vh,
+            "chunk 25 ({start_y}) must start outside the viewport ({vy}..{}) so the glide is exercised",
+            vy + vh
+        );
+
+        for _ in 0..150 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "following the reported chunk must never ask the daemon for anything"
+        );
+        assert!(
+            rt.find("reader-chunk-25-active").is_some(),
+            "the reported chunk must be the highlighted one"
+        );
+
+        let [vx, vy, vw, vh] = rt.presented(CHUNKS_VIEWPORT).expect("chunk viewport").0;
+        let [cx, cy, cw, ch] = rt.presented("reader-chunk-25").expect("chunk 25").0;
+        assert!(
+            cx >= vx - 0.5 && cx + cw <= vx + vw + 0.5,
+            "chunk 25 x {cx}+{cw} escaped the viewport {vx}+{vw}"
+        );
+        assert!(
+            cy >= vy - 0.5 && cy + ch <= vy + vh + 0.5,
+            "the auto-scroll must bring chunk 25 ({cy}..{}) inside the viewport ({vy}..{})",
+            cy + ch,
+            vy + vh
+        );
+
+        // A later chunk keeps gliding into view, and the old one drops its highlight.
+        rt.update(|s, _| s.status.current_chunk = 30);
+        for _ in 0..150 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("reader-chunk-30-active").is_some());
+        assert!(rt.find("reader-chunk-25-active").is_none());
+        let [_, last_y, _, last_h] = rt.presented("reader-chunk-30").expect("chunk 30").0;
+        assert!(
+            last_y >= vy - 0.5 && last_y + last_h <= vy + vh + 0.5,
+            "chunk 30 ({last_y}..{}) is not inside the viewport ({vy}..{})",
+            last_y + last_h,
+            vy + vh
+        );
+    }
 }

@@ -20,10 +20,25 @@ pub enum DaemonRequest {
     Stop,
     NextSentence,
     PrevSentence,
+    /// Play the next queued chunk of the active speech.
+    NextChunk,
+    /// Play the previous queued chunk of the active speech.
+    PrevChunk,
+    /// Jump to the given 1-based chunk number of the active speech (clamped).
+    SeekChunk {
+        index: usize,
+    },
     SetSpeed {
         speed: f32,
     },
     UnloadModel,
+    /// Drop the worker immediately, cancelling any in-flight synthesis.
+    UnloadNow,
+    /// Cancel a running job and delete its partial temporary files.
+    /// Use `"speech"` for the active playback/synthesis job.
+    CancelJob {
+        job_id: String,
+    },
     Status,
     ShutdownDaemon,
 }
@@ -36,7 +51,49 @@ pub enum DaemonResponse {
     Error { message: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What the daemon is doing right now, surfaced in [`DaemonStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonPhase {
+    #[default]
+    Idle,
+    Capturing,
+    LoadingModel,
+    Synthesizing,
+    Playing,
+    Paused,
+    Error(String),
+}
+
+impl DaemonPhase {
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    /// True when the phase is a terminal failure the caller should surface.
+    pub fn as_error(&self) -> Option<&str> {
+        match self {
+            Self::Error(message) => Some(message),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for DaemonPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("idle"),
+            Self::Capturing => f.write_str("capturing"),
+            Self::LoadingModel => f.write_str("loading_model"),
+            Self::Synthesizing => f.write_str("synthesizing"),
+            Self::Playing => f.write_str("playing"),
+            Self::Paused => f.write_str("paused"),
+            Self::Error(message) => write!(f, "error: {message}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub pid: u32,
     pub loaded_model: Option<String>,
@@ -48,6 +105,23 @@ pub struct DaemonStatus {
     pub total_sentences: usize,
     pub audio_stream_active: bool,
     pub rss_mb: u64,
+    /// Coarse current activity. Reporting it never extends the idle-unload lease.
+    #[serde(default)]
+    pub phase: DaemonPhase,
+    /// Whitespace-normalized start (~80 chars) of the active text.
+    #[serde(default)]
+    pub preview_text: Option<String>,
+    /// 1-based chunk being synthesized or played; 0 when nothing is queued.
+    #[serde(default)]
+    pub current_chunk: usize,
+    #[serde(default)]
+    pub total_chunks: usize,
+    /// Seconds left before the idle worker is offloaded (`None` unless counting down).
+    #[serde(default)]
+    pub unload_in_secs: Option<u64>,
+    /// Resident memory of the live worker process; `None` while no worker runs.
+    #[serde(default)]
+    pub worker_rss_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,4 +233,79 @@ pub fn le_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_requests_round_trip_through_json() {
+        for request in [
+            DaemonRequest::NextChunk,
+            DaemonRequest::PrevChunk,
+            DaemonRequest::SeekChunk { index: 3 },
+            DaemonRequest::UnloadNow,
+            DaemonRequest::CancelJob {
+                job_id: "speech".into(),
+            },
+        ] {
+            let json = serde_json::to_string(&request).unwrap();
+            let parsed: DaemonRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                serde_json::to_string(&parsed).unwrap(),
+                json,
+                "round trip for {json}"
+            );
+        }
+        let seek = serde_json::to_string(&DaemonRequest::SeekChunk { index: 3 }).unwrap();
+        assert_eq!(seek, r#"{"type":"seek_chunk","index":3}"#);
+    }
+
+    #[test]
+    fn status_deserializes_from_legacy_payloads_and_round_trips_phases() {
+        let legacy = r#"{"pid":1,"loaded_model":null,"worker_pid":null,"model_state":"unloaded",
+            "idle_remaining_secs":null,"playback_state":"idle","current_sentence":0,
+            "total_sentences":0,"audio_stream_active":false,"rss_mb":4}"#;
+        let status: DaemonStatus = serde_json::from_str(legacy).unwrap();
+        assert_eq!(status.phase, DaemonPhase::Idle);
+        assert_eq!(status.preview_text, None);
+        assert_eq!(status.current_chunk, 0);
+        assert_eq!(status.total_chunks, 0);
+        assert_eq!(status.unload_in_secs, None);
+        assert_eq!(status.worker_rss_mb, None);
+
+        for phase in [
+            DaemonPhase::Idle,
+            DaemonPhase::Capturing,
+            DaemonPhase::LoadingModel,
+            DaemonPhase::Synthesizing,
+            DaemonPhase::Playing,
+            DaemonPhase::Paused,
+            DaemonPhase::Error("worker exited".into()),
+        ] {
+            let status = DaemonStatus {
+                pid: 7,
+                phase: phase.clone(),
+                current_chunk: 2,
+                total_chunks: 5,
+                unload_in_secs: Some(42),
+                worker_rss_mb: Some(120),
+                ..DaemonStatus::default()
+            };
+            let json = serde_json::to_string(&status).unwrap();
+            let parsed: DaemonStatus = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.phase, phase);
+            assert_eq!(parsed.worker_rss_mb, Some(120));
+        }
+    }
+
+    #[test]
+    fn phase_display_covers_every_variant() {
+        assert_eq!(DaemonPhase::Idle.to_string(), "idle");
+        assert_eq!(DaemonPhase::LoadingModel.to_string(), "loading_model");
+        assert_eq!(DaemonPhase::Error("boom".into()).to_string(), "error: boom");
+        assert_eq!(DaemonPhase::Error("boom".into()).as_error(), Some("boom"));
+        assert!(DaemonPhase::Idle.is_idle());
+    }
 }

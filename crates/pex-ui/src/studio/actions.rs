@@ -13,8 +13,8 @@ use pex_text::rules::RulesConfig;
 
 use crate::capture::capture_selected_text;
 
-use super::StudioState;
 use super::jobs::StudioJob;
+use super::{StudioState, StudioTab};
 
 // ---------------------------------------------------------------- voices
 
@@ -63,6 +63,7 @@ pub fn read_selection_into_studio(state: &mut StudioState, _: &mut rune::Tx) {
         Ok(Some((txt, app_id))) => {
             state.document = ingest::ingest_markdown("Selected text", "Browser / Selection", &txt);
             state.selected_chapter = 0;
+            state.active_chunk_override = None;
             state.target.text = txt.clone();
             state.send(DaemonRequest::Speak {
                 text: txt,
@@ -114,6 +115,7 @@ pub fn load_document(state: &mut StudioState, _: &mut rune::Tx) {
             state.message = format!("Loaded {}", doc.source);
             state.document = doc;
             state.selected_chapter = 0;
+            state.active_chunk_override = None;
         }
         Ok(_) => state.message = "No readable text found".into(),
         Err(err) => state.message = format!("Could not load source: {err}"),
@@ -122,6 +124,46 @@ pub fn load_document(state: &mut StudioState, _: &mut rune::Tx) {
 
 pub fn select_chapter(state: &mut StudioState, index: usize) {
     state.selected_chapter = index;
+    state.active_chunk_override = None;
+}
+
+/// Consume the Mini-Player handoff payload (`studio_handoff.json`) when Studio boots.
+pub fn apply_studio_handoff(state: &mut StudioState) {
+    let path = PexConfig::config_dir().join("studio_handoff.json");
+    apply_handoff_from(state, &path);
+}
+
+pub(crate) fn apply_handoff_from(state: &mut StudioState, path: &Path) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let _ = std::fs::remove_file(path);
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let text = payload
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let chunk_index = payload
+        .get("chunk_index")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    if text.is_empty() {
+        return;
+    }
+    state.tab = StudioTab::Reader;
+    state.document = ingest::ingest_markdown("Captured text", "Mini-Player Handoff", &text);
+    state.selected_chapter = 0;
+    state.target.text = text;
+    state.active_chunk_override = (chunk_index > 0).then_some(chunk_index);
+    state.message = if chunk_index > 0 {
+        format!("Opened from Mini-Player at chunk {chunk_index}")
+    } else {
+        "Opened from Mini-Player".into()
+    };
 }
 
 // -------------------------------------------------------------- playback
@@ -222,10 +264,7 @@ pub fn install_launcher(state: &mut StudioState, _: &mut rune::Tx) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(
-            &path,
-            "[Desktop Entry]\nType=Application\nName=Pex Studio\nExec=pex ui --studio\nTerminal=false\nCategories=Audio;Utility;\n",
-        )?;
+        std::fs::write(&path, include_str!("../../../../packaging/pex.desktop"))?;
         Ok(path)
     })();
     state.message = match result {
@@ -323,4 +362,38 @@ pub fn save_configs(state: &mut StudioState, _: &mut rune::Tx) {
         Ok(()) => "Saved config.toml and rules.toml".into(),
         Err(e) => format!("Save failed: {e}"),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn studio_consumes_mini_player_handoff_once() {
+        let dir = std::env::temp_dir().join(format!("pex-studio-handoff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("studio_handoff.json");
+        std::fs::write(
+            &path,
+            r#"{"text":"First sentence. Second sentence.","chunk_index":2}"#,
+        )
+        .unwrap();
+
+        let mut state = StudioState {
+            tab: StudioTab::Models,
+            ..Default::default()
+        };
+        apply_handoff_from(&mut state, &path);
+
+        assert_eq!(state.tab, StudioTab::Reader);
+        assert_eq!(state.document.source, "Mini-Player Handoff");
+        assert_eq!(state.target.text, "First sentence. Second sentence.");
+        assert_eq!(state.active_chunk_override, Some(2));
+        assert!(
+            !path.exists(),
+            "handoff file should be removed after consumption"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
