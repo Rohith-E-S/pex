@@ -9,12 +9,13 @@
 //! config, and the job queue, so the daemon's idle-offload lease stays untouched.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
-use pex_core::catalog::{ModelSpec, RuntimeKind, curated_catalog, find_model};
+use pex_core::catalog::{ModelSpec, RuntimeKind, find_model};
 use pex_core::config::PexConfig;
 use pex_core::hardware::{HardwareProfile, LoadFitDecision};
 use pex_core::ipc::DaemonRequest;
-use rune::{Color, El, TextStyle, col, el, row, text};
+use rune::{Color, Curve, Easing, El, TextStyle, col, el, row, text};
 
 use crate::theme::StitchTheme;
 
@@ -29,6 +30,20 @@ use super::widgets::{studio_btn_styled, studio_button, studio_danger_button, stu
 
 /// RAM a native model needs on top of its weights for the runtime, tokenizer, and KV cache.
 const CPU_RAM_RESERVE_MB: u64 = 512;
+
+// ------------------------------------------------------------ cached inputs
+//
+// The tab rebuilds its whole tree on every frame (and on every hover), so anything that touches
+// the filesystem or allocates a catalog belongs in a process-wide cache, not in `view`.
+
+/// Detected once per process: [`HardwareProfile::detect`] forks `nvidia-smi` and scans `/proc`
+/// and `/sys`, which is far too heavy to repeat for a view rebuild.
+static HARDWARE_PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
+
+/// This machine's hardware, detected at most once.
+fn cached_hardware() -> &'static HardwareProfile {
+    HARDWARE_PROFILE.get_or_init(HardwareProfile::detect)
+}
 
 // ------------------------------------------------------- recommendation rules
 
@@ -256,8 +271,16 @@ fn progress_card(progress: &jobs::JobProgress, st: &StitchTheme) -> El {
                 .w_full()
                 .h(5.0)
                 .radius(9999.0)
+                .clip_rounded(9999.0)
                 .fill(st.card_nested)
-                .child(el().w_frac(fill).h_full().radius(9999.0).fill(st.green)),
+                .child(
+                    el().key("job-progress-fill")
+                        .w_frac(fill)
+                        .h_full()
+                        .radius(9999.0)
+                        .fill(st.green)
+                        .frame_motion(Curve::tween(0.24, Easing::EASE_OUT)),
+                ),
         )
         .child(
             text(progress.detail())
@@ -543,21 +566,21 @@ fn offload_card(s: &StudioState, st: &StitchTheme) -> El {
 // --------------------------------------------------------------------- view
 
 pub fn view(s: &StudioState, st: &StitchTheme) -> El {
-    let hardware = HardwareProfile::detect();
+    let hardware = cached_hardware();
     let guard_mb = s.config.unified_memory_floor_mb;
     let models_root = PexConfig::models_dir();
-    let catalog = curated_catalog();
+    let catalog = super::cached_catalog();
     let installed = |model: &ModelSpec| model.is_installed(&models_root);
     let recommended = recommend(
-        &hardware,
-        &catalog,
+        hardware,
+        catalog,
         &s.config.default_model,
         guard_mb,
         installed,
     );
     let visible = visible_models(
-        &hardware,
-        &catalog,
+        hardware,
+        catalog,
         &s.config.default_model,
         guard_mb,
         recommended.as_ref(),
@@ -587,7 +610,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                     .color(st.text),
             )
             .child(
-                text(format!("{:.1}% Guard", guard_percent(&hardware, guard_mb)))
+                text(format!("{:.1}% Guard", guard_percent(hardware, guard_mb)))
                     .font(TextStyle::new(11.0, 500.0))
                     .color(st.text_muted),
             ),
@@ -633,7 +656,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
             model,
             installed(model),
             s.config.default_model == model.id,
-            &fit_note(&hardware, model, guard_mb),
+            &fit_note(hardware, model, guard_mb),
             st,
         ));
     }
@@ -793,7 +816,7 @@ mod tests {
     }
 
     fn catalog() -> Vec<ModelSpec> {
-        curated_catalog()
+        pex_core::catalog::curated_catalog()
     }
 
     fn spec(id: &str) -> ModelSpec {

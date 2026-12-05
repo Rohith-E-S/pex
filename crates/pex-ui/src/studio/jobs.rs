@@ -19,19 +19,25 @@ use pex_core::download::{
     CancelToken, install_model_cancellable, remove_partial_files, uninstall_model,
 };
 use pex_core::ipc::DaemonRequest;
+use pex_text::ingest;
 use rune::AppHandle;
 
+use crate::capture::capture_selected_text;
 use crate::export::{ExportJob, ExportPoll};
 
 use super::StudioState;
 
 /// How often a running job refreshes its progress card.
-const PROGRESS_TICK: Duration = Duration::from_millis(250);
+const PROGRESS_TICK: Duration = Duration::from_millis(120);
 
 #[derive(Clone, Debug)]
 pub enum StudioJob {
     Install(String),
     Uninstall(String),
+    /// Load a local file or HTTP(S) URL off the UI thread.
+    LoadDocument(String),
+    /// Capture the platform selection off the UI thread, then speak it.
+    CaptureSelection,
     Export {
         format: &'static str,
         title: String,
@@ -284,6 +290,16 @@ pub fn spawn_worker(jobs: Receiver<StudioJob>, handle: AppHandle<StudioState>) {
             match job {
                 StudioJob::Install(id) => run_install(&id, &handle),
                 StudioJob::Uninstall(id) => run_uninstall(&id, &handle),
+                // Slow network/portal work runs beside the worker so a running install, export,
+                // or cancel never waits on it.
+                StudioJob::LoadDocument(target) => {
+                    let handle = handle.clone();
+                    std::thread::spawn(move || run_load_document(target, handle));
+                }
+                StudioJob::CaptureSelection => {
+                    let handle = handle.clone();
+                    std::thread::spawn(move || run_capture_selection(handle));
+                }
                 StudioJob::Export {
                     format,
                     title,
@@ -292,6 +308,65 @@ pub fn spawn_worker(jobs: Receiver<StudioJob>, handle: AppHandle<StudioState>) {
             }
         }
     });
+}
+
+/// Fetch and parse a local file or URL, then install it as the Studio document.
+fn run_load_document(target: String, handle: AppHandle<StudioState>) {
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())
+        .and_then(|runtime| {
+            runtime
+                .block_on(ingest::ingest_target(&target))
+                .map_err(|error| error.to_string())
+        });
+    handle.update(move |s, tx| {
+        tx.animated();
+        match result {
+            Ok(doc) if !doc.chapters.is_empty() => {
+                s.message = format!("Loaded {}", doc.source);
+                s.document = doc;
+                s.selected_chapter = 0;
+                s.active_chunk_override = None;
+            }
+            Ok(_) => s.message = "No readable text found".into(),
+            Err(err) => s.message = format!("Could not load source: {err}"),
+        }
+    });
+}
+
+/// Capture the platform selection, install it as the document, and speak it.
+fn run_capture_selection(handle: AppHandle<StudioState>) {
+    match capture_selected_text() {
+        Ok(Some((txt, app_id))) => {
+            let document = ingest::ingest_markdown("Selected text", "Browser / Selection", &txt);
+            handle.update(move |s, tx| {
+                tx.animated();
+                s.document = document;
+                s.selected_chapter = 0;
+                s.active_chunk_override = None;
+                s.target.text = txt.clone();
+                s.send(DaemonRequest::Speak {
+                    text: txt,
+                    model_id: None,
+                    voice: Some(s.config.default_voice.clone()),
+                    speed: Some(s.config.default_speed),
+                    app_id,
+                    coalesce: false,
+                });
+                s.message = "Speaking captured selection".into();
+            });
+        }
+        Ok(None) => handle.update(|s, tx| {
+            tx.animated();
+            s.message = "No selected or copied text found".into();
+        }),
+        Err(err) => handle.update(move |s, tx| {
+            tx.animated();
+            s.message = format!("Capture failed: {err}");
+        }),
+    }
 }
 
 fn run_install(id: &str, handle: &AppHandle<StudioState>) {
@@ -312,7 +387,10 @@ fn run_install(id: &str, handle: &AppHandle<StudioState>) {
         Err(_) if token.is_cancelled() => format!("Cancelled install of {id}"),
         Err(error) => format!("Could not install {id}: {error}"),
     };
-    handle.update(move |s, _| s.message = message);
+    handle.update(move |s, tx| {
+        tx.animated();
+        s.message = message;
+    });
 }
 
 /// Download `id`, publishing bytes, speed, ETA, and percent while it runs.
@@ -352,6 +430,7 @@ fn download_with_progress(
 
     let started = Instant::now();
     let mut meter = SpeedMeter::new();
+    let mut last_published: Option<JobProgress> = None;
     while !download.is_finished() {
         let total_bytes = match total.load(Ordering::Relaxed) {
             0 => None,
@@ -359,7 +438,7 @@ fn download_with_progress(
         };
         let done = downloaded_bytes(&dir, &known);
         let speed = meter.sample(done, Instant::now());
-        guard.publish(JobProgress {
+        let progress = JobProgress {
             job_id: job_id.to_string(),
             label: format!("Downloading {}", spec.display_name),
             percent: percent_done(done, total_bytes),
@@ -367,9 +446,13 @@ fn download_with_progress(
             eta_secs: eta_secs(done, total_bytes, speed),
             bytes_done: done,
             bytes_total: total_bytes,
-        });
-        // Redraw even when the daemon status did not change.
-        handle.update(|_, _| {});
+        };
+        // Only redraw when the card actually changed, so an idle tick costs nothing.
+        if last_published.as_ref() != Some(&progress) {
+            guard.publish(progress.clone());
+            last_published = Some(progress);
+            handle.update(|_, tx| tx.animated());
+        }
         std::thread::sleep(PROGRESS_TICK);
     }
 
@@ -397,6 +480,7 @@ fn run_uninstall(id: &str, handle: &AppHandle<StudioState>) {
     .join()
     .unwrap_or_else(|_| Err("model removal panicked".into()));
     handle.update(move |s, tx| {
+        tx.animated();
         match result {
             Err(error) => {
                 s.message = format!("Could not remove {id}: {error}");
@@ -427,7 +511,6 @@ fn run_uninstall(id: &str, handle: &AppHandle<StudioState>) {
                 }
             }
         }
-        let _ = tx;
     });
 }
 
@@ -445,6 +528,7 @@ fn run_export(format: &'static str, title: &str, text: &str, handle: &AppHandle<
 
     let job_id = format!("export-{format}");
     let (guard, token) = JobGuard::begin(&job_id);
+    let mut last_published: Option<JobProgress> = None;
     let message = loop {
         if token.is_cancelled() {
             job.cancel();
@@ -452,7 +536,7 @@ fn run_export(format: &'static str, title: &str, text: &str, handle: &AppHandle<
         }
         match job.poll() {
             ExportPoll::Running(progress) => {
-                guard.publish(JobProgress {
+                let step = JobProgress {
                     job_id: job_id.clone(),
                     label: format!("Exporting {title} ({format})"),
                     percent: progress.percent,
@@ -460,8 +544,13 @@ fn run_export(format: &'static str, title: &str, text: &str, handle: &AppHandle<
                     eta_secs: progress.eta_secs,
                     bytes_done: progress.bytes_done,
                     bytes_total: Some(progress.bytes_total),
-                });
-                handle.update(|_, _| {});
+                };
+                // Only redraw when the card actually changed, so an idle tick costs nothing.
+                if last_published.as_ref() != Some(&step) {
+                    guard.publish(step.clone());
+                    last_published = Some(step);
+                    handle.update(|_, tx| tx.animated());
+                }
                 std::thread::sleep(PROGRESS_TICK);
             }
             ExportPoll::Done(path) => break format!("Saved {}", path.display()),
@@ -469,7 +558,10 @@ fn run_export(format: &'static str, title: &str, text: &str, handle: &AppHandle<
         }
     };
     drop(guard);
-    handle.update(move |s, _| s.message = message);
+    handle.update(move |s, tx| {
+        tx.animated();
+        s.message = message;
+    });
 }
 
 // ------------------------------------------------------- download bookkeeping

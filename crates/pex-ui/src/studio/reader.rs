@@ -4,14 +4,16 @@
 //! and `plan_chunks_and_bursts` splits it into the same paragraphs, so a chunk rendered here is
 //! the chunk `DaemonStatus::current_chunk` / `DaemonRequest::SeekChunk` count.
 
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pex_core::chunking::plan_chunks_and_bursts;
+use pex_core::config::HygieneConfig;
 use pex_core::ipc::DaemonRequest;
 use pex_text::bookmarks::{Bookmark, BookmarkStore};
-use pex_text::rules::prepare_speech;
+use pex_text::rules::{RulesConfig, prepare_speech};
 use rune::tok::type_;
-use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{Color, Curve, Easing, El, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input};
 
 use crate::theme::StitchTheme;
 
@@ -25,27 +27,63 @@ use super::widgets::{studio_button, studio_card};
 /// Key of the chunk list viewport, used by the auto-scroll reveal.
 const CHUNKS_VIEWPORT: &str = "reader-chunks";
 
+/// Everything [`chapter_chunks`] derived its result from, plus that result.
+///
+/// `prepare_speech` compiles a fresh `Regex` per pronunciation rule and
+/// `plan_chunks_and_bursts` re-splits the whole chapter, so the reader keeps the last result and
+/// only recomputes when one of these inputs actually changes. `source_text` is the exact chapter
+/// text, which makes the key collision-free and catches a chapter switch with identical text.
+struct CachedChunks {
+    chapter_index: usize,
+    source_text: String,
+    hygiene: HygieneConfig,
+    rules: RulesConfig,
+    burst_short_max_chars: usize,
+    burst_long_window_chars: usize,
+    chunks: Vec<String>,
+}
+
+static CHUNK_CACHE: Mutex<Option<CachedChunks>> = Mutex::new(None);
+
 /// The daemon's view of a chapter: cleaned text split into the chunks it will synthesize.
 pub fn chapter_chunks(s: &StudioState) -> Vec<String> {
     let Some(chapter) = s.document.chapters.get(s.selected_chapter) else {
         return Vec::new();
     };
-    let prepared = prepare_speech(
-        &chapter.text,
-        Some("pex-studio"),
-        &s.config.hygiene,
-        &s.rules,
-    );
+    let hygiene = &s.config.hygiene;
+    let mut cache = CHUNK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(cached) = cache.as_ref()
+        && cached.chapter_index == s.selected_chapter
+        && cached.source_text == chapter.text
+        && cached.hygiene == *hygiene
+        && cached.rules == s.rules
+        && cached.burst_short_max_chars == s.config.burst_short_max_chars
+        && cached.burst_long_window_chars == s.config.burst_long_window_chars
+    {
+        return cached.chunks.clone();
+    }
+    let prepared = prepare_speech(&chapter.text, Some("pex-studio"), hygiene, &s.rules);
     let plan = plan_chunks_and_bursts(
         &prepared.cleaned_text,
         s.config.burst_short_max_chars,
         s.config.burst_long_window_chars,
     );
-    plan.windows
+    let chunks = plan
+        .windows
         .into_iter()
         .flatten()
         .map(|chunk| chunk.text)
-        .collect()
+        .collect::<Vec<String>>();
+    *cache = Some(CachedChunks {
+        chapter_index: s.selected_chapter,
+        source_text: chapter.text.clone(),
+        hygiene: hygiene.clone(),
+        rules: s.rules.clone(),
+        burst_short_max_chars: s.config.burst_short_max_chars,
+        burst_long_window_chars: s.config.burst_long_window_chars,
+        chunks: chunks.clone(),
+    });
+    chunks
 }
 
 /// The 1-based chunk to highlight: what the daemon reports, else the last clicked chunk.
@@ -380,6 +418,32 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     } else {
         "00:00".to_string()
     };
+    // How far playback is through the chapter: the daemon's chunk counters when it has a plan,
+    // else its sentence counters. `None` while nothing is playing, which keeps the track empty.
+    let progress_frac = if s.status.total_chunks > 0 {
+        Some(s.status.current_chunk as f32 / s.status.total_chunks as f32)
+    } else if s.status.total_sentences > 0 {
+        Some((s.status.current_sentence + 1) as f32 / s.status.total_sentences as f32)
+    } else {
+        None
+    };
+    let mut progress_track = row()
+        .key("reader-progress-track")
+        .grow(1.0)
+        .h(4.0)
+        .radius(9999.0)
+        .clip_rounded(9999.0)
+        .fill(st.border);
+    if let Some(frac) = progress_frac {
+        progress_track = progress_track.child(
+            el().key("reader-progress-fill")
+                .w_frac(frac.clamp(0.0, 1.0))
+                .h_full()
+                .radius(9999.0)
+                .fill(st.green_fill)
+                .frame_motion(Curve::tween(0.22, Easing::EASE_OUT)),
+        );
+    }
     let controls_card = studio_card(&st)
         .child(
             row()
@@ -391,7 +455,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                         .font(TextStyle::new(11.0, 400.0))
                         .color(st.text_muted),
                 )
-                .child(el().grow(1.0).h(4.0).radius(9999.0).fill(st.border)),
+                .child(progress_track),
         )
         .child(
             row()

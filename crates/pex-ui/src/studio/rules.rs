@@ -1,8 +1,10 @@
 //! Rules tab: hygiene toggles, a live `prepare_speech` preview, and an inline rule tester.
 
-use pex_core::config::CodeBlockMode;
+use std::sync::{Mutex, PoisonError};
+
+use pex_core::config::{CodeBlockMode, HygieneConfig};
 use pex_core::ipc::DaemonRequest;
-use pex_text::rules::prepare_speech;
+use pex_text::rules::{PreparedSpeech, RulesConfig, prepare_speech};
 use rune::tok::type_;
 use rune::{El, TextStyle, Tx, col, el, row, text, text_input};
 
@@ -17,6 +19,43 @@ use super::widgets::{studio_button, studio_card, studio_green_button};
 /// The built-in phrase the preview falls back to while the test field is empty.
 const SAMPLE_PHRASE: &str =
     "# Example heading\nVisit https://example.com and read `cargo test` with k8s.";
+
+/// Everything [`rule_previews`] derived its results from, plus those results.
+///
+/// `prepare_speech` compiles a fresh `Regex` per pronunciation rule, and the tab rebuilds on
+/// every hover and status tick; keeping the last pair means an unrelated rebuild compiles none.
+struct CachedRulePreviews {
+    test_text: String,
+    hygiene: HygieneConfig,
+    rules: RulesConfig,
+    preview: PreparedSpeech,
+    test: PreparedSpeech,
+}
+
+static RULE_PREVIEWS: Mutex<Option<CachedRulePreviews>> = Mutex::new(None);
+
+/// The sample and tester previews, recomputed only when the rules or the typed phrase changed.
+fn rule_previews(s: &StudioState) -> (PreparedSpeech, PreparedSpeech) {
+    let hygiene = &s.config.hygiene;
+    let mut cache = RULE_PREVIEWS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(cached) = cache.as_ref()
+        && cached.test_text == s.rule_test.text
+        && cached.hygiene == *hygiene
+        && cached.rules == s.rules
+    {
+        return (cached.preview.clone(), cached.test.clone());
+    }
+    let preview = prepare_speech(SAMPLE_PHRASE, Some("pex-studio"), hygiene, &s.rules);
+    let test = prepare_speech(test_phrase(s), Some("pex-studio"), hygiene, &s.rules);
+    *cache = Some(CachedRulePreviews {
+        test_text: s.rule_test.text.clone(),
+        hygiene: hygiene.clone(),
+        rules: s.rules.clone(),
+        preview: preview.clone(),
+        test: test.clone(),
+    });
+    (preview, test)
+}
 
 /// The phrase the inline tester runs: the typed one, else the built-in sample.
 fn test_phrase(s: &StudioState) -> &str {
@@ -43,18 +82,7 @@ fn speak_test_phrase(state: &mut StudioState, _: &mut Tx) {
 }
 
 pub fn view(s: &StudioState, st: &StitchTheme) -> El {
-    let preview = prepare_speech(
-        SAMPLE_PHRASE,
-        Some("pex-studio"),
-        &s.config.hygiene,
-        &s.rules,
-    );
-    let test = prepare_speech(
-        test_phrase(s),
-        Some("pex-studio"),
-        &s.config.hygiene,
-        &s.rules,
-    );
+    let (preview, test) = rule_previews(s);
     let test_words = test.cleaned_text.split_whitespace().count();
     let test_chars = test.cleaned_text.chars().count();
     let code_mode = match s.config.hygiene.code_block_mode {
