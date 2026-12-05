@@ -74,15 +74,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       # Hermetic HOME: tests must not read a developer's real ~/.config/pex.
+      # RUSTUP_HOME/CARGO_HOME are pinned from the runner's real home first,
+      # otherwise the rustup shim finds no toolchain under the fresh HOME.
       - name: Test
-        env:
-          HOME: ${{ runner.temp }}/pex-home
-          XDG_CONFIG_HOME: ${{ runner.temp }}/pex-home/.config
-          XDG_DATA_HOME: ${{ runner.temp }}/pex-home/.local/share
-          XDG_CACHE_HOME: ${{ runner.temp }}/pex-home/.cache
-          XDG_STATE_HOME: ${{ runner.temp }}/pex-home/.local/state
         run: |
-          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export HOME="$RUNNER_TEMP/pex-home"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_STATE_HOME="$HOME/.local/state"
+          export XDG_RUNTIME_DIR="$HOME/runtime"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
           cargo test --workspace --no-fail-fast
 
   python-worker:
