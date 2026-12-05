@@ -1,5 +1,5 @@
 use crate::catalog::EngineKind;
-use crate::config::PexConfig;
+use crate::config::{PexConfig, atomic_write};
 use crate::{PexError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -38,12 +38,8 @@ impl VoiceStore {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let raw = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, raw)?;
-        Ok(())
+        atomic_write(path, &raw)
     }
 
     pub fn get(&self, name_or_id: &str) -> Option<&VoiceProfile> {
