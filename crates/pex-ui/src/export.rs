@@ -4,10 +4,12 @@
 //! byte counts to read. [`ExportJob`] therefore runs it as a child process it can poll and kill,
 //! and reports an estimated percentage from the size of the chapter text; the estimate only has
 //! to be good enough for the progress bar, which is capped just short of 100% until the file
-//! actually exists.
+//! actually exists. The child writes to a temporary path beside the final one, renamed onto it
+//! only on success, so a failed or cancelled export never clobbers an earlier good file.
 
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::daemon::find_pex_binary;
@@ -19,17 +21,27 @@ const STARTUP_SECS: f64 = 4.0;
 /// Deliberately low, so the bar runs ahead of the truth rather than stalling near the end.
 const SYNTH_BYTES_PER_SEC: f64 = 700.0;
 
+/// How much of the synthesizer's stderr the reader thread retains (its most recent tail).
+const STDERR_TAIL_BYTES: usize = 8 * 1024;
+
 /// A running export and its progress.
 #[derive(Debug)]
 pub struct ExportJob {
     child: Child,
     input: PathBuf,
+    /// Final destination in the user's music directory; only replaced by the temp
+    /// output (via rename) after a successful synthesis.
     output: PathBuf,
+    /// Where the child actually writes: a unique sibling of `output`, removed on any
+    /// failure or cancellation.
+    temp_output: PathBuf,
     /// Bytes of chapter text handed to `pex synth`; the only progress signal there is.
     source_bytes: u64,
     started: Instant,
-    /// A pre-existing file is never deleted by a cancelled or failed export.
-    output_existed: bool,
+    /// The last [`STDERR_TAIL_BYTES`] of the child's stderr, drained by a reader thread
+    /// so a chatty synthesizer cannot block on a full pipe.
+    stderr_buf: Arc<Mutex<String>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
     finished: bool,
 }
 
@@ -55,27 +67,59 @@ impl ExportJob {
     /// Start `pex synth` for `text` and return a handle that can be polled and cancelled.
     pub fn start(title: &str, text: &str, format: &str) -> Result<Self, String> {
         let pex = find_pex_binary().ok_or_else(|| "pex executable not found".to_string())?;
-        let (input, output) = output_paths(title, text, format)?;
-        let child = std::process::Command::new(pex)
+        let (input, temp_output, output) = output_paths(title, text, format)?;
+        let mut command = std::process::Command::new(pex);
+        command
             .arg("synth")
             .arg("--input")
             .arg(&input)
             .arg("--output")
-            .arg(&output)
+            .arg(&temp_output)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| error.to_string())?;
-        Ok(Self {
+            .stderr(Stdio::piped());
+        // Own process group, so cancelling can SIGKILL the synthesizer's worker
+        // grandchild too instead of orphaning it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child = command.spawn().map_err(|error| error.to_string())?;
+        Ok(Self::from_child(
             child,
-            output_existed: output.is_file(),
             input,
             output,
-            source_bytes: text.len() as u64,
+            temp_output,
+            text.len() as u64,
+        ))
+    }
+
+    fn from_child(
+        mut child: Child,
+        input: PathBuf,
+        output: PathBuf,
+        temp_output: PathBuf,
+        source_bytes: u64,
+    ) -> Self {
+        let (stderr_buf, stderr_thread) = match child.stderr.take() {
+            Some(stderr) => {
+                let (buf, handle) = spawn_stderr_reader(stderr);
+                (buf, Some(handle))
+            }
+            None => (Arc::new(Mutex::new(String::new())), None),
+        };
+        Self {
+            child,
+            input,
+            output,
+            temp_output,
+            source_bytes,
             started: Instant::now(),
+            stderr_buf,
+            stderr_thread,
             finished: false,
-        })
+        }
     }
 
     /// How far along the export should be by now.
@@ -88,13 +132,22 @@ impl ExportJob {
         match self.child.try_wait() {
             Ok(Some(status)) => {
                 self.finished = true;
+                self.join_stderr();
                 self.cleanup_input();
                 if !status.success() {
+                    self.cleanup_temp_output();
                     return ExportPoll::Failed(self.stderr());
                 }
-                if self.output.is_file() {
-                    ExportPoll::Done(self.output.clone())
+                if self.temp_output.is_file() {
+                    match std::fs::rename(&self.temp_output, &self.output) {
+                        Ok(()) => ExportPoll::Done(self.output.clone()),
+                        Err(error) => {
+                            self.cleanup_temp_output();
+                            ExportPoll::Failed(format!("failed to save export: {error}"))
+                        }
+                    }
                 } else {
+                    self.cleanup_temp_output();
                     ExportPoll::Failed("pex synth wrote no file".to_string())
                 }
             }
@@ -102,67 +155,115 @@ impl ExportJob {
             Err(error) => {
                 self.finished = true;
                 self.cleanup_input();
+                self.cleanup_temp_output();
                 ExportPoll::Failed(error.to_string())
             }
         }
     }
 
-    /// Stop the export and delete everything it wrote: the child, the temp input, and the
-    /// partial audio file (unless a file with that name was already there before the export).
+    /// Stop the export and delete everything it wrote: the whole child process group,
+    /// the temp input, and the temp audio file. The final output path is never touched.
     pub fn cancel(&mut self) {
         if self.finished {
             return;
         }
-        let _ = self.child.kill();
+        #[cfg(unix)]
+        {
+            // The child leads its own process group (see `start`), so `-pid` reaches
+            // the synthesizer's worker grandchild as well as the child itself.
+            let killed = i32::try_from(self.child.id())
+                .is_ok_and(|pid| unsafe { libc::kill(-pid, libc::SIGKILL) } == 0);
+            if !killed {
+                let _ = self.child.kill();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+        }
         let _ = self.child.wait();
         self.finished = true;
+        self.join_stderr();
         self.cleanup_input();
-        self.cleanup_output();
+        self.cleanup_temp_output();
     }
 
     /// An export over a process the test controls, so cancellation can be checked without a
     /// real (slow, model-loading) synthesis.
     #[cfg(test)]
-    fn for_test(input: PathBuf, output: PathBuf, output_existed: bool) -> Self {
-        let child = std::process::Command::new("sh")
+    fn for_test(input: PathBuf, output: PathBuf, temp_output: PathBuf) -> Self {
+        let mut command = std::process::Command::new("sh");
+        command
             .args(["-c", "sleep 30"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        Self {
-            child,
-            input,
-            output,
-            source_bytes: 0,
-            started: Instant::now(),
-            output_existed,
-            finished: false,
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
         }
+        let child = command.spawn().unwrap();
+        Self::from_child(child, input, output, temp_output, 0)
     }
 
     fn cleanup_input(&self) {
         let _ = std::fs::remove_file(&self.input);
     }
 
-    fn cleanup_output(&self) {
-        if !self.output_existed {
-            let _ = std::fs::remove_file(&self.output);
+    fn cleanup_temp_output(&self) {
+        let _ = std::fs::remove_file(&self.temp_output);
+    }
+
+    fn join_stderr(&mut self) {
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
         }
     }
 
     fn stderr(&mut self) -> String {
-        use std::io::Read;
-        let mut text = String::new();
-        if let Some(mut stderr) = self.child.stderr.take() {
-            let _ = stderr.read_to_string(&mut text);
-        }
+        self.join_stderr();
+        let text = self
+            .stderr_buf
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         match text.trim() {
             "" => "pex synth failed".to_string(),
             message => message.to_string(),
         }
     }
+}
+
+/// Drain a child's stderr on its own thread, keeping only the most recent
+/// [`STDERR_TAIL_BYTES`]. Without this a synthesizer that fills the pipe buffer
+/// would block forever while Studio waits for it to exit.
+fn spawn_stderr_reader(
+    mut stderr: std::process::ChildStderr,
+) -> (Arc<Mutex<String>>, std::thread::JoinHandle<()>) {
+    use std::io::Read;
+    let buf = Arc::new(Mutex::new(String::new()));
+    let thread_buf = Arc::clone(&buf);
+    let handle = std::thread::spawn(move || {
+        let mut chunk = [0_u8; 1024];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut text = thread_buf.lock().unwrap_or_else(PoisonError::into_inner);
+                    text.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    if text.len() > STDERR_TAIL_BYTES {
+                        let mut cut = text.len() - STDERR_TAIL_BYTES;
+                        while cut < text.len() && !text.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        text.drain(..cut);
+                    }
+                }
+            }
+        }
+    });
+    (buf, handle)
 }
 
 impl Drop for ExportJob {
@@ -187,17 +288,24 @@ pub fn export_chapter(title: &str, text: &str, format: &str) -> Result<PathBuf, 
     }
 }
 
-/// Write the chapter text to a temp file and pick the output file next to the user's music.
-fn output_paths(title: &str, text: &str, format: &str) -> Result<(PathBuf, PathBuf), String> {
+/// Write the chapter text to a temp file and pick the output files next to the user's music:
+/// the temp path the child writes to, and the final path it is renamed onto on success.
+/// The temp name keeps the final extension (the synthesizer picks its format from it)
+/// and carries a pid+nanos suffix so concurrent exports cannot collide.
+fn output_paths(title: &str, text: &str, format: &str) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let input = std::env::temp_dir().join(format!("pex-export-{}-{nonce}.md", std::process::id()));
+    let pid = std::process::id();
+    let input = std::env::temp_dir().join(format!("pex-export-{pid}-{nonce}.md"));
     std::fs::write(&input, text).map_err(|error| error.to_string())?;
+    let dir = music_dir();
+    let slug = slug(title);
     Ok((
         input,
-        music_dir().join(format!("pex-{}.{format}", slug(title))),
+        dir.join(format!("pex-{slug}.tmp-{pid}-{nonce}.{format}")),
+        dir.join(format!("pex-{slug}.{format}")),
     ))
 }
 
@@ -303,19 +411,26 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("chapter.md");
         let output = dir.join("pex-cancelled.m4b");
+        let temp_output = dir.join("pex-cancelled.tmp-1-1.m4b");
         std::fs::write(&input, "chapter text").unwrap();
-        std::fs::write(&output, vec![0_u8; 1_024]).unwrap();
+        std::fs::write(&temp_output, vec![0_u8; 1_024]).unwrap();
 
-        let mut job = ExportJob::for_test(input.clone(), output.clone(), false);
+        let mut job = ExportJob::for_test(input.clone(), output.clone(), temp_output.clone());
         job.cancel();
         assert!(!input.exists());
-        assert!(!output.exists());
+        assert!(!temp_output.exists());
+        assert!(!output.exists(), "a cancelled export creates no final file");
 
-        // A file that was already there is left alone.
+        // A pre-existing good file at the final path is left exactly as it was;
+        // only the temp output and temp input are cleaned up.
+        std::fs::write(&input, "chapter text").unwrap();
         std::fs::write(&output, b"older export").unwrap();
-        let mut job = ExportJob::for_test(input.clone(), output.clone(), true);
+        std::fs::write(&temp_output, vec![0_u8; 1_024]).unwrap();
+        let mut job = ExportJob::for_test(input.clone(), output.clone(), temp_output.clone());
         job.cancel();
-        assert!(output.exists());
+        assert!(!input.exists());
+        assert!(!temp_output.exists());
+        assert_eq!(std::fs::read(&output).unwrap(), b"older export");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

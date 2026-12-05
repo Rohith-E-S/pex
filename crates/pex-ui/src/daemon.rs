@@ -7,11 +7,20 @@ use std::time::Duration;
 
 use pex_core::ipc::{DaemonRequest, DaemonResponse};
 
+/// Largest response frame accepted from the daemon, mirroring `pex-core`'s
+/// `MAX_FRAME_BYTES`: a corrupt length prefix must not trigger a huge allocation.
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
 /// Send one length-prefixed request and read the reply. Runs off the UI thread.
 pub fn send_sync_request(socket: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {
     let mut stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    // Reads may wait on a worker stop (UnloadModel takes ~2-3s), so allow 10s;
+    // writes only carry a small request frame, so 5s is ample.
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
     let payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
     let len = u32::try_from(payload.len()).map_err(|_| "frame too large".to_string())?;
@@ -24,6 +33,9 @@ pub fn send_sync_request(socket: &Path, req: &DaemonRequest) -> Result<DaemonRes
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
     let resp_len = u32::from_le_bytes(len_buf) as usize;
+    if resp_len > MAX_FRAME_BYTES {
+        return Err(format!("frame exceeds {MAX_FRAME_BYTES} bytes"));
+    }
     let mut resp_buf = vec![0u8; resp_len];
     stream
         .read_exact(&mut resp_buf)

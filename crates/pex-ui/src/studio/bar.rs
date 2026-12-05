@@ -148,7 +148,7 @@ pub(super) fn view(s: &StudioState, st: &StitchTheme) -> El {
                 .color(st.text_muted),
         )
         .child(
-            text("v1.0.0")
+            text(concat!("v", env!("CARGO_PKG_VERSION")))
                 .font(TextStyle::new(11.0, 400.0))
                 .color(st.text_muted),
         )
