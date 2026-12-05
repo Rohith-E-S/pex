@@ -214,26 +214,46 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
                     }
                     match self.backend.load_model(model_id).await {
                         Ok(pid) => {
-                            let mut g = self.lock_inner();
-                            if g.generation != generation || !matches!(g.state, ModelState::Loading)
-                            {
-                                // Superseded by an unload while loading; this
-                                // load's result must not resurrect the model.
-                                drop(g);
-                                let _ = self.backend.unload_model().await;
-                                continue;
+                            // The guard lives only inside this block; any
+                            // await (the superseded unload below) happens
+                            // after it has been dropped, keeping this future
+                            // Send (std MutexGuard is not Send).
+                            enum LoadOutcome {
+                                Loaded(u64),
+                                Superseded,
                             }
-                            g.loaded_model = Some(model_id.to_string());
-                            g.worker_pid = pid;
-                            g.leases = 1;
-                            g.state = ModelState::Active { leases: 1 };
-                            g.idle_deadline = None;
-                            self.notify.notify_waiters();
-                            return Ok(SynthesisLease {
-                                manager: Arc::clone(self),
-                                generation: g.generation,
-                                released: false,
-                            });
+                            let outcome = {
+                                let mut g = self.lock_inner();
+                                if g.generation != generation
+                                    || !matches!(g.state, ModelState::Loading)
+                                {
+                                    // Superseded by an unload while loading;
+                                    // this load's result must not resurrect
+                                    // the model.
+                                    LoadOutcome::Superseded
+                                } else {
+                                    g.loaded_model = Some(model_id.to_string());
+                                    g.worker_pid = pid;
+                                    g.leases = 1;
+                                    g.state = ModelState::Active { leases: 1 };
+                                    g.idle_deadline = None;
+                                    LoadOutcome::Loaded(g.generation)
+                                }
+                            };
+                            match outcome {
+                                LoadOutcome::Superseded => {
+                                    let _ = self.backend.unload_model().await;
+                                    continue;
+                                }
+                                LoadOutcome::Loaded(gen_now) => {
+                                    self.notify.notify_waiters();
+                                    return Ok(SynthesisLease {
+                                        manager: Arc::clone(self),
+                                        generation: gen_now,
+                                        released: false,
+                                    });
+                                }
+                            }
                         }
                         Err(e) => {
                             let mut g = self.lock_inner();

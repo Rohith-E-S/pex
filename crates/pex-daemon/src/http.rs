@@ -42,7 +42,9 @@ pub async fn serve_http(daemon: Arc<PexDaemon>, addr: SocketAddr) -> pex_core::R
         );
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let shutdown_daemon = Arc::clone(&daemon);
     axum::serve(listener, router(daemon))
+        .with_graceful_shutdown(async move { shutdown_daemon.wait_for_shutdown().await })
         .await
         .map_err(|e| pex_core::PexError::Worker(format!("http server failed: {e}")))
 }

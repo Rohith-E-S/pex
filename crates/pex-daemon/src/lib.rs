@@ -132,6 +132,10 @@ impl WorkerProcessBackend {
             None => (None, None),
         };
         let mut worker_guard = self.worker.lock().await;
+        // A well-framed worker `Error` reply leaves the stream in sync, so
+        // the worker stays usable; only IO errors, timeouts, and frame
+        // mismatches poison it.
+        let framed_error = std::sync::atomic::AtomicBool::new(false);
         let result = async {
             let worker = worker_guard
                 .as_mut()
@@ -186,7 +190,10 @@ impl WorkerProcessBackend {
                         Ok((sample_rate, le_bytes_to_f32_vec(&bytes)))
                     }
                 }
-                WorkerResponse::Error { message } => Err(PexError::Worker(message)),
+                WorkerResponse::Error { message } => {
+                    framed_error.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Err(PexError::Worker(message))
+                }
                 other => Err(PexError::Worker(format!(
                     "unexpected worker response: {other:?}"
                 ))),
@@ -196,8 +203,10 @@ impl WorkerProcessBackend {
         match result {
             Ok(audio) => Ok(audio),
             Err(error) => {
-                // Never leave a half-consumed frame stream as the live worker.
-                poison_worker(&mut worker_guard).await;
+                if !framed_error.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Never leave a half-consumed frame stream as the live worker.
+                    poison_worker(&mut worker_guard).await;
+                }
                 Err(error)
             }
         }
@@ -548,6 +557,20 @@ impl PexDaemon {
 
     fn request_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Resolves once `ShutdownDaemon` has been honored (subscribe point for
+    /// other servers sharing this daemon, e.g. HTTP graceful shutdown).
+    pub(crate) async fn wait_for_shutdown(&self) {
+        let mut rx = self.shutdown_tx.subscribe();
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     async fn cancel_speech(&self) {
@@ -1020,7 +1043,9 @@ impl PexDaemon {
                 self.cancel_speech().await;
                 self.reset_phase().await;
                 let _ = self.lifecycle.force_unload().await;
-                self.request_shutdown();
+                // The shutdown signal is fired by the serve loop only after
+                // this response has been written to the client, so the
+                // caller reliably receives the Ok before the loop exits.
                 DaemonResponse::Ok {
                     message: "daemon shutdown requested".into(),
                 }
@@ -1162,8 +1187,14 @@ impl PexDaemon {
                                 }
                             };
                             let Some(request) = request else { break };
+                            let is_shutdown =
+                                matches!(request, DaemonRequest::ShutdownDaemon);
                             let response = daemon.handle_request(request).await;
                             if write_json_frame(&mut stream, &response).await.is_err() {
+                                break;
+                            }
+                            if is_shutdown {
+                                daemon.request_shutdown();
                                 break;
                             }
                         }
@@ -1504,12 +1535,14 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        assert!(matches!(
-            first_daemon
-                .handle_request(DaemonRequest::ShutdownDaemon)
-                .await,
-            DaemonResponse::Ok { .. }
-        ));
+        // Shutdown over the socket: the client must receive its Ok reply
+        // before the serve loop exits.
+        let mut client = UnixStream::connect(&path).await.unwrap();
+        write_json_frame(&mut client, &DaemonRequest::ShutdownDaemon)
+            .await
+            .unwrap();
+        let response: DaemonResponse = read_json_frame(&mut client).await.unwrap().unwrap();
+        assert!(matches!(response, DaemonResponse::Ok { .. }));
         let joined = timeout(Duration::from_secs(2), server)
             .await
             .expect("serve loop should end after shutdown");
