@@ -305,9 +305,14 @@ mod tests {
             system_dark: true,
             scale: 1.0,
         };
-        let mut rt = Runtime::new(StudioState::default(), studio_view, (860.0, 560.0), env);
+        // with_config keeps the test off the developer's disk config; the
+        // initial tab still depends on whether a model is installed on the
+        // host, so set it explicitly (this test is about tab switching).
+        let mut state = StudioState::with_config(PexConfig::default());
+        state.tab = StudioTab::Reader;
+        let mut rt = Runtime::new(state, studio_view, (860.0, 560.0), env);
         rt.frame(0.0);
-        let tab = Cell::new(StudioTab::Reader);
+        let tab = Cell::new(StudioTab::Models);
         rt.update(|s, _| tab.set(s.tab));
         assert_eq!(tab.get(), StudioTab::Reader);
         click(&mut rt, "tab-rules");

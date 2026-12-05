@@ -1043,7 +1043,7 @@ mod tests {
 
     #[test]
     fn all_models_toggle_reveals_the_advanced_catalog() {
-        let (mut rt, _rx) = models_runtime(StudioState::default());
+        let (mut rt, _rx) = models_runtime(StudioState::with_config(PexConfig::default()));
         assert!(
             rt.find("recommended-model-card").is_some(),
             "the recommendation card is pinned above the list"
@@ -1099,7 +1099,7 @@ mod tests {
             bytes_done: 42_100_000,
             bytes_total: Some(310_500_000),
         });
-        let (mut rt, rx) = models_runtime(StudioState::default());
+        let (mut rt, rx) = models_runtime(StudioState::with_config(PexConfig::default()));
 
         let percent = text_of(&rt, "job-progress-percent");
         assert_eq!(percent, "42%");
@@ -1213,7 +1213,7 @@ mod tests {
     #[test]
     fn recommended_card_activation_is_one_click() {
         let _config = ConfigGuard::new();
-        let (mut rt, _rx) = models_runtime(StudioState::default());
+        let (mut rt, _rx) = models_runtime(StudioState::with_config(PexConfig::default()));
         let (pick, is_installed) = machine_pick(&mut rt);
 
         if is_installed {
