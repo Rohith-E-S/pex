@@ -7,7 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use pex_audio::{
@@ -26,7 +26,7 @@ use pex_core::{
         le_bytes_to_f32_vec, read_json_frame, read_raw_frame, write_json_frame,
     },
     lifecycle::{ModelBackendLifecycle, ModelLifecycleManager, ModelState},
-    voices::VoiceStore,
+    voices::{VoiceProfile, VoiceStore},
 };
 use pex_text::{
     Chapter, RulesConfig, prepare_speech,
@@ -160,6 +160,12 @@ pub struct WorkerProcessBackend {
     hardware: HardwareProfile,
     test_synth: bool,
     worker: Mutex<Option<WorkerHandle>>,
+    /// Cached [`VoiceStore`] keyed by the `voices.json` (mtime, len) stamp
+    /// (`None` stamp when the file is missing): synthesis runs per chunk, so
+    /// re-reading the file for every chunk is wasted IO. Reloads only when
+    /// the stamp changes; a load error caches the default (empty) store,
+    /// which yields no profile exactly like the previous per-chunk load.
+    voice_store_cache: std::sync::Mutex<Option<(Option<(SystemTime, u64)>, Arc<VoiceStore>)>>,
 }
 
 impl WorkerProcessBackend {
@@ -169,6 +175,7 @@ impl WorkerProcessBackend {
             hardware,
             test_synth,
             worker: Mutex::new(None),
+            voice_store_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -199,10 +206,31 @@ impl WorkerProcessBackend {
         PexError::Worker(error.to_string())
     }
 
+    /// The cloned voice profile for `voice`, from the cached [`VoiceStore`]
+    /// (see `voice_store_cache`). A load error yields no profile, matching
+    /// the previous load-per-chunk behavior.
+    fn cached_voice_profile(&self, voice: &str) -> Option<VoiceProfile> {
+        let stamp = match std::fs::metadata(VoiceStore::path()) {
+            Ok(metadata) => Some((metadata.modified().unwrap_or(UNIX_EPOCH), metadata.len())),
+            Err(_) => None,
+        };
+        let mut cache = self
+            .voice_store_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_stamp, store)) = cache.as_ref()
+            && *cached_stamp == stamp
+        {
+            return store.get(voice).cloned();
+        }
+        let store = Arc::new(VoiceStore::load_or_default().unwrap_or_default());
+        let profile = store.get(voice).cloned();
+        *cache = Some((stamp, store));
+        profile
+    }
+
     async fn synthesize(&self, text: &str, voice: &str, speed: f32) -> Result<(u32, Vec<f32>)> {
-        let profile = VoiceStore::load_or_default()
-            .ok()
-            .and_then(|store| store.get(voice).cloned());
+        let profile = self.cached_voice_profile(voice);
         let (reference_audio, reference_text) = match profile {
             Some(p) => (
                 Some(p.reference_audio.to_string_lossy().into_owned()),

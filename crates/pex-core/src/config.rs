@@ -34,7 +34,6 @@ pub struct PexConfig {
     pub default_model: String,
     pub default_voice: String,
     pub default_speed: f32,
-    pub short_text_char_limit: usize,
     pub idle_unload_secs: u64,
     pub audio_drop_secs: u64,
     pub unified_memory_floor_mb: u64,
@@ -50,7 +49,6 @@ impl Default for PexConfig {
             default_model: "kokoro-82m-int8".to_string(),
             default_voice: "af_heart".to_string(),
             default_speed: 1.0,
-            short_text_char_limit: 500,
             idle_unload_secs: 60,
             audio_drop_secs: 5,
             unified_memory_floor_mb: 2560,
@@ -222,6 +220,30 @@ mod tests {
             PexConfig::load_from(&saved).unwrap().default_model,
             config.default_model
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_with_removed_short_text_char_limit_still_loads() {
+        // The key was removed as dead config; a stale config file that still
+        // carries it must load (serde ignores unknown keys) and drop it on save.
+        let dir = std::env::temp_dir().join(format!(
+            "pex-config-removed-key-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let stale = toml::to_string_pretty(&PexConfig::default())
+            .unwrap()
+            .replace("[hygiene]", "short_text_char_limit = 12345\n\n[hygiene]");
+        assert!(stale.contains("short_text_char_limit = 12345"));
+        std::fs::write(&path, stale).unwrap();
+        let config = PexConfig::load_from(&path).unwrap();
+        assert_eq!(config.default_model, "kokoro-82m-int8");
+        let saved = dir.join("roundtrip.toml");
+        config.save_to(&saved).unwrap();
+        let raw = std::fs::read_to_string(&saved).unwrap();
+        assert!(!raw.contains("short_text_char_limit"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
