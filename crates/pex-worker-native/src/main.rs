@@ -165,8 +165,7 @@ fn load_onnx(
     let environment = ort::init()
         .build()
         .map_err(|e| format!("Cannot create ONNX environment: {e}"))?;
-    let (session, backend_label) =
-        build_onnx_session(&environment, &model_path, threads, use_gpu)?;
+    let (session, backend_label) = build_onnx_session(&environment, &model_path, threads, use_gpu)?;
     Ok(OnnxBackend {
         _environment: environment,
         session,
@@ -209,12 +208,9 @@ fn gpu_execution_providers() -> (
     {
         names.push("cuda");
         match ort::ep::CUDA::is_available() {
-            Ok(true) => providers.push(
-                ort::ep::CUDA::default().build().error_on_failure(),
-            ),
+            Ok(true) => providers.push(ort::ep::CUDA::default().build().error_on_failure()),
             Ok(false) => unavailable.push(
-                "cuda execution provider not available in this ONNX Runtime build"
-                    .to_string(),
+                "cuda execution provider not available in this ONNX Runtime build".to_string(),
             ),
             Err(e) => unavailable.push(format!("cuda availability check failed: {e}")),
         }
@@ -223,12 +219,9 @@ fn gpu_execution_providers() -> (
     {
         names.push("rocm");
         match ort::ep::ROCm::is_available() {
-            Ok(true) => providers.push(
-                ort::ep::ROCm::default().build().error_on_failure(),
-            ),
+            Ok(true) => providers.push(ort::ep::ROCm::default().build().error_on_failure()),
             Ok(false) => unavailable.push(
-                "rocm execution provider not available in this ONNX Runtime build"
-                    .to_string(),
+                "rocm execution provider not available in this ONNX Runtime build".to_string(),
             ),
             Err(e) => unavailable.push(format!("rocm availability check failed: {e}")),
         }
@@ -264,7 +257,10 @@ fn build_onnx_session(
             .map_err(|e| format!("Cannot load ONNX model {}: {e}", model_path.display()))
     }
     if !use_gpu {
-        return Ok((cpu_session(environment, model_path, threads)?, "onnx-cpu".into()));
+        return Ok((
+            cpu_session(environment, model_path, threads)?,
+            "onnx-cpu".into(),
+        ));
     }
     let (providers, names, unavailable) = gpu_execution_providers();
     if providers.is_empty() {
@@ -394,8 +390,7 @@ fn synthesize_onnx(
                         .map_err(|e| format!("Cannot read voice data: {e}"))?;
                     if voice_data.len() % 4 != 0 || voice_data.len() < 256 * 4 {
                         return Err(
-                            "Kokoro voice data size invalid; expected multiples of 256 f32s"
-                                .into(),
+                            "Kokoro voice data size invalid; expected multiples of 256 f32s".into(),
                         );
                     }
                     let decoded: Vec<f32> = voice_data
@@ -458,8 +453,8 @@ fn synthesize_onnx(
             }
             let mut samples = Vec::new();
             for batch in batches {
-                let length =
-                    Tensor::from_array(([1], vec![batch.len() as i64])).map_err(|e| e.to_string())?;
+                let length = Tensor::from_array(([1], vec![batch.len() as i64]))
+                    .map_err(|e| e.to_string())?;
                 let ids_tensor =
                     Tensor::from_array(([1, batch.len()], batch)).map_err(|e| e.to_string())?;
                 let scales_tensor =

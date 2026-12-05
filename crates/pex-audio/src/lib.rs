@@ -719,8 +719,7 @@ impl AudioPlayer {
             // same segment while we stretched: the already-played samples
             // are still the originals, and the stretched head corresponding
             // to them can simply be dropped (see splice below).
-            let offset_advanced =
-                s.position == position && s.sample_offset >= sample_offset;
+            let offset_advanced = s.position == position && s.sample_offset >= sample_offset;
             let matches_snapshot = (s.bridge_speed - old).abs() <= f32::EPSILON
                 && s.position == position
                 && offset_advanced

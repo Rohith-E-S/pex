@@ -411,9 +411,7 @@ pub fn piper_id_batches(ipa: &str, config: Option<&Value>, max_ids: usize) -> Ve
         }
         ids
     };
-    let budget = max_ids
-        .saturating_sub(bos.len() + eos.len())
-        .max(1);
+    let budget = max_ids.saturating_sub(bos.len() + eos.len()).max(1);
     let space_ids = expand(" ");
     // A separator wider than the whole budget cannot be honoured; drop it
     // rather than overflowing every batch.
@@ -818,7 +816,10 @@ mod tests {
         }
         // Content (dropping BOS/EOS wrap, space separators, and pads) is preserved.
         let content = |ids: &[i64]| -> Vec<i64> {
-            ids.iter().copied().filter(|id| *id != 9 && *id != 0).collect()
+            ids.iter()
+                .copied()
+                .filter(|id| *id != 9 && *id != 0)
+                .collect()
         };
         let joined: Vec<i64> = batches
             .iter()

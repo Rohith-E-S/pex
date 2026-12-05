@@ -201,9 +201,7 @@ fn g2p_python_candidates() -> Vec<PathBuf> {
     if let Some(path) = std::env::var_os("PEX_G2P_PYTHON") {
         candidates.push(PathBuf::from(path));
     }
-    candidates.push(
-        pex_core::config::PexConfig::venvs_dir().join("g2p-venv/bin/python"),
-    );
+    candidates.push(pex_core::config::PexConfig::venvs_dir().join("g2p-venv/bin/python"));
     if let Some(data_dir) = pex_core::config::PexConfig::models_dir()
         .parent()
         .map(|p| p.to_path_buf())
@@ -261,14 +259,12 @@ mod tests {
     #[test]
     fn g2p_candidates_include_venvs_and_legacy_paths() {
         let candidates = g2p_python_candidates();
-        let venvs_candidate =
-            pex_core::config::PexConfig::venvs_dir().join("g2p-venv/bin/python");
+        let venvs_candidate = pex_core::config::PexConfig::venvs_dir().join("g2p-venv/bin/python");
         assert!(
             candidates.contains(&venvs_candidate),
             "missing venvs_dir candidate: {candidates:?}"
         );
-        let legacy_candidate =
-            pex_core::config::PexConfig::data_dir().join("g2p-venv/bin/python");
+        let legacy_candidate = pex_core::config::PexConfig::data_dir().join("g2p-venv/bin/python");
         assert!(
             candidates.contains(&legacy_candidate),
             "missing legacy candidate: {candidates:?}"
