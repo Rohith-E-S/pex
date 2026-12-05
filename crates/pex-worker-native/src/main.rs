@@ -39,7 +39,13 @@ struct LoadedModel {
 struct OnnxBackend {
     _environment: ort::environment::Environment,
     session: ort::session::Session,
+    /// What actually got used, e.g. "onnx-cpu", "onnx-cuda", or
+    /// "onnx-cpu (cuda requested, unavailable: ...)".
+    backend_label: String,
     voice_path: Option<PathBuf>,
+    /// Decoded Kokoro voice tensors keyed by resolved path, so repeated
+    /// chunks with the same voice do not re-read and re-convert the .bin.
+    voice_cache: std::collections::HashMap<PathBuf, std::sync::Arc<Vec<f32>>>,
     piper_config: Option<serde_json::Value>,
     g2p: g2p::G2pBridge,
 }
@@ -110,7 +116,6 @@ fn load_onnx(
     use_gpu: bool,
     threads: usize,
 ) -> Result<OnnxBackend, String> {
-    use ort::session::Session;
     if !dir.is_dir() {
         return Err(format!("Model directory does not exist: {}", dir.display()));
     }
@@ -160,26 +165,156 @@ fn load_onnx(
     let environment = ort::init()
         .build()
         .map_err(|e| format!("Cannot create ONNX environment: {e}"))?;
-    let mut builder =
-        Session::builder(&environment).map_err(|e| format!("Cannot create ONNX session: {e}"))?;
-    builder = builder
-        .with_intra_threads(threads.max(1))
-        .map_err(|e| format!("Cannot set ONNX thread count: {e}"))?;
-    if use_gpu {
-        tracing::warn!(
-            "GPU requested; using the ONNX Runtime default execution providers available in this build"
-        );
-    }
-    let session = builder
-        .commit_from_file(&model_path)
-        .map_err(|e| format!("Cannot load ONNX model {}: {e}", model_path.display()))?;
+    let (session, backend_label) =
+        build_onnx_session(&environment, &model_path, threads, use_gpu)?;
     Ok(OnnxBackend {
         _environment: environment,
         session,
+        backend_label,
         voice_path,
+        voice_cache: std::collections::HashMap::new(),
         piper_config,
         g2p: g2p::G2pBridge::finish_spawning(pending_g2p),
     })
+}
+
+/// GPU execution providers compiled into this build, best-effort.
+///
+/// Providers are gated by this crate's `gpu-cuda` / `gpu-rocm` features
+/// (forwarding `ort/cuda` / `ort/rocm` in ort 2.0.0-rc.15, whose
+/// `SessionBuilder::with_execution_providers` takes
+/// `ep::CUDA::default().build()` / `ep::ROCm::default().build()`).
+/// Building with a GPU feature uses ort-sys' prebuilt ONNX Runtime
+/// (`download-binaries`, or set `ORT_LIB_LOCATION` for a local build);
+/// running it additionally needs the provider's runtime libraries on the
+/// machine — CUDA 13 (`libcudart.so.13`, `libcublas.so.13`, ...) plus
+/// cuDNN 9 and a compatible NVIDIA driver for CUDA, or the ROCm/HIP
+/// runtime for ROCm. The default build has no GPU provider compiled in:
+/// a GPU request then falls back to CPU (see [`build_onnx_session`]).
+///
+/// Returns (dispatches to try, provider names attempted, reasons any
+/// attempted provider is unavailable).
+#[cfg(feature = "onnx")]
+#[allow(unused_mut, unused_imports)]
+fn gpu_execution_providers() -> (
+    Vec<ort::ep::ExecutionProviderDispatch>,
+    Vec<&'static str>,
+    Vec<String>,
+) {
+    use ort::ep::ExecutionProvider as _;
+    let mut providers = Vec::new();
+    let mut names: Vec<&'static str> = Vec::new();
+    let mut unavailable: Vec<String> = Vec::new();
+    #[cfg(feature = "gpu-cuda")]
+    {
+        names.push("cuda");
+        match ort::ep::CUDA::is_available() {
+            Ok(true) => providers.push(
+                ort::ep::CUDA::default().build().error_on_failure(),
+            ),
+            Ok(false) => unavailable.push(
+                "cuda execution provider not available in this ONNX Runtime build"
+                    .to_string(),
+            ),
+            Err(e) => unavailable.push(format!("cuda availability check failed: {e}")),
+        }
+    }
+    #[cfg(feature = "gpu-rocm")]
+    {
+        names.push("rocm");
+        match ort::ep::ROCm::is_available() {
+            Ok(true) => providers.push(
+                ort::ep::ROCm::default().build().error_on_failure(),
+            ),
+            Ok(false) => unavailable.push(
+                "rocm execution provider not available in this ONNX Runtime build"
+                    .to_string(),
+            ),
+            Err(e) => unavailable.push(format!("rocm availability check failed: {e}")),
+        }
+    }
+    #[cfg(not(any(feature = "gpu-cuda", feature = "gpu-rocm")))]
+    unavailable.push(
+        "no GPU execution-provider feature compiled in; rebuild with --features gpu-cuda and/or gpu-rocm"
+            .to_string(),
+    );
+    (providers, names, unavailable)
+}
+
+#[cfg(feature = "onnx")]
+fn build_onnx_session(
+    environment: &ort::environment::Environment,
+    model_path: &Path,
+    threads: usize,
+    use_gpu: bool,
+) -> Result<(ort::session::Session, String), String> {
+    use ort::session::Session;
+    fn cpu_session(
+        environment: &ort::environment::Environment,
+        model_path: &Path,
+        threads: usize,
+    ) -> Result<ort::session::Session, String> {
+        let builder = Session::builder(environment)
+            .map_err(|e| format!("Cannot create ONNX session: {e}"))?;
+        let mut builder = builder
+            .with_intra_threads(threads.max(1))
+            .map_err(|e| format!("Cannot set ONNX thread count: {e}"))?;
+        builder
+            .commit_from_file(model_path)
+            .map_err(|e| format!("Cannot load ONNX model {}: {e}", model_path.display()))
+    }
+    if !use_gpu {
+        return Ok((cpu_session(environment, model_path, threads)?, "onnx-cpu".into()));
+    }
+    let (providers, names, unavailable) = gpu_execution_providers();
+    if providers.is_empty() {
+        let requested = if names.is_empty() {
+            "cuda/rocm".to_string()
+        } else {
+            names.join("+")
+        };
+        let reason = if unavailable.is_empty() {
+            "no GPU execution provider available".to_string()
+        } else {
+            unavailable.join("; ")
+        };
+        tracing::warn!(
+            "GPU requested ({requested}) but unavailable: {reason}; falling back to CPU ONNX session"
+        );
+        return Ok((
+            cpu_session(environment, model_path, threads)?,
+            format!("onnx-cpu ({requested} requested, unavailable: {reason})"),
+        ));
+    }
+    let attempted = names.join("+");
+    let gpu_session = (|| -> Result<ort::session::Session, String> {
+        let builder = Session::builder(environment)
+            .map_err(|e| format!("Cannot create ONNX session: {e}"))?;
+        let builder = builder
+            .with_intra_threads(threads.max(1))
+            .map_err(|e| format!("Cannot set ONNX thread count: {e}"))?;
+        let mut builder = builder
+            .with_execution_providers(providers)
+            .map_err(|e| format!("Cannot register GPU execution providers: {e}"))?;
+        builder
+            .commit_from_file(model_path)
+            .map_err(|e| format!("Cannot load ONNX model {}: {e}", model_path.display()))
+    })();
+    match gpu_session {
+        Ok(session) => {
+            tracing::info!("Loaded ONNX model with GPU execution provider(s): {attempted}");
+            Ok((session, format!("onnx-{attempted}")))
+        }
+        Err(e) => {
+            tracing::warn!(
+                "GPU ONNX session ({attempted}) failed: {e}; falling back to CPU ONNX session"
+            );
+            Ok((
+                cpu_session(environment, model_path, threads)?,
+                format!("onnx-cpu ({attempted} requested, unavailable: {e})"),
+            ))
+        }
+    }
 }
 
 fn synthesize_test(model: &LoadedModel, text: &str, speed: f32, voice: &str) -> Vec<f32> {
@@ -252,17 +387,26 @@ fn synthesize_onnx(
                     .ok_or("Kokoro voice file unavailable")?,
                 voice,
             );
-            let voice_data =
-                std::fs::read(&voice_file).map_err(|e| format!("Cannot read voice data: {e}"))?;
-            if voice_data.len() % 4 != 0 || voice_data.len() < 256 * 4 {
-                return Err(
-                    "Kokoro voice data size invalid; expected multiples of 256 f32s".into(),
-                );
-            }
-            let raw_floats: Vec<f32> = voice_data
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect();
+            let raw_floats = match backend.voice_cache.get(&voice_file) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let voice_data = std::fs::read(&voice_file)
+                        .map_err(|e| format!("Cannot read voice data: {e}"))?;
+                    if voice_data.len() % 4 != 0 || voice_data.len() < 256 * 4 {
+                        return Err(
+                            "Kokoro voice data size invalid; expected multiples of 256 f32s"
+                                .into(),
+                        );
+                    }
+                    let decoded: Vec<f32> = voice_data
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect();
+                    let cached = std::sync::Arc::new(decoded);
+                    backend.voice_cache.insert(voice_file, cached.clone());
+                    cached
+                }
+            };
             let slots = raw_floats.len() / 256;
             let mut samples = Vec::new();
             for tokens in tokenizer::kokoro_id_batches(&ipa, tokenizer::KOKORO_MAX_TOKENS) {
@@ -295,8 +439,6 @@ fn synthesize_onnx(
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(22_050) as u32;
             model.sample_rate = rate;
-            let length =
-                Tensor::from_array(([1], vec![tokens.len() as i64])).map_err(|e| e.to_string())?;
             let noise_scale = config
                 .pointer("/inference/noise_scale")
                 .and_then(serde_json::Value::as_f64)
@@ -306,16 +448,33 @@ fn synthesize_onnx(
                 .and_then(serde_json::Value::as_f64)
                 .unwrap_or(0.8) as f32;
             let length_scale = 1.0 / speed;
-            let ids_tensor =
-                Tensor::from_array(([1, tokens.len()], tokens)).map_err(|e| e.to_string())?;
-            let scales_tensor = Tensor::from_array(([3], vec![noise_scale, length_scale, noise_w]))
-                .map_err(|e| e.to_string())?;
-            let outputs = backend.session.run(inputs!["input" => ids_tensor, "input_lengths" => length, "scales" => scales_tensor]).map_err(|e| format!("Piper inference failed: {e}"))?;
-            outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| e.to_string())?
-                .1
-                .to_vec()
+            let batches = tokenizer::piper_id_batches(
+                &ipa,
+                backend.piper_config.as_ref(),
+                tokenizer::PIPER_MAX_IDS,
+            );
+            if batches.is_empty() {
+                return Err("Text produced no phoneme tokens".to_string());
+            }
+            let mut samples = Vec::new();
+            for batch in batches {
+                let length =
+                    Tensor::from_array(([1], vec![batch.len() as i64])).map_err(|e| e.to_string())?;
+                let ids_tensor =
+                    Tensor::from_array(([1, batch.len()], batch)).map_err(|e| e.to_string())?;
+                let scales_tensor =
+                    Tensor::from_array(([3], vec![noise_scale, length_scale, noise_w]))
+                        .map_err(|e| e.to_string())?;
+                let outputs = backend.session.run(inputs!["input" => ids_tensor, "input_lengths" => length, "scales" => scales_tensor]).map_err(|e| format!("Piper inference failed: {e}"))?;
+                samples.extend(
+                    outputs[0]
+                        .try_extract_tensor::<f32>()
+                        .map_err(|e| e.to_string())?
+                        .1
+                        .to_vec(),
+                );
+            }
+            samples
         }
     };
     let _ = voice;
@@ -362,10 +521,10 @@ async fn handle_request<W: AsyncWrite + Unpin>(
                 let response = WorkerResponse::Loaded {
                     model_id: model.id.clone(),
                     sample_rate: model.sample_rate,
-                    backend: if matches!(&model.backend, Backend::Test) {
-                        "test".into()
-                    } else {
-                        "onnx".into()
+                    backend: match &model.backend {
+                        Backend::Test => "test".into(),
+                        #[cfg(feature = "onnx")]
+                        Backend::Onnx(backend) => backend.backend_label.clone(),
                     },
                 };
                 *loaded = Some(model);

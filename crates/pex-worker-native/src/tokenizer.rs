@@ -364,6 +364,103 @@ pub fn piper_ids_from_phonemes(ipa: &str, config: Option<&Value>) -> Vec<i64> {
     output
 }
 
+/// Maximum phoneme-id count (including BOS/EOS wrap and the pad token
+/// interleaved after every id) sent to Piper in one inference pass.
+pub const PIPER_MAX_IDS: usize = 600;
+
+/// Split IPA into word-aligned Piper token batches of at most `max_ids`
+/// ids (including padding), mirroring [`kokoro_id_batches`]: each batch is
+/// its own VITS utterance wrapped in the config's BOS/EOS sequences, so
+/// long text is synthesized in several bounded passes instead of one
+/// unbounded inference. A single word longer than the budget is split
+/// internally rather than overflowing it.
+pub fn piper_id_batches(ipa: &str, config: Option<&Value>, max_ids: usize) -> Vec<Vec<i64>> {
+    let Some(map) = config.and_then(|value| value.pointer("/phoneme_id_map")) else {
+        return Vec::new();
+    };
+    let pad = map
+        .get("_")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let mut bos: Vec<i64> = map
+        .get("^")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    if !bos.is_empty() {
+        bos.push(pad);
+    }
+    let eos: Vec<i64> = map
+        .get("$")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    let expand = |text: &str| -> Vec<i64> {
+        let mut ids = Vec::new();
+        let mut key = [0u8; 4];
+        for ch in text.chars() {
+            let s = ch.encode_utf8(&mut key);
+            if let Some(mapped) = map.get(&*s).and_then(Value::as_array) {
+                for id in mapped.iter().filter_map(Value::as_i64) {
+                    ids.push(id);
+                    ids.push(pad);
+                }
+            }
+        }
+        ids
+    };
+    let budget = max_ids
+        .saturating_sub(bos.len() + eos.len())
+        .max(1);
+    let space_ids = expand(" ");
+    // A separator wider than the whole budget cannot be honoured; drop it
+    // rather than overflowing every batch.
+    let separator = if space_ids.len() <= budget {
+        space_ids
+    } else {
+        Vec::new()
+    };
+    // (starts a new word, token ids)
+    let mut segments: Vec<(bool, Vec<i64>)> = Vec::new();
+    for word in ipa.split(' ') {
+        if word.is_empty() {
+            continue;
+        }
+        let ids = expand(word);
+        for (index, piece) in ids.chunks(budget).enumerate() {
+            segments.push((index == 0, piece.to_vec()));
+        }
+    }
+    let mut batches: Vec<Vec<i64>> = Vec::new();
+    let mut current: Vec<i64> = Vec::new();
+    for (starts_word, ids) in segments {
+        let lead = if starts_word && !current.is_empty() {
+            separator.len()
+        } else {
+            0
+        };
+        if !current.is_empty() && current.len() + lead + ids.len() > budget {
+            batches.push(std::mem::take(&mut current));
+        }
+        if starts_word && !current.is_empty() {
+            current.extend_from_slice(&separator);
+        }
+        current.extend(ids);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    for batch in &mut batches {
+        let mut wrapped = bos.clone();
+        wrapped.append(batch);
+        wrapped.extend_from_slice(&eos);
+        *batch = wrapped;
+    }
+    batches
+}
+
 #[cfg(test)]
 pub fn piper_ids(text: &str, config: Option<&Value>) -> Vec<i64> {
     let ipa = phonemize_english_ipa(text, false);
@@ -697,6 +794,37 @@ mod tests {
         .unwrap();
         let ids = piper_ids("hi", Some(&cfg));
         assert_eq!(ids, [1, 0, 20, 0, 21, 0, 22, 0, 2]);
+    }
+
+    #[test]
+    fn piper_batches_are_bounded_and_wrap_each_batch() {
+        let cfg: Value = serde_json::from_str(
+            r#"{"phoneme_id_map":{"_":[0],"^" :[1],"$":[2]," ":[9],"h":[20],"a":[21],"ɪ":[22]}}"#,
+        )
+        .unwrap();
+        let ipa = "h a ɪ h a ɪ h a ɪ";
+        let single = piper_id_batches(ipa, Some(&cfg), PIPER_MAX_IDS);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0], piper_ids_from_phonemes(ipa, Some(&cfg)));
+
+        // Small budget (BOS+pad+eos = 3 ids of overhead): every batch must
+        // stay within it and carry its own BOS/EOS wrap.
+        let batches = piper_id_batches(ipa, Some(&cfg), 9);
+        assert!(batches.len() > 1);
+        for batch in &batches {
+            assert!(batch.len() <= 9, "batch exceeds budget: {batch:?}");
+            assert_eq!(batch.first().copied(), Some(1));
+            assert_eq!(batch.last().copied(), Some(2));
+        }
+        // Content (dropping BOS/EOS wrap, space separators, and pads) is preserved.
+        let content = |ids: &[i64]| -> Vec<i64> {
+            ids.iter().copied().filter(|id| *id != 9 && *id != 0).collect()
+        };
+        let joined: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| content(&b[2..b.len() - 1]))
+            .collect();
+        assert_eq!(joined, content(&single[0][2..single[0].len() - 1]));
     }
 
     #[test]
