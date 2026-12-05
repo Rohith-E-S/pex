@@ -69,9 +69,7 @@ impl McpServer {
             return None;
         }
         // Other notifications also must not receive JSON-RPC responses.
-        let Some(id) = id else {
-            return None;
-        };
+        let id = id?;
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let result: anyhow::Result<Value> = match method {
             "initialize" => Ok(json!({

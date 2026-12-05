@@ -150,30 +150,18 @@ async fn atspi_selected_text() -> Option<String> {
         .ok() else {
             continue;
         };
-        if let Ok(states) = accessible.call::<_, _, Vec<u32>>("GetState", &()).await {
-            if states.contains(&12) {
-                if let Ok(text) =
-                    Proxy::new(&a11y, bus.as_str(), path.as_str(), "org.a11y.atspi.Text").await
-                {
-                    if let Ok(count) = text.call::<_, _, i32>("GetNSelections", &()).await {
-                        if count > 0 {
-                            if let Ok((start, end)) =
-                                text.call::<_, _, (i32, i32)>("GetSelection", &0i32).await
-                            {
-                                if end > start {
-                                    if let Ok(selected) =
-                                        text.call::<_, _, String>("GetText", &(start, end)).await
-                                    {
-                                        if !selected.trim().is_empty() {
-                                            return Some(selected);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if let Ok(states) = accessible.call::<_, _, Vec<u32>>("GetState", &()).await
+            && states.contains(&12)
+            && let Ok(text) =
+                Proxy::new(&a11y, bus.as_str(), path.as_str(), "org.a11y.atspi.Text").await
+            && let Ok(count) = text.call::<_, _, i32>("GetNSelections", &()).await
+            && count > 0
+            && let Ok((start, end)) = text.call::<_, _, (i32, i32)>("GetSelection", &0i32).await
+            && end > start
+            && let Ok(selected) = text.call::<_, _, String>("GetText", &(start, end)).await
+            && !selected.trim().is_empty()
+        {
+            return Some(selected);
         }
         if let Ok(children) = accessible
             .call::<_, _, Vec<(String, zbus::zvariant::OwnedObjectPath)>>("GetChildren", &())

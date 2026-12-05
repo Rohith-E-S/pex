@@ -318,17 +318,14 @@ fn write_spilled_to_ffmpeg(
     let mut buffered = 0usize;
     for chapter in chapters {
         let mut reader = hound::WavReader::open(&chapter.path).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!(
-                    "failed to open spilled chapter '{}' ({}): {e}",
-                    chapter.title,
-                    chapter.path.display()
-                ),
-            )
+            std::io::Error::other(format!(
+                "failed to open spilled chapter '{}' ({}): {e}",
+                chapter.title,
+                chapter.path.display()
+            ))
         })?;
         for sample in reader.samples::<f32>() {
-            let sample = sample.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            let sample = sample.map_err(std::io::Error::other)?;
             bytes.extend_from_slice(&sample.to_le_bytes());
             buffered += 1;
             if buffered == FFMPEG_STDIN_CHUNK_SAMPLES {

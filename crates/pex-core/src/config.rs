@@ -132,10 +132,10 @@ impl PexConfig {
 /// directory (`create_new`, pid + counter suffix) renamed over the target,
 /// so a crash mid-write can never corrupt the existing file.
 pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();

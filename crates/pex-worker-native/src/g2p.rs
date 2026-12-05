@@ -145,15 +145,15 @@ impl G2pBridge {
         if normalized.is_empty() {
             return String::new();
         }
-        if let Some(ipa) = self.query_misaki(kokoro_mode, voice, &normalized) {
-            if !ipa.trim().is_empty() {
-                return ipa;
-            }
+        if let Some(ipa) = self.query_misaki(kokoro_mode, voice, &normalized)
+            && !ipa.trim().is_empty()
+        {
+            return ipa;
         }
-        if let Some(ipa) = query_system_espeak(kokoro_mode, voice, &normalized) {
-            if !ipa.trim().is_empty() {
-                return ipa;
-            }
+        if let Some(ipa) = query_system_espeak(kokoro_mode, voice, &normalized)
+            && !ipa.trim().is_empty()
+        {
+            return ipa;
         }
         phonemize_english_ipa(&normalized, kokoro_mode)
     }

@@ -253,19 +253,19 @@ fn push_under_million(n: u32, out: &mut Vec<String>) {
         out.push(ONES[n as usize].to_string());
     } else if n < 100 {
         out.push(TENS[(n / 10) as usize].to_string());
-        if n % 10 != 0 {
+        if !n.is_multiple_of(10) {
             out.push(ONES[(n % 10) as usize].to_string());
         }
     } else if n < 1000 {
         out.push(ONES[(n / 100) as usize].to_string());
         out.push("hundred".to_string());
-        if n % 100 != 0 {
+        if !n.is_multiple_of(100) {
             push_under_million(n % 100, out);
         }
     } else {
         push_under_million(n / 1000, out);
         out.push("thousand".to_string());
-        if n % 1000 != 0 {
+        if !n.is_multiple_of(1000) {
             push_under_million(n % 1000, out);
         }
     }

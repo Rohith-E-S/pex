@@ -47,9 +47,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # TODO: add -D warnings once existing warnings are cleaned up.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
     runs-on: ubuntu-24.04

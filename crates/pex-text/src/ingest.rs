@@ -188,12 +188,12 @@ async fn fetch_http_text(target: &str) -> Result<String> {
     if !status.is_success() {
         return Err(PexError::Config(format!("fetch failed with HTTP {status}")));
     }
-    if let Some(len) = response.content_length() {
-        if len > MAX_HTTP_BYTES as u64 {
-            return Err(PexError::Config(format!(
-                "response too large: {len} bytes exceeds the {MAX_HTTP_BYTES} byte limit"
-            )));
-        }
+    if let Some(len) = response.content_length()
+        && len > MAX_HTTP_BYTES as u64
+    {
+        return Err(PexError::Config(format!(
+            "response too large: {len} bytes exceeds the {MAX_HTTP_BYTES} byte limit"
+        )));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
@@ -254,7 +254,7 @@ pub async fn ingest_target(target: &str) -> Result<Document> {
                 },
             })
         }
-        "md" | "txt" | _ => {
+        _ => {
             let text = read_capped_text(path)?;
             let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or(target);
             Ok(ingest_markdown(title, target, &text))
@@ -335,7 +335,7 @@ fn ingest_epub(path: &Path, source: &str) -> Result<Document> {
         .map(|item| item.idref.clone())
         .collect::<Vec<_>>();
     for (idx, idref) in spine_ids.iter().enumerate() {
-        if let Some((content, _mime)) = book.get_resource_str(&idref) {
+        if let Some((content, _mime)) = book.get_resource_str(idref) {
             let (chapter_title, text) = extract_html_text(&content);
             if !text.is_empty() {
                 chapters.push(Chapter {

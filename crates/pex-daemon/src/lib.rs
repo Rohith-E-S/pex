@@ -153,6 +153,10 @@ async fn poison_worker(worker: &mut Option<WorkerHandle>) {
     let _ = tokio::time::timeout(Duration::from_secs(2), handle.child.wait()).await;
 }
 
+/// Cached [`VoiceStore`] plus the `voices.json` (mtime, len) stamp it was
+/// loaded under (`None` stamp when the file is missing).
+type VoiceStoreCache = std::sync::Mutex<Option<(Option<(SystemTime, u64)>, Arc<VoiceStore>)>>;
+
 /// Owns the native worker process and its length-prefixed protocol streams.
 pub struct WorkerProcessBackend {
     /// Config snapshot used at model-load time; replaced on hot reload.
@@ -165,7 +169,7 @@ pub struct WorkerProcessBackend {
     /// re-reading the file for every chunk is wasted IO. Reloads only when
     /// the stamp changes; a load error caches the default (empty) store,
     /// which yields no profile exactly like the previous per-chunk load.
-    voice_store_cache: std::sync::Mutex<Option<(Option<(SystemTime, u64)>, Arc<VoiceStore>)>>,
+    voice_store_cache: VoiceStoreCache,
 }
 
 impl WorkerProcessBackend {
@@ -968,10 +972,11 @@ impl PexDaemon {
                 }
                 drop(lease);
             }
-            if first_chunk && !startup_buffer.is_empty() {
-                if let Err(error) = audio.enqueue_segments(startup_buffer, true).await {
-                    tracing::error!("audio enqueue failed: {error}");
-                }
+            if first_chunk
+                && !startup_buffer.is_empty()
+                && let Err(error) = audio.enqueue_segments(startup_buffer, true).await
+            {
+                tracing::error!("audio enqueue failed: {error}");
             }
         });
         *self.speech.lock().await = Some(ActiveSpeech { handle: task });
@@ -1391,8 +1396,10 @@ mod tests {
     }
 
     fn daemon() -> Arc<PexDaemon> {
-        let mut config = PexConfig::default();
-        config.idle_unload_secs = 60;
+        let config = PexConfig {
+            idle_unload_secs: 60,
+            ..Default::default()
+        };
         PexDaemon::new(config, test_hardware(), true, true)
     }
 
@@ -1600,10 +1607,12 @@ mod tests {
     #[tokio::test]
     async fn refresh_runtime_config_pushes_values_into_runtime() {
         let daemon = daemon();
-        let mut updated = PexConfig::default();
-        updated.idle_unload_secs = 7;
-        updated.audio_drop_secs = 9;
-        updated.max_cpu_threads = Some(3);
+        let updated = PexConfig {
+            idle_unload_secs: 7,
+            audio_drop_secs: 9,
+            max_cpu_threads: Some(3),
+            ..Default::default()
+        };
         daemon.worker.set_config(updated.clone()).await;
         // Test-synth mode keeps the startup config, so refresh re-applies
         // the daemon's own config rather than `updated`.

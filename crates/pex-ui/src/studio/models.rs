@@ -123,10 +123,11 @@ pub fn recommend(
     guard_mb: u64,
     is_installed: impl Fn(&ModelSpec) -> bool,
 ) -> Option<ModelSpec> {
-    if let Some(spec) = catalog.iter().find(|model| model.id == default_model) {
-        if is_installed(spec) && fits_machine(profile, spec, guard_mb) {
-            return Some(spec.clone());
-        }
+    if let Some(spec) = catalog.iter().find(|model| model.id == default_model)
+        && is_installed(spec)
+        && fits_machine(profile, spec, guard_mb)
+    {
+        return Some(spec.clone());
     }
     let fitted = |model: &&ModelSpec| fits_machine(profile, model, guard_mb);
     if let Some(spec) = best(
@@ -621,9 +622,10 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         root = root.child(progress_card(&progress, st));
     }
 
-    if let Some(spec) = find_model(&s.config.default_model) {
-        if !spec.is_installed(&models_root) {
-            root = root.child(
+    if let Some(spec) = find_model(&s.config.default_model)
+        && !spec.is_installed(&models_root)
+    {
+        root = root.child(
                 row()
                     .w_full()
                     .px(14.0)
@@ -640,7 +642,6 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                         .color(st.danger),
                     ),
             );
-        }
     }
 
     root = root.child(

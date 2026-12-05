@@ -324,7 +324,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         );
     }
 
-    let source_card = studio_card(&st)
+    let source_card = studio_card(st)
         .child(
             row()
                 .w_full()
@@ -389,7 +389,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     for (offset, chunk_text) in chunks.iter().enumerate() {
         let one_based = offset + 1;
         chunk_rows = chunk_rows.child(chunk_row(
-            &st,
+            st,
             one_based,
             chunk_text,
             active == Some(one_based),
@@ -410,7 +410,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         .map(|c| c.text.split_whitespace().count())
         .unwrap_or(0);
 
-    let chapters_card = studio_card(&st)
+    let chapters_card = studio_card(st)
         .grow(1.0)
         .min_h(0.0)
         .child(
@@ -515,7 +515,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                 .frame_motion(Curve::tween(0.22, Easing::EASE_OUT)),
         );
     }
-    let controls_card = studio_card(&st)
+    let controls_card = studio_card(st)
         .child(
             row()
                 .w_full()

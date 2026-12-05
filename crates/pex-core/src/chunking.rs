@@ -100,18 +100,18 @@ fn strip_markdown_inline(line: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '[' {
-            if let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']') {
-                let label_end = i + 1 + close_bracket;
-                if label_end + 1 < chars.len() && chars[label_end + 1] == '(' {
-                    if let Some(close_paren) = chars[label_end + 2..].iter().position(|&c| c == ')')
-                    {
-                        let label: String = chars[i + 1..label_end].iter().collect();
-                        result.push_str(&label);
-                        i = label_end + 2 + close_paren + 1;
-                        continue;
-                    }
-                }
+        if chars[i] == '['
+            && let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']')
+        {
+            let label_end = i + 1 + close_bracket;
+            if label_end + 1 < chars.len()
+                && chars[label_end + 1] == '('
+                && let Some(close_paren) = chars[label_end + 2..].iter().position(|&c| c == ')')
+            {
+                let label: String = chars[i + 1..label_end].iter().collect();
+                result.push_str(&label);
+                i = label_end + 2 + close_paren + 1;
+                continue;
             }
         }
         if chars[i] != '`' && chars[i] != '*' && chars[i] != '_' {
@@ -203,7 +203,7 @@ fn split_long_paragraph(text: &str, max_chars: usize) -> Vec<String> {
                 .char_indices()
                 .filter(|(_, ch)| ch.is_whitespace())
                 .map(|(i, _)| i)
-                .last();
+                .next_back();
         }
         let cut = match cut {
             Some(cut) if cut > 0 => cut,

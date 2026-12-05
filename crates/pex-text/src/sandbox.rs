@@ -98,7 +98,8 @@ pub fn run_before_speak_hook(
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
 
     let context = Context::full(&runtime).map_err(js_error)?;
-    let result = context.with(|ctx| {
+
+    context.with(|ctx| {
         let script = format!("{}\n; void 0;", transpile_ts_config(script_source));
         ctx.eval::<(), _>(script)
             .catch(&ctx)
@@ -122,8 +123,7 @@ pub fn run_before_speak_hook(
         let value: serde_json::Value = serde_json::from_str(&serialized)
             .map_err(|e| PexError::Config(format!("invalid hook result: {e}")))?;
         outcome_from_value(value, text)
-    });
-    result
+    })
 }
 
 /// Load and run the user hook if a config file exists, otherwise pass text through.

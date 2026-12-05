@@ -150,10 +150,11 @@ impl HardwareProfile {
 
         // Discrete GPU or CPU-only host
         if let (Some(need_vram), Some(free_vram)) = (required_vram_mb, self.free_vram_mb) {
-            if self.gpu_backend != GpuBackend::None && free_vram >= need_vram.saturating_add(256) {
-                if live_avail_ram >= required_ram_mb.min(1024).saturating_add(512) {
-                    return LoadFitDecision::FitsGpu;
-                }
+            if self.gpu_backend != GpuBackend::None
+                && free_vram >= need_vram.saturating_add(256)
+                && live_avail_ram >= required_ram_mb.min(1024).saturating_add(512)
+            {
+                return LoadFitDecision::FitsGpu;
             }
             if live_avail_ram >= required_ram_mb.saturating_add(1024) {
                 return LoadFitDecision::FallbackCpu {
@@ -220,18 +221,15 @@ fn detect_gpu_and_unified(
             "--format=csv,noheader,nounits",
         ])
         .output()
+        && out.status.success()
     {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = txt.lines().next() {
-                let parts: Vec<_> = line.split(',').map(|s| s.trim()).collect();
-                if parts.len() == 2 {
-                    if let (Ok(total), Ok(free)) =
-                        (parts[0].parse::<u64>(), parts[1].parse::<u64>())
-                    {
-                        return (GpuBackend::Cuda, Some(total), Some(free), false);
-                    }
-                }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = txt.lines().next() {
+            let parts: Vec<_> = line.split(',').map(|s| s.trim()).collect();
+            if parts.len() == 2
+                && let (Ok(total), Ok(free)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>())
+            {
+                return (GpuBackend::Cuda, Some(total), Some(free), false);
             }
         }
     }
@@ -247,23 +245,22 @@ fn detect_gpu_and_unified(
             let dev_dir = entry.path().join("device");
             let vram_total_path = dev_dir.join("mem_info_vram_total");
             let vram_used_path = dev_dir.join("mem_info_vram_used");
-            if vram_total_path.exists() {
-                if let Ok(total_bytes) = fs::read_to_string(&vram_total_path)
+            if vram_total_path.exists()
+                && let Ok(total_bytes) = fs::read_to_string(&vram_total_path)
                     .ok()
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .ok_or(())
-                {
-                    let total_mb = total_bytes / (1024 * 1024);
-                    let used_mb = fs::read_to_string(&vram_used_path)
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .map(|b| b / (1024 * 1024))
-                        .unwrap_or(0);
-                    let free_mb = total_mb.saturating_sub(used_mb);
-                    // Small carved-out UMA (<= 2048 MB) or AMD APU often shares system RAM
-                    let is_apu = total_mb <= 2048 && total_ram_mb <= 32768;
-                    return (GpuBackend::Rocm, Some(total_mb), Some(free_mb), is_apu);
-                }
+            {
+                let total_mb = total_bytes / (1024 * 1024);
+                let used_mb = fs::read_to_string(&vram_used_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|b| b / (1024 * 1024))
+                    .unwrap_or(0);
+                let free_mb = total_mb.saturating_sub(used_mb);
+                // Small carved-out UMA (<= 2048 MB) or AMD APU often shares system RAM
+                let is_apu = total_mb <= 2048 && total_ram_mb <= 32768;
+                return (GpuBackend::Rocm, Some(total_mb), Some(free_mb), is_apu);
             }
             if is_apple_drm(&dev_dir) || is_apple_cpu(cpuinfo) {
                 return (

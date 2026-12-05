@@ -22,7 +22,7 @@ enum Engine {
 enum Backend {
     Test,
     #[cfg(feature = "onnx")]
-    Onnx(OnnxBackend),
+    Onnx(Box<OnnxBackend>),
 }
 
 #[derive(Debug)]
@@ -93,12 +93,12 @@ fn load_model(
     #[cfg(feature = "onnx")]
     {
         let backend = load_onnx(engine, Path::new(&model_dir), use_gpu, threads)?;
-        return Ok(LoadedModel {
+        Ok(LoadedModel {
             id: model_id,
             engine,
             sample_rate: rate,
-            backend: Backend::Onnx(backend),
-        });
+            backend: Backend::Onnx(Box::new(backend)),
+        })
     }
     #[cfg(not(feature = "onnx"))]
     {
@@ -195,6 +195,7 @@ fn load_onnx(
 /// attempted provider is unavailable).
 #[cfg(feature = "onnx")]
 #[allow(unused_mut, unused_imports)]
+#[allow(clippy::vec_init_then_push)] // pushes are cfg(feature)-dependent
 fn gpu_execution_providers() -> (
     Vec<ort::ep::ExecutionProviderDispatch>,
     Vec<&'static str>,
@@ -337,12 +338,14 @@ fn synthesize_test(model: &LoadedModel, text: &str, speed: f32, voice: &str) -> 
 #[cfg(feature = "onnx")]
 fn resolve_kokoro_voice_path(default_voice: &Path, voice: &str) -> PathBuf {
     let trimmed = voice.trim();
-    if !trimmed.is_empty() && !trimmed.contains('/') && !trimmed.contains('\\') {
-        if let Some(parent) = default_voice.parent() {
-            let candidate = parent.join(format!("{trimmed}.bin"));
-            if candidate.is_file() {
-                return candidate;
-            }
+    if !trimmed.is_empty()
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && let Some(parent) = default_voice.parent()
+    {
+        let candidate = parent.join(format!("{trimmed}.bin"));
+        if candidate.is_file() {
+            return candidate;
         }
     }
     default_voice.to_path_buf()
@@ -394,7 +397,9 @@ fn synthesize_onnx(
                         );
                     }
                     let decoded: Vec<f32> = voice_data
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                         .collect();
                     let cached = std::sync::Arc::new(decoded);
