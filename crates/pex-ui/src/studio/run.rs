@@ -54,18 +54,45 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
             while let Ok(req) = action_rx.recv() {
                 match send_sync_request(&socket_for_actions, &req) {
                     Ok(DaemonResponse::Error { message }) => {
-                        let message = message.clone();
-                        handle.update(move |s, _| s.message = message);
+                        handle.update_if(move |s, tx| {
+                            if s.message == message {
+                                return false;
+                            }
+                            s.message = message;
+                            tx.animated();
+                            true
+                        });
                     }
                     Ok(DaemonResponse::Ok { message }) => {
-                        let message = message.clone();
-                        handle.update(move |s, _| s.message = message);
+                        handle.update_if(move |s, tx| {
+                            if s.message == message {
+                                return false;
+                            }
+                            s.message = message;
+                            tx.animated();
+                            true
+                        });
                     }
                     Ok(DaemonResponse::Status(status)) => {
-                        handle.update(move |s, _| s.status = status)
+                        handle.update_if(move |s, tx| {
+                            if s.status == status {
+                                return false;
+                            }
+                            s.status = status;
+                            tx.animated();
+                            true
+                        });
                     }
                     Err(err) => {
-                        handle.update(move |s, _| s.message = format!("Daemon unavailable: {err}"))
+                        let message = format!("Daemon unavailable: {err}");
+                        handle.update_if(move |s, tx| {
+                            if s.message == message {
+                                return false;
+                            }
+                            s.message = message;
+                            tx.animated();
+                            true
+                        });
                     }
                 }
             }
@@ -77,7 +104,14 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
                 if let Ok(DaemonResponse::Status(status)) =
                     send_sync_request(&socket_for_poll, &DaemonRequest::Status)
                 {
-                    poll_handle.update(move |s, _| s.status = status);
+                    poll_handle.update_if(move |s, tx| {
+                        if s.status == status {
+                            return false;
+                        }
+                        s.status = status;
+                        tx.animated();
+                        true
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }

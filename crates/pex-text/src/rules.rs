@@ -14,7 +14,7 @@ pub struct PronunciationRule {
     pub case_sensitive: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppRule {
     pub app_id_contains: String,
     pub model_id: Option<String>,
@@ -24,7 +24,7 @@ pub struct AppRule {
     pub strip_markdown: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RulesConfig {
     pub pronunciations: Vec<PronunciationRule>,

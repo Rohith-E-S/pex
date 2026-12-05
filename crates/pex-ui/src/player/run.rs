@@ -117,10 +117,16 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
             while let Ok(req) = action_rx.recv() {
                 match send_sync_request(&socket_for_actions, &req) {
                     Ok(DaemonResponse::Error { message }) => {
-                        pill_actions.update(move |s, _| s.error = Some(message));
+                        pill_actions.update(move |s, tx| {
+                            s.error = Some(message);
+                            tx.animated();
+                        });
                     }
                     Err(err) => {
-                        pill_actions.update(move |s, _| s.error = Some(err));
+                        pill_actions.update(move |s, tx| {
+                            s.error = Some(err);
+                            tx.animated();
+                        });
                     }
                     Ok(_) => {}
                 }
@@ -136,11 +142,12 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                         let full_text = text.clone();
                         // Show the capture and the loading phase before the blocking round trip,
                         // so the overlay never looks stalled while the daemon queues the job.
-                        pill_read.update(move |s, _| {
+                        pill_read.update(move |s, tx| {
                             s.last_text = Some(full_text);
                             s.error = None;
                             s.loading_model = Some("model".into());
                             s.status.phase = DaemonPhase::LoadingModel;
+                            tx.animated();
                         });
                         let req = DaemonRequest::Speak {
                             text,
@@ -152,23 +159,26 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                         };
                         match send_sync_request(&socket_for_read, &req) {
                             Ok(DaemonResponse::Error { message }) => {
-                                pill_read.update(move |s, _| {
+                                pill_read.update(move |s, tx| {
                                     s.loading_model = None;
                                     s.status.phase = DaemonPhase::Idle;
                                     s.error = Some(message);
+                                    tx.animated();
                                 });
                             }
                             Err(err) => {
-                                pill_read.update(move |s, _| {
+                                pill_read.update(move |s, tx| {
                                     s.loading_model = None;
                                     s.status.phase = DaemonPhase::Idle;
                                     s.error = Some(err);
+                                    tx.animated();
                                 });
                             }
                             Ok(DaemonResponse::Ok { .. }) => {
-                                pill_read.update(|s, _| {
+                                pill_read.update(|s, tx| {
                                     if s.loading_model.as_deref() == Some("selection") {
                                         s.loading_model = Some("model".into());
+                                        tx.animated();
                                     }
                                 });
                             }
@@ -176,17 +186,19 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                         }
                     }
                     Ok(None) => {
-                        pill_read.update(|s, _| {
+                        pill_read.update(|s, tx| {
                             s.loading_model = None;
                             s.status.phase = DaemonPhase::Idle;
                             s.error = Some("No highlighted text or clipboard found".into());
+                            tx.animated();
                         });
                     }
                     Err(err) => {
-                        pill_read.update(move |s, _| {
+                        pill_read.update(move |s, tx| {
                             s.loading_model = None;
                             s.status.phase = DaemonPhase::Idle;
                             s.error = Some(err);
+                            tx.animated();
                         });
                     }
                 }
@@ -198,26 +210,48 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
             loop {
                 match send_sync_request(&socket_for_poll, &DaemonRequest::Status) {
                     Ok(DaemonResponse::Status(status)) => {
-                        pill_poll.update(move |s, _| {
-                            s.status = status;
-                            // Drives the indeterminate progress bar; status polls never load a
-                            // model or extend the daemon's idle-unload lease.
-                            s.spinner = s.spinner.wrapping_add(1);
-                            if s.status.model_state == "loading"
-                                || s.status.playback_state.eq_ignore_ascii_case("playing")
+                        // Only redraw when something the view reads actually changed: a 250 ms
+                        // poll must not drive frames or restart the overlay's motion each tick.
+                        pill_poll.update_if(move |s, tx| {
+                            let next_error = if status.model_state == "loading"
+                                || status.playback_state.eq_ignore_ascii_case("playing")
                             {
-                                s.error = None;
-                            }
-                            if s.status.loaded_model.is_some()
+                                None
+                            } else {
+                                s.error.clone()
+                            };
+                            // Keep the immediate capture feedback until the daemon reports a
+                            // model, but drop the local loading state once it does.
+                            let next_loading_model = if status.loaded_model.is_some()
                                 || (s.loading_model.as_deref() != Some("selection")
-                                    && s.status.model_state == "unloaded")
+                                    && status.model_state == "unloaded")
                             {
-                                s.loading_model = None;
+                                None
+                            } else {
+                                s.loading_model.clone()
+                            };
+                            if s.status == status
+                                && s.error == next_error
+                                && s.loading_model == next_loading_model
+                            {
+                                return false;
                             }
+                            s.status = status;
+                            s.error = next_error;
+                            s.loading_model = next_loading_model;
+                            tx.animated();
+                            true
                         });
                     }
                     Ok(DaemonResponse::Error { message }) => {
-                        pill_poll.update(move |s, _| s.error = Some(message));
+                        pill_poll.update_if(move |s, tx| {
+                            if s.error.as_deref() == Some(message.as_str()) {
+                                return false;
+                            }
+                            s.error = Some(message);
+                            tx.animated();
+                            true
+                        });
                     }
                     Ok(DaemonResponse::Ok { .. }) => {}
                     Err(_) => {

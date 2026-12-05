@@ -4,7 +4,6 @@
 
 use std::path::{Path, PathBuf};
 
-use pex_core::catalog::curated_catalog;
 use pex_core::config::{CodeBlockMode, PexConfig};
 use pex_core::ipc::DaemonRequest;
 use pex_core::voices::VoiceStore;
@@ -14,7 +13,7 @@ use pex_text::rules::RulesConfig;
 use crate::capture::capture_selected_text;
 
 use super::jobs::StudioJob;
-use super::{StudioState, StudioTab};
+use super::{StudioState, StudioTab, cached_catalog};
 
 // ---------------------------------------------------------------- voices
 
@@ -29,8 +28,8 @@ pub fn reload_voices(state: &mut StudioState, _: &mut rune::Tx) {
 }
 
 pub fn preview_voice(state: &mut StudioState, _: &mut rune::Tx) {
-    let model = curated_catalog()
-        .into_iter()
+    let model = cached_catalog()
+        .iter()
         .find(|model| model.id == state.config.default_model);
     // Speaking an uninstalled model silently fails in the daemon; say why instead.
     if let Some(model) = &model
@@ -58,7 +57,14 @@ pub fn preview_voice(state: &mut StudioState, _: &mut rune::Tx) {
 
 // ------------------------------------------------------------- documents
 
-pub fn read_selection_into_studio(state: &mut StudioState, _: &mut rune::Tx) {
+pub fn read_selection_into_studio(state: &mut StudioState, tx: &mut rune::Tx) {
+    // The portal capture and its fallback subprocess can take seconds; run them off the UI thread.
+    if let Some(job_tx) = &state.job_tx {
+        let _ = job_tx.send(StudioJob::CaptureSelection);
+        state.message = "Capturing selection...".into();
+        tx.animated();
+        return;
+    }
     match capture_selected_text() {
         Ok(Some((txt, app_id))) => {
             state.document = ingest::ingest_markdown("Selected text", "Browser / Selection", &txt);
@@ -84,16 +90,23 @@ pub fn read_selection_into_studio(state: &mut StudioState, _: &mut rune::Tx) {
     }
 }
 
-pub fn load_document(state: &mut StudioState, _: &mut rune::Tx) {
+pub fn load_document(state: &mut StudioState, tx: &mut rune::Tx) {
     let target = state.target.text.trim().to_string();
     if target.is_empty() {
         state.message = "Enter a source path, URL, or paste text".into();
         return;
     }
-    let result = if Path::new(&target).exists()
+    let is_source = Path::new(&target).exists()
         || target.starts_with("http://")
-        || target.starts_with("https://")
-    {
+        || target.starts_with("https://");
+    // Fetching a file or URL blocks on I/O and the network; hand it to the job worker.
+    if is_source && let Some(job_tx) = &state.job_tx {
+        let _ = job_tx.send(StudioJob::LoadDocument(target));
+        state.message = "Loading source...".into();
+        tx.animated();
+        return;
+    }
+    let result = if is_source {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -240,7 +253,7 @@ pub fn set_default_model(state: &mut StudioState, id: &str) {
     state.config.default_model = id.to_string();
     // Keep the selected voice valid for the new model, so switching models never leaves a
     // voice that belongs to another engine highlighted (or nothing highlighted at all).
-    if let Some(model) = curated_catalog().into_iter().find(|model| model.id == id) {
+    if let Some(model) = cached_catalog().iter().find(|model| model.id == id) {
         let curated = model.voices.contains(&state.config.default_voice);
         let cloned = state.cloned_voices.iter().any(|profile| {
             profile.id == state.config.default_voice && profile.engine == model.engine
