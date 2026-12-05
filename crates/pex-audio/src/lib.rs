@@ -715,9 +715,15 @@ impl AudioPlayer {
                 .map(|segment| wsola_time_stretch(&segment.samples, segment.sample_rate, ratio))
                 .collect::<Vec<_>>();
             let mut s = self.inner.state.lock().unwrap();
+            // Tolerate playback having advanced `sample_offset` within the
+            // same segment while we stretched: the already-played samples
+            // are still the originals, and the stretched head corresponding
+            // to them can simply be dropped (see splice below).
+            let offset_advanced =
+                s.position == position && s.sample_offset >= sample_offset;
             let matches_snapshot = (s.bridge_speed - old).abs() <= f32::EPSILON
                 && s.position == position
-                && s.sample_offset == sample_offset
+                && offset_advanced
                 && s.segments.len() == segment_count
                 && snapshot.iter().all(|segment| {
                     s.segments.get(segment.index).is_some_and(|current| {
@@ -727,10 +733,22 @@ impl AudioPlayer {
                     })
                 });
             if matches_snapshot {
-                for (segment, new_samples) in snapshot.into_iter().zip(stretched) {
+                let current_offset = s.sample_offset;
+                for (segment, mut new_samples) in snapshot.into_iter().zip(stretched) {
                     let current = &mut s.segments[segment.index];
                     if segment.index == position {
-                        current.samples.truncate(sample_offset);
+                        if current_offset > sample_offset && !segment.samples.is_empty() {
+                            // Playback consumed `consumed` original samples
+                            // past the snapshot point; drop the matching
+                            // proportional head of the stretched remainder.
+                            let consumed = current_offset - sample_offset;
+                            let drop = ((consumed as f64 * new_samples.len() as f64
+                                / segment.samples.len() as f64)
+                                .round() as usize)
+                                .min(new_samples.len());
+                            new_samples.drain(..drop);
+                        }
+                        current.samples.truncate(current_offset);
                         current.samples.extend(new_samples);
                     } else {
                         current.samples = new_samples;
