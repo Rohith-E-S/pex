@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     fmt,
     fs::OpenOptions,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -100,12 +100,14 @@ pub fn export_chapters(
     book_title: Option<&str>,
 ) -> Result<()> {
     let format = AudioExportFormat::from_path(path)?;
-    let samples = chapters
-        .iter()
-        .flat_map(|chapter| chapter.samples.iter().copied())
-        .collect::<Vec<_>>();
     match format {
-        AudioExportFormat::Wav => write_wav(path, sample_rate, &samples),
+        AudioExportFormat::Wav => {
+            let samples = chapters
+                .iter()
+                .flat_map(|chapter| chapter.samples.iter().copied())
+                .collect::<Vec<_>>();
+            write_wav(path, sample_rate, &samples)
+        }
         AudioExportFormat::Mp3 => {
             let sample_rate_arg = sample_rate.to_string();
             run_ffmpeg(
@@ -125,7 +127,7 @@ pub fn export_chapters(
                     "-q:a",
                     "2",
                 ],
-                &samples,
+                chapters,
             )
         }
         AudioExportFormat::M4b => {
@@ -156,7 +158,7 @@ pub fn export_chapters(
                     "-f".into(),
                     "mp4".into(),
                 ],
-                &samples,
+                chapters,
             );
             let cleanup_result = std::fs::remove_file(&metadata_path).map_err(|error| {
                 PexError::Audio(format!(
@@ -196,15 +198,24 @@ fn write_temp_metadata(contents: &str) -> Result<PathBuf> {
     ))
 }
 
-fn run_ffmpeg(path: &Path, args: &[&str], samples: &[f32]) -> Result<()> {
+fn run_ffmpeg(path: &Path, args: &[&str], chapters: &[ExportChapter]) -> Result<()> {
     let owned_args = args
         .iter()
         .map(|arg| std::ffi::OsString::from(*arg))
         .collect::<Vec<_>>();
-    run_ffmpeg_os(path, &owned_args, samples)
+    run_ffmpeg_os(path, &owned_args, chapters)
 }
 
-fn run_ffmpeg_os(path: &Path, args: &[std::ffi::OsString], samples: &[f32]) -> Result<()> {
+/// Number of samples encoded per stdin write on the ffmpeg writer thread.
+const FFMPEG_STDIN_CHUNK_SAMPLES: usize = 8192;
+/// Bytes of trailing ffmpeg stderr retained for the failure message.
+const FFMPEG_STDERR_TAIL_BYTES: usize = 8192;
+
+fn run_ffmpeg_os(
+    path: &Path,
+    args: &[std::ffi::OsString],
+    chapters: &[ExportChapter],
+) -> Result<()> {
     let mut child = Command::new("ffmpeg")
         .args(args)
         .arg(path)
@@ -219,28 +230,79 @@ fn run_ffmpeg_os(path: &Path, args: &[std::ffi::OsString], samples: &[f32]) -> R
                 format!("failed to start ffmpeg: {error}")
             })
         })?;
-    let write_result = if let Some(mut stdin) = child.stdin.take() {
-        let mut bytes = Vec::with_capacity(samples.len().saturating_mul(4));
-        for sample in samples {
-            bytes.extend_from_slice(&sample.to_le_bytes());
+    // Write stdin and drain stderr on scoped threads concurrently with
+    // `child.wait()`. Writing stdin on this thread before draining stderr
+    // deadlocks on long exports: ffmpeg's progress output fills the stderr
+    // pipe while we are still blocked writing stdin. `wait_with_output`
+    // cannot be used because it consumes the stdin handle, so stdin is
+    // taken for the writer thread and stderr for the reader thread first.
+    std::thread::scope(|scope| {
+        let writer_thread = child.stdin.take().map(|mut stdin| {
+            scope.spawn(move || -> std::io::Result<()> {
+                let mut bytes = Vec::with_capacity(FFMPEG_STDIN_CHUNK_SAMPLES * 4);
+                for chapter in chapters {
+                    for chunk in chapter.samples.chunks(FFMPEG_STDIN_CHUNK_SAMPLES) {
+                        bytes.clear();
+                        for sample in chunk {
+                            bytes.extend_from_slice(&sample.to_le_bytes());
+                        }
+                        stdin.write_all(&bytes)?;
+                    }
+                }
+                Ok(())
+            })
+        });
+        let stderr_thread = child.stderr.take().map(|mut stderr| {
+            scope.spawn(move || {
+                let mut tail: Vec<u8> = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    match stderr.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            tail.extend_from_slice(&buffer[..read]);
+                            if tail.len() > FFMPEG_STDERR_TAIL_BYTES {
+                                tail.drain(0..tail.len() - FFMPEG_STDERR_TAIL_BYTES);
+                            }
+                        }
+                    }
+                }
+                tail
+            })
+        });
+        let status = match child.wait() {
+            Ok(status) => status,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = writer_thread.map(|thread| thread.join());
+                let _ = stderr_thread.map(|thread| thread.join());
+                return Err(PexError::Audio(format!(
+                    "failed while waiting for ffmpeg: {error}"
+                )));
+            }
+        };
+        let stderr = stderr_thread
+            .and_then(|thread| thread.join().ok())
+            .unwrap_or_default();
+        // Surface a stdin write failure only when ffmpeg itself succeeded,
+        // matching the previous `write_result` semantics.
+        let write_result = match writer_thread {
+            Some(thread) => thread
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("ffmpeg writer thread panicked"))),
+            None => Err(std::io::Error::other("ffmpeg stdin was unavailable")),
+        };
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr);
+            return Err(PexError::Audio(format!(
+                "ffmpeg failed to export '{}': {}",
+                path.display(),
+                stderr.trim()
+            )));
         }
-        stdin.write_all(&bytes)
-    } else {
-        Err(std::io::Error::other("ffmpeg stdin was unavailable"))
-    };
-    let output = child
-        .wait_with_output()
-        .map_err(|error| PexError::Audio(format!("failed while waiting for ffmpeg: {error}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(PexError::Audio(format!(
-            "ffmpeg failed to export '{}': {}",
-            path.display(),
-            stderr.trim()
-        )));
-    }
-    write_result
-        .map_err(|error| PexError::Audio(format!("failed to pipe audio to ffmpeg: {error}")))
+        write_result
+            .map_err(|error| PexError::Audio(format!("failed to pipe audio to ffmpeg: {error}")))
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -384,6 +446,11 @@ pub fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<()> {
 
 struct PlayerState {
     segments: Vec<AudioSegment>,
+    /// Cached count of distinct paragraph indexes in `segments`.
+    ///
+    /// Recomputed only when segments are replaced/appended (`enqueue_segments`)
+    /// or cleared (`stop`), so `snapshot()` never rebuilds it on a status poll.
+    total_paragraphs: usize,
     position: usize,
     sample_offset: usize,
     playback_state: PlaybackState,
@@ -391,6 +458,16 @@ struct PlayerState {
     bridge_speed: f32,
     output_sample_rate: Option<u32>,
     stream_active: bool,
+}
+
+/// Count distinct paragraph indexes in a queue. Only called when the queue
+/// changes, never from `snapshot()`.
+fn count_total_paragraphs(segments: &[AudioSegment]) -> usize {
+    segments
+        .iter()
+        .map(|segment| segment.paragraph_index)
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 enum StreamCommand {
@@ -421,6 +498,7 @@ impl AudioPlayer {
     fn create(audio_drop_secs: u64, headless: bool) -> Self {
         let state = Arc::new(Mutex::new(PlayerState {
             segments: Vec::new(),
+            total_paragraphs: 0,
             position: 0,
             sample_offset: 0,
             playback_state: PlaybackState::Idle,
@@ -499,6 +577,7 @@ impl AudioPlayer {
             } else {
                 state.segments.append(&mut segments);
             }
+            state.total_paragraphs = count_total_paragraphs(&state.segments);
             if state.segments.is_empty() {
                 state.playback_state = PlaybackState::Idle;
                 drop(state);
@@ -537,6 +616,7 @@ impl AudioPlayer {
         let mut s = self.inner.state.lock().unwrap();
         s.playback_state = PlaybackState::Idle;
         s.segments.clear();
+        s.total_paragraphs = 0;
         s.position = 0;
         s.sample_offset = 0;
         drop(s);
@@ -581,37 +661,103 @@ impl AudioPlayer {
         } else {
             1.0
         };
-        let mut s = self.inner.state.lock().unwrap();
-        let old = s.bridge_speed;
-        if (old - speed).abs() > f32::EPSILON && s.position < s.segments.len() {
-            let pos = s.position;
-            let sample_offset = s.sample_offset;
-            for (i, segment) in s.segments.iter_mut().enumerate().skip(pos) {
-                if i == pos {
-                    let remaining = segment.samples.get(sample_offset..).unwrap_or(&[]);
-                    let stretched = wsola_time_stretch(remaining, segment.sample_rate, speed / old);
-                    segment.samples.truncate(sample_offset);
-                    segment.samples.extend(stretched);
-                } else {
-                    segment.samples =
-                        wsola_time_stretch(&segment.samples, segment.sample_rate, speed / old);
-                }
-            }
+        // Snapshot the remaining audio under the lock, stretch it with the
+        // lock dropped (the realtime cpal callback needs the same lock),
+        // then splice the result back only if position/length still match
+        // the snapshot. On mismatch, retry from a fresh snapshot a bounded
+        // number of times.
+        struct SnapshotSegment {
+            index: usize,
+            paragraph_index: usize,
+            sample_rate: u32,
+            original_len: usize,
+            /// Samples to stretch: the unplayed remainder at `position`,
+            /// the full samples for every later segment.
+            samples: Vec<f32>,
         }
-        s.bridge_speed = speed;
+        const MAX_ATTEMPTS: usize = 3;
+        for _attempt in 0..MAX_ATTEMPTS {
+            let (old, position, sample_offset, segment_count, snapshot) = {
+                let mut s = self.inner.state.lock().unwrap();
+                let old = s.bridge_speed;
+                if (old - speed).abs() <= f32::EPSILON || s.position >= s.segments.len() {
+                    s.bridge_speed = speed;
+                    return;
+                }
+                let position = s.position;
+                let sample_offset = s.sample_offset;
+                let snapshot = s
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .skip(position)
+                    .map(|(index, segment)| {
+                        let samples = if index == position {
+                            segment.samples.get(sample_offset..).unwrap_or(&[]).to_vec()
+                        } else {
+                            segment.samples.clone()
+                        };
+                        SnapshotSegment {
+                            index,
+                            paragraph_index: segment.paragraph_index,
+                            sample_rate: segment.sample_rate,
+                            original_len: segment.samples.len(),
+                            samples,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let segment_count = s.segments.len();
+                (old, position, sample_offset, segment_count, snapshot)
+            };
+            let ratio = speed / old;
+            let stretched = snapshot
+                .iter()
+                .map(|segment| wsola_time_stretch(&segment.samples, segment.sample_rate, ratio))
+                .collect::<Vec<_>>();
+            let mut s = self.inner.state.lock().unwrap();
+            let matches_snapshot = (s.bridge_speed - old).abs() <= f32::EPSILON
+                && s.position == position
+                && s.sample_offset == sample_offset
+                && s.segments.len() == segment_count
+                && snapshot.iter().all(|segment| {
+                    s.segments.get(segment.index).is_some_and(|current| {
+                        current.paragraph_index == segment.paragraph_index
+                            && current.sample_rate == segment.sample_rate
+                            && current.samples.len() == segment.original_len
+                    })
+                });
+            if matches_snapshot {
+                for (segment, new_samples) in snapshot.into_iter().zip(stretched) {
+                    let current = &mut s.segments[segment.index];
+                    if segment.index == position {
+                        current.samples.truncate(sample_offset);
+                        current.samples.extend(new_samples);
+                    } else {
+                        current.samples = new_samples;
+                    }
+                }
+                s.bridge_speed = speed;
+                return;
+            }
+            // Playback (or another queue/speed change) moved on while we
+            // stretched: drop the stale results and retry the whole
+            // operation from a fresh snapshot.
+        }
+        // Best-effort after bounded retries: record the requested speed
+        // without splicing possibly-stale stretched audio back over
+        // segments that moved during stretching.
+        self.inner.state.lock().unwrap().bridge_speed = speed;
     }
     pub async fn snapshot(&self) -> AudioSnapshot {
         let s = self.inner.state.lock().unwrap();
-        let total = s
-            .segments
-            .iter()
-            .map(|x| x.paragraph_index)
-            .collect::<HashSet<_>>()
-            .len();
         AudioSnapshot {
             playback_state: s.playback_state,
-            current_paragraph: if total == 0 { 0 } else { s.current_paragraph },
-            total_paragraphs: total,
+            current_paragraph: if s.total_paragraphs == 0 {
+                0
+            } else {
+                s.current_paragraph
+            },
+            total_paragraphs: s.total_paragraphs,
             current_chunk: if s.segments.is_empty() {
                 0
             } else {
@@ -888,6 +1034,32 @@ fn fill_output<T: Copy>(
     }
 }
 
+impl AudioPlayer {
+    #[cfg(test)]
+    fn create_with_duration(drop_after: Duration, headless: bool) -> Self {
+        // Construct directly so timer behavior can be tested without waiting seconds.
+        Self {
+            inner: Arc::new(PlayerInner {
+                state: Arc::new(Mutex::new(PlayerState {
+                    segments: Vec::new(),
+                    total_paragraphs: 0,
+                    position: 0,
+                    sample_offset: 0,
+                    playback_state: PlaybackState::Idle,
+                    current_paragraph: 0,
+                    bridge_speed: 1.0,
+                    output_sample_rate: None,
+                    stream_active: false,
+                })),
+                stream_tx: std::sync::mpsc::channel().0,
+                timer_generation: AtomicU64::new(0),
+                drop_after,
+                headless,
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1090,6 +1262,7 @@ mod tests {
                 sample_rate: 24_000,
                 samples: vec![0.25; 24_000],
             }],
+            total_paragraphs: 1,
             position: 0,
             sample_offset: 12_000,
             playback_state: PlaybackState::Playing,
@@ -1137,6 +1310,75 @@ mod tests {
         assert_eq!(state.segments[1].samples.len(), 4_800);
     }
 
+    #[tokio::test]
+    async fn snapshot_total_paragraphs_tracks_replace_append_and_stop() {
+        let player = AudioPlayer::new_headless(10);
+        let make = |paragraph_indexes: &[usize]| {
+            paragraph_indexes
+                .iter()
+                .map(|&paragraph_index| AudioSegment {
+                    paragraph_index,
+                    sample_rate: 16_000,
+                    samples: vec![0.0; 10],
+                })
+                .collect::<Vec<_>>()
+        };
+        // Replace path: duplicate paragraph indexes count once.
+        player
+            .enqueue_segments(make(&[5, 5, 7]), true)
+            .await
+            .unwrap();
+        assert_eq!(player.snapshot().await.total_paragraphs, 2);
+        // Append path: cached total is recomputed on enqueue.
+        player.enqueue_segments(make(&[7, 9]), false).await.unwrap();
+        assert_eq!(player.snapshot().await.total_paragraphs, 3);
+        // Replace again drops the previous paragraphs from the total.
+        player.enqueue_segments(make(&[42]), true).await.unwrap();
+        let snapshot = player.snapshot().await;
+        assert_eq!(snapshot.total_paragraphs, 1);
+        assert_eq!(snapshot.current_paragraph, 42);
+        // Stop clears the cached total.
+        player.stop().await;
+        let snapshot = player.snapshot().await;
+        assert_eq!(snapshot.total_paragraphs, 0);
+        assert_eq!(snapshot.current_paragraph, 0);
+    }
+
+    #[tokio::test]
+    async fn bridge_speed_preserves_played_prefix_and_stretches_remaining() {
+        let player = AudioPlayer::new_headless(10);
+        let mut first_samples = vec![0.9; 100];
+        first_samples.extend(vec![0.1; 4700]);
+        player
+            .enqueue_segments(
+                vec![
+                    AudioSegment {
+                        paragraph_index: 0,
+                        sample_rate: 16_000,
+                        samples: first_samples,
+                    },
+                    AudioSegment {
+                        paragraph_index: 1,
+                        sample_rate: 16_000,
+                        samples: vec![0.2; 4800],
+                    },
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        player.inner.state.lock().unwrap().sample_offset = 100;
+        player.set_bridge_speed(0.5).await;
+        let state = player.inner.state.lock().unwrap();
+        // sample_offset and the already-played prefix are kept exactly;
+        // only the remaining audio is stretched (roughly doubled here).
+        assert_eq!(state.sample_offset, 100);
+        assert!(state.segments[0].samples[..100].iter().all(|&x| x == 0.9));
+        assert!(state.segments[0].samples.len() > 9000);
+        assert!(state.segments[1].samples.len() > 9000);
+        assert_eq!(state.bridge_speed, 0.5);
+    }
+
     #[test]
     fn ranks_output_specs_with_i32_and_standard_rate_preference() {
         let i32_48k = rank_output_spec(SampleFormat::I32, 2, 16_000, 384_000).unwrap();
@@ -1146,30 +1388,5 @@ mod tests {
         assert!(f32_48k.0 < i32_48k.0);
         assert!(rank_output_spec(SampleFormat::F64, 2, 48_000, 48_000).is_none());
         assert!(rank_output_spec(SampleFormat::F32, 0, 48_000, 48_000).is_none());
-    }
-}
-
-impl AudioPlayer {
-    #[cfg(test)]
-    fn create_with_duration(drop_after: Duration, headless: bool) -> Self {
-        // Construct directly so timer behavior can be tested without waiting seconds.
-        Self {
-            inner: Arc::new(PlayerInner {
-                state: Arc::new(Mutex::new(PlayerState {
-                    segments: Vec::new(),
-                    position: 0,
-                    sample_offset: 0,
-                    playback_state: PlaybackState::Idle,
-                    current_paragraph: 0,
-                    bridge_speed: 1.0,
-                    output_sample_rate: None,
-                    stream_active: false,
-                })),
-                stream_tx: std::sync::mpsc::channel().0,
-                timer_generation: AtomicU64::new(0),
-                drop_after,
-                headless,
-            }),
-        }
     }
 }
