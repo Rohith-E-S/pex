@@ -222,7 +222,7 @@ enum ModelsCommand {
     Pull { id: String },
     /// Delete a downloaded model's files from disk.
     Remove { id: String },
-    /// Provision a uv Python sidecar environment (f5-tts, chatterbox, qwen3).
+    /// Provision a uv Python sidecar environment (f5-tts, chatterbox, qwen3, g2p).
     SetupWorker { engine: String },
 }
 
@@ -427,18 +427,6 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                     doc.chapters.len()
                 )
             })?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            bookmarks.upsert(Bookmark {
-                source: doc.source.clone(),
-                chapter_index: chapter_idx,
-                sentence_index: 0,
-                updated_unix_secs: now,
-            });
-            let _ = bookmarks.save_to(&BookmarkStore::path());
-
             let socket = socket.unwrap_or_else(PexConfig::socket_path);
             if UnixStream::connect(&socket).await.is_err() {
                 if no_autostart {
@@ -457,20 +445,33 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 doc.chapters.len(),
                 selected.title
             );
-            print_response(
-                send_request(
-                    &socket,
-                    DaemonRequest::Speak {
-                        text: selected.text.clone(),
-                        model_id: model,
-                        voice,
-                        speed,
-                        app_id: None,
-                        coalesce: false,
-                    },
-                )
-                .await?,
+            let response = send_request(
+                &socket,
+                DaemonRequest::Speak {
+                    text: selected.text.clone(),
+                    model_id: model,
+                    voice,
+                    speed,
+                    app_id: None,
+                    coalesce: false,
+                },
             )
+            .await?;
+            // Only record the bookmark once the daemon accepted the speech;
+            // print_response bails on a daemon Error, leaving no bookmark.
+            print_response(response)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            bookmarks.upsert(Bookmark {
+                source: doc.source.clone(),
+                chapter_index: chapter_idx,
+                sentence_index: 0,
+                updated_unix_secs: now,
+            });
+            let _ = bookmarks.save_to(&BookmarkStore::path());
+            Ok(())
         }
         Commands::Rules { command } => handle_rules(command),
         Commands::Status { json, socket } => {
@@ -543,7 +544,10 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             }
             uninstall_model(&model, &PexConfig::models_dir()).context("removing model")?;
             println!("Removed {} ({})", model.display_name, model.id);
-            let mut config = PexConfig::load_or_default().unwrap_or_default();
+            // Propagate config load errors: falling back to defaults here could
+            // clobber a corrupt-but-recoverable config when fixing the default.
+            let mut config = PexConfig::load_or_default()
+                .context("loading Pex configuration to update the default model")?;
             if config.default_model == model.id {
                 match installed_models(&PexConfig::models_dir()).first() {
                     Some(next) => {
@@ -870,14 +874,45 @@ fn handle_voices(command: VoicesCommand) -> anyhow::Result<()> {
     }
 }
 
+struct PythonWorkerSpec {
+    /// Directory name under `PexConfig::venvs_dir()`.
+    venv_name: String,
+    packages: Vec<&'static str>,
+    /// Catalog model id whose directory must exist for `is_installed` to pass.
+    model_id: Option<&'static str>,
+}
+
+fn python_worker_spec(engine: &str) -> anyhow::Result<PythonWorkerSpec> {
+    Ok(match engine.to_ascii_lowercase().as_str() {
+        "f5-tts" | "f5" => PythonWorkerSpec {
+            venv_name: "f5-tts".into(),
+            packages: vec!["f5-tts", "soundfile"],
+            model_id: Some("f5-tts-fp16"),
+        },
+        "chatterbox" => PythonWorkerSpec {
+            venv_name: "chatterbox".into(),
+            packages: vec!["chatterbox-tts", "soundfile"],
+            model_id: Some("chatterbox-turbo"),
+        },
+        "qwen3" | "qwen3-tts" => PythonWorkerSpec {
+            venv_name: "qwen3".into(),
+            packages: vec!["qwen-tts", "soundfile"],
+            model_id: Some("qwen3-tts-0.6b"),
+        },
+        "g2p" => PythonWorkerSpec {
+            venv_name: "g2p-venv".into(),
+            packages: vec!["misaki", "espeakng-loader", "phonemizer"],
+            model_id: None,
+        },
+        other => {
+            bail!("unsupported worker engine '{other}' (expected f5-tts, chatterbox, qwen3, g2p)")
+        }
+    })
+}
+
 fn setup_python_worker(engine: &str) -> anyhow::Result<()> {
-    let (slug, pkg) = match engine.to_ascii_lowercase().as_str() {
-        "f5-tts" | "f5" => ("f5-tts", "f5-tts"),
-        "chatterbox" => ("chatterbox", "chatterbox-tts"),
-        "qwen3" | "qwen3-tts" => ("qwen3", "qwen-tts"),
-        other => bail!("unsupported worker engine '{other}' (expected f5-tts, chatterbox, qwen3)"),
-    };
-    let venv_dir = PexConfig::venvs_dir().join(slug);
+    let spec = python_worker_spec(engine)?;
+    let venv_dir = PexConfig::venvs_dir().join(&spec.venv_name);
     std::fs::create_dir_all(PexConfig::venvs_dir())?;
     let status = ProcessCommand::new("uv")
         .arg("venv")
@@ -891,13 +926,25 @@ fn setup_python_worker(engine: &str) -> anyhow::Result<()> {
     let pip_status = ProcessCommand::new("uv")
         .args(["pip", "install", "--python"])
         .arg(&python)
-        .args([pkg, "soundfile"])
+        .args(&spec.packages)
         .status()
         .context("installing Python sidecar dependencies via uv")?;
     if !pip_status.success() {
         bail!("uv pip install exited with {pip_status}");
     }
-    println!("Provisioned {slug} worker at {}", venv_dir.display());
+    // Python-worker models have no downloadable artifacts (`is_installed`
+    // checks only that the model directory exists), so create it now that
+    // the worker is provisioned.
+    if let Some(model_id) = spec.model_id {
+        let model_dir = PexConfig::models_dir().join(model_id);
+        std::fs::create_dir_all(&model_dir)
+            .with_context(|| format!("creating model directory {}", model_dir.display()))?;
+    }
+    println!(
+        "Provisioned {} worker at {}",
+        spec.venv_name,
+        venv_dir.display()
+    );
     Ok(())
 }
 
@@ -1030,6 +1077,9 @@ fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
         }
         RulesCommand::List => {
             let rules = RulesConfig::load_or_default().context("loading rules.toml")?;
+            for warning in rules.validate() {
+                eprintln!("Warning: {warning}");
+            }
             println!("Pronunciations ({}):", rules.pronunciations.len());
             for rule in &rules.pronunciations {
                 println!("  {} -> {}", rule.pattern, rule.replacement);
@@ -1046,6 +1096,9 @@ fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
         RulesCommand::Test { text, app } => {
             let config = PexConfig::load_or_default().unwrap_or_default();
             let rules = RulesConfig::load_or_default().unwrap_or_default();
+            for warning in rules.validate() {
+                eprintln!("Warning: {warning}");
+            }
             let raw = text.join(" ");
             let prepared = prepare_speech(&raw, app.as_deref(), &config.hygiene, &rules);
             let hook = maybe_run_before_speak(
@@ -1319,6 +1372,7 @@ mod tests {
             ],
             vec!["pex", "trigger", "duck"],
             vec!["pex", "models", "setup-worker", "f5-tts"],
+            vec!["pex", "models", "setup-worker", "g2p"],
             vec!["pex", "read", "article.md", "--chapter", "0", "--resume"],
             vec!["pex", "rules", "init"],
             vec!["pex", "rules", "list"],
@@ -1330,6 +1384,28 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_ok());
         }
+    }
+
+    #[test]
+    fn python_worker_specs_cover_python_models_and_g2p() {
+        let f5 = python_worker_spec("f5-tts").unwrap();
+        assert_eq!(f5.model_id, Some("f5-tts-fp16"));
+        assert_eq!(
+            python_worker_spec("chatterbox").unwrap().model_id,
+            Some("chatterbox-turbo")
+        );
+        assert_eq!(
+            python_worker_spec("qwen3").unwrap().model_id,
+            Some("qwen3-tts-0.6b")
+        );
+        let g2p = python_worker_spec("g2p").unwrap();
+        assert_eq!(g2p.venv_name, "g2p-venv");
+        assert_eq!(
+            g2p.packages,
+            vec!["misaki", "espeakng-loader", "phonemizer"]
+        );
+        assert_eq!(g2p.model_id, None);
+        assert!(python_worker_spec("nope").is_err());
     }
 
     #[tokio::test]

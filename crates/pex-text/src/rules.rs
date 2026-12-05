@@ -2,9 +2,14 @@ use pex_core::{
     chunking::apply_default_hygiene,
     config::{CodeBlockMode, HygieneConfig, PexConfig},
 };
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PronunciationRule {
@@ -55,6 +60,26 @@ impl RulesConfig {
         }
     }
 
+    /// Report pronunciation rules whose regex does not compile.
+    /// Literal rules are escaped before compiling, so they are not reported.
+    /// Invalid regexes are silently skipped by [`prepare_speech`], so callers
+    /// that can show warnings (CLI `rules list`/`rules test`) should surface these.
+    pub fn validate(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for rule in &self.pronunciations {
+            if !rule.is_regex {
+                continue;
+            }
+            if let Err(err) = RegexBuilder::new(&rule.pattern)
+                .case_insensitive(!rule.case_sensitive)
+                .build()
+            {
+                warnings.push(format!("invalid regex pattern {:?}: {err}", rule.pattern));
+            }
+        }
+        warnings
+    }
+
     pub fn path() -> PathBuf {
         PexConfig::config_dir().join("rules.toml")
     }
@@ -74,14 +99,28 @@ impl RulesConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> pex_core::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let raw =
             toml::to_string_pretty(self).map_err(|e| pex_core::PexError::Config(e.to_string()))?;
-        std::fs::write(path, raw)?;
-        Ok(())
+        write_atomic(path, raw.as_bytes())
     }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Write via a temp file in the same directory, then rename over `path`,
+/// so a crash mid-write cannot leave a truncated rules file behind.
+fn write_atomic(path: &Path, contents: &[u8]) -> pex_core::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{counter}", std::process::id()));
+    std::fs::write(&tmp, contents)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +129,51 @@ pub struct PreparedSpeech {
     pub model_id: Option<String>,
     pub voice: Option<String>,
     pub speed: Option<f32>,
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Build the regex for a literal pattern, anchoring with `\b` only where the
+/// pattern edge is a word character — `\bc\+\+\b` could never match "c++",
+/// but `\bc\+\+` can.
+fn literal_pattern(pattern: &str) -> String {
+    let mut built = String::new();
+    if pattern.chars().next().is_some_and(is_word_char) {
+        built.push_str(r"\b");
+    }
+    built.push_str(&regex::escape(pattern));
+    if pattern.chars().last().is_some_and(is_word_char) {
+        built.push_str(r"\b");
+    }
+    built
+}
+
+thread_local! {
+    static REGEX_CACHE: RefCell<HashMap<(String, bool), Option<Regex>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Compile (or reuse) a pronunciation regex. Invalid patterns cache as `None`
+/// and are skipped by callers; see [`RulesConfig::validate`].
+fn compiled_regex(pattern: &str, case_sensitive: bool) -> Option<Regex> {
+    REGEX_CACHE.with(|cache| {
+        let key = (pattern.to_owned(), case_sensitive);
+        if let Some(cached) = cache.borrow().get(&key) {
+            return cached.clone();
+        }
+        let compiled = RegexBuilder::new(pattern)
+            .case_insensitive(!case_sensitive)
+            .build()
+            .ok();
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, compiled.clone());
+        compiled
+    })
 }
 
 pub fn prepare_speech(
@@ -133,18 +217,25 @@ pub fn prepare_speech(
     }
     let mut cleaned_text = apply_default_hygiene(raw, &hygiene);
     for rule in &rules.pronunciations {
+        if rule.pattern.is_empty() {
+            continue;
+        }
         let pattern = if rule.is_regex {
             rule.pattern.clone()
         } else {
-            format!(r"\b{}\b", regex::escape(&rule.pattern))
+            literal_pattern(&rule.pattern)
         };
-        let compiled = RegexBuilder::new(&pattern)
-            .case_insensitive(!rule.case_sensitive)
-            .build();
-        if let Ok(regex) = compiled {
-            cleaned_text = regex
-                .replace_all(&cleaned_text, rule.replacement.as_str())
-                .into_owned();
+        if let Some(compiled) = compiled_regex(&pattern, rule.case_sensitive) {
+            cleaned_text = if rule.is_regex {
+                compiled
+                    .replace_all(&cleaned_text, rule.replacement.as_str())
+                    .into_owned()
+            } else {
+                // Literal rules: `$` in the replacement is text, not a capture reference.
+                compiled
+                    .replace_all(&cleaned_text, regex::NoExpand(rule.replacement.as_str()))
+                    .into_owned()
+            };
         }
     }
     PreparedSpeech {
@@ -180,6 +271,64 @@ mod tests {
         };
         let result = prepare_speech("API apis v2 V3", None, &HygieneConfig::default(), &rules);
         assert_eq!(result.cleaned_text, "A P I apis version 2 V3");
+    }
+
+    #[test]
+    fn literal_replacement_dollar_is_not_expanded_and_non_word_edges_match() {
+        let rules = RulesConfig {
+            pronunciations: vec![
+                PronunciationRule {
+                    pattern: "price".into(),
+                    replacement: "$5 each".into(),
+                    is_regex: false,
+                    case_sensitive: false,
+                },
+                PronunciationRule {
+                    pattern: "c++".into(),
+                    replacement: "C plus plus".into(),
+                    is_regex: false,
+                    case_sensitive: false,
+                },
+            ],
+            app_rules: vec![],
+        };
+        let result = prepare_speech(
+            "the price of c++ rises",
+            None,
+            &HygieneConfig::default(),
+            &rules,
+        );
+        assert_eq!(result.cleaned_text, "the $5 each of C plus plus rises");
+    }
+
+    #[test]
+    fn validate_reports_invalid_regex_but_not_literal_patterns() {
+        let rules = RulesConfig {
+            pronunciations: vec![
+                PronunciationRule {
+                    pattern: "(".into(),
+                    replacement: "x".into(),
+                    is_regex: true,
+                    case_sensitive: true,
+                },
+                PronunciationRule {
+                    pattern: "(".into(),
+                    replacement: "x".into(),
+                    is_regex: false,
+                    case_sensitive: true,
+                },
+                PronunciationRule {
+                    pattern: r"v\d+".into(),
+                    replacement: "x".into(),
+                    is_regex: true,
+                    case_sensitive: true,
+                },
+            ],
+            app_rules: vec![],
+        };
+        let warnings = rules.validate();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains('('), "{}", warnings[0]);
     }
 
     #[test]

@@ -9,6 +9,17 @@ use pex_core::{
 use tokio::net::UnixStream;
 use zbus::{Connection, fdo};
 
+/// Map a daemon `playback_state` string to an MPRIS `PlaybackStatus` value.
+fn map_playback_status(playback_state: &str) -> &'static str {
+    if playback_state.eq_ignore_ascii_case("playing") {
+        "Playing"
+    } else if playback_state.eq_ignore_ascii_case("paused") {
+        "Paused"
+    } else {
+        "Stopped"
+    }
+}
+
 struct Player {
     socket: std::path::PathBuf,
 }
@@ -72,6 +83,41 @@ impl Player {
     }
     async fn previous(&self) -> fdo::Result<()> {
         self.forward(DaemonRequest::PrevSentence).await
+    }
+
+    #[zbus(property)]
+    async fn playback_status(&self) -> &'static str {
+        // Any failure to reach or parse the daemon reports Stopped rather than erroring.
+        let response = async {
+            let mut stream = UnixStream::connect(&self.socket).await.ok()?;
+            write_json_frame(&mut stream, &DaemonRequest::Status)
+                .await
+                .ok()?;
+            let response: Option<DaemonResponse> = read_json_frame(&mut stream).await.ok()?;
+            response
+        }
+        .await;
+        match response {
+            Some(DaemonResponse::Status(status)) => map_playback_status(&status.playback_state),
+            _ => "Stopped",
+        }
+    }
+
+    #[zbus(property)]
+    fn can_play(&self) -> bool {
+        true
+    }
+    #[zbus(property)]
+    fn can_pause(&self) -> bool {
+        true
+    }
+    #[zbus(property)]
+    fn can_seek(&self) -> bool {
+        false
+    }
+    #[zbus(property)]
+    fn metadata(&self) -> std::collections::HashMap<String, zbus::zvariant::Value<'_>> {
+        std::collections::HashMap::new()
     }
 }
 
@@ -139,4 +185,18 @@ pub async fn serve_mpris_at(socket: impl AsRef<Path>) -> zbus::Result<()> {
     std::future::pending::<()>().await;
     #[allow(unreachable_code)]
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_status_maps_daemon_states() {
+        assert_eq!(map_playback_status("playing"), "Playing");
+        assert_eq!(map_playback_status("Playing"), "Playing");
+        assert_eq!(map_playback_status("paused"), "Paused");
+        assert_eq!(map_playback_status("idle"), "Stopped");
+        assert_eq!(map_playback_status("anything-else"), "Stopped");
+    }
 }
