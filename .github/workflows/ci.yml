@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libasound2-dev \
+            libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev \
+            libgl-dev libegl-dev \
+            libudev-dev zlib1g-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # TODO: add -D warnings once existing warnings are cleaned up.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libasound2-dev \
+            libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev \
+            libgl-dev libegl-dev \
+            libudev-dev zlib1g-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Hermetic HOME: tests must not read a developer's real ~/.config/pex.
+      - name: Test
+        env:
+          HOME: ${{ runner.temp }}/pex-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/pex-home/.config
+          XDG_DATA_HOME: ${{ runner.temp }}/pex-home/.local/share
+          XDG_CACHE_HOME: ${{ runner.temp }}/pex-home/.cache
+          XDG_STATE_HOME: ${{ runner.temp }}/pex-home/.local/state
+        run: |
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+          cargo test --workspace --no-fail-fast
+
+  python-worker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python worker tests
+        run: python3 -m unittest discover -s workers/pex-py-worker
