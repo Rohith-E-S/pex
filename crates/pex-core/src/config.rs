@@ -1,6 +1,8 @@
 use crate::{PexError, Result};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,12 +125,48 @@ impl PexConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
+        let raw = toml::to_string_pretty(self).map_err(|e| PexError::Config(e.to_string()))?;
+        atomic_write(path, &raw)
+    }
+}
+
+/// Write `contents` to `path` atomically: a unique temp file in the same
+/// directory (`create_new`, pid + counter suffix) renamed over the target,
+/// so a crash mid-write can never corrupt the existing file.
+pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
-        let raw = toml::to_string_pretty(self).map_err(|e| PexError::Config(e.to_string()))?;
-        std::fs::write(path, raw)?;
-        Ok(())
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pex-data".to_string());
+    loop {
+        let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = path.with_file_name(format!(".{file_name}.tmp-{pid}-{counter}"));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let result = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        let result = result.and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+        return Ok(());
     }
 }
 
@@ -191,5 +229,30 @@ mod tests {
     fn default_config_has_a_single_default_model() {
         let config = PexConfig::default();
         assert_eq!(config.default_model, "kokoro-82m-int8");
+    }
+
+    #[test]
+    fn save_to_replaces_atomically_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!("pex-atomic-test-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let mut config = PexConfig::default();
+        config.save_to(&path).unwrap();
+        config.default_model = "kokoro-82m-fp16".to_string();
+        config.save_to(&path).unwrap();
+        assert_eq!(
+            PexConfig::load_from(&path).unwrap().default_model,
+            "kokoro-82m-fp16"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

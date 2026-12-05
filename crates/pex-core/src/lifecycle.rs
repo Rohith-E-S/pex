@@ -2,9 +2,9 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,6 +59,12 @@ struct InnerState {
     leases: usize,
     idle_deadline: Option<Instant>,
     worker_pid: Option<u32>,
+    /// Bumped whenever the loaded model is torn down (`unload_immediately`,
+    /// idle unload, load failure). A lease carries the generation it was
+    /// acquired under and only decrements the count if it still matches,
+    /// so a stale lease dropped after a reload cannot decrement the new
+    /// lease's count.
+    generation: u64,
 }
 
 pub struct ModelLifecycleManager<B: ModelBackendLifecycle> {
@@ -70,6 +76,7 @@ pub struct ModelLifecycleManager<B: ModelBackendLifecycle> {
 
 pub struct SynthesisLease<B: ModelBackendLifecycle> {
     manager: Arc<ModelLifecycleManager<B>>,
+    generation: u64,
     released: bool,
 }
 
@@ -84,6 +91,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
                 leases: 0,
                 idle_deadline: None,
                 worker_pid: None,
+                generation: 0,
             })),
             notify: Arc::new(Notify::new()),
         });
@@ -91,11 +99,21 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
         mgr
     }
 
+    /// Lock the state with a `std` mutex. Every critical section here is
+    /// short and never held across an `.await`, which is what makes the
+    /// synchronous release in `SynthesisLease::drop` possible. Poison is
+    /// recovered rather than panicked on so that `Drop` can never panic.
+    fn lock_inner(&self) -> MutexGuard<'_, InnerState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn spawn_reaper(self_arc: Arc<Self>) {
         tokio::spawn(async move {
             loop {
                 let maybe_sleep = {
-                    let guard = self_arc.inner.lock().await;
+                    let guard = self_arc.lock_inner();
                     match (&guard.state, guard.idle_deadline) {
                         (ModelState::IdleCountdown, Some(deadline)) => {
                             let now = Instant::now();
@@ -132,13 +150,13 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
     pub async fn acquire_lease(self: &Arc<Self>, model_id: &str) -> Result<SynthesisLease<B>> {
         loop {
             enum Action {
-                Ready,
-                NeedLoad { unload_first: bool },
+                Ready { generation: u64 },
+                NeedLoad { unload_first: bool, generation: u64 },
                 Wait,
             }
 
             let action = {
-                let mut g = self.inner.lock().await;
+                let mut g = self.lock_inner();
                 match (&g.state, g.loaded_model.as_deref()) {
                     (ModelState::Loading | ModelState::Unloading, _) => Action::Wait,
                     (ModelState::Active { .. } | ModelState::IdleCountdown, Some(cur))
@@ -147,7 +165,9 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
                         g.leases += 1;
                         g.state = ModelState::Active { leases: g.leases };
                         g.idle_deadline = None;
-                        Action::Ready
+                        Action::Ready {
+                            generation: g.generation,
+                        }
                     }
                     (ModelState::Active { .. }, Some(_)) => {
                         // Different model currently active; wait for its synthesis burst to release.
@@ -156,13 +176,17 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
                     (ModelState::IdleCountdown, Some(_)) => {
                         g.state = ModelState::Loading;
                         g.idle_deadline = None;
-                        Action::NeedLoad { unload_first: true }
+                        Action::NeedLoad {
+                            unload_first: true,
+                            generation: g.generation,
+                        }
                     }
                     (ModelState::Unloaded, _) => {
                         g.state = ModelState::Loading;
                         g.idle_deadline = None;
                         Action::NeedLoad {
                             unload_first: false,
+                            generation: g.generation,
                         }
                     }
                     _ => Action::Wait,
@@ -170,23 +194,35 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
             };
 
             match action {
-                Action::Ready => {
+                Action::Ready { generation } => {
                     self.notify.notify_waiters();
                     return Ok(SynthesisLease {
                         manager: Arc::clone(self),
+                        generation,
                         released: false,
                     });
                 }
                 Action::Wait => {
                     self.notify.notified().await;
                 }
-                Action::NeedLoad { unload_first } => {
+                Action::NeedLoad {
+                    unload_first,
+                    generation,
+                } => {
                     if unload_first {
                         let _ = self.backend.unload_model().await;
                     }
                     match self.backend.load_model(model_id).await {
                         Ok(pid) => {
-                            let mut g = self.inner.lock().await;
+                            let mut g = self.lock_inner();
+                            if g.generation != generation || !matches!(g.state, ModelState::Loading)
+                            {
+                                // Superseded by an unload while loading; this
+                                // load's result must not resurrect the model.
+                                drop(g);
+                                let _ = self.backend.unload_model().await;
+                                continue;
+                            }
                             g.loaded_model = Some(model_id.to_string());
                             g.worker_pid = pid;
                             g.leases = 1;
@@ -195,16 +231,22 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
                             self.notify.notify_waiters();
                             return Ok(SynthesisLease {
                                 manager: Arc::clone(self),
+                                generation: g.generation,
                                 released: false,
                             });
                         }
                         Err(e) => {
-                            let mut g = self.inner.lock().await;
-                            g.loaded_model = None;
-                            g.worker_pid = None;
-                            g.leases = 0;
-                            g.state = ModelState::Unloaded;
-                            g.idle_deadline = None;
+                            let mut g = self.lock_inner();
+                            if g.generation == generation {
+                                // Invalidate any lease minted against the
+                                // failed load's generation.
+                                g.generation = g.generation.wrapping_add(1);
+                                g.loaded_model = None;
+                                g.worker_pid = None;
+                                g.leases = 0;
+                                g.state = ModelState::Unloaded;
+                                g.idle_deadline = None;
+                            }
                             self.notify.notify_waiters();
                             return Err(e);
                         }
@@ -214,12 +256,20 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
         }
     }
 
-    async fn release_lease(&self) {
-        let mut g = self.inner.lock().await;
+    /// Synchronously release one lease. A lease from a superseded generation
+    /// (the model was unloaded and possibly reloaded since it was minted)
+    /// is a no-op: it must not decrement the new generation's count or
+    /// start an idle countdown under active synthesis.
+    fn release_lease(&self, generation: u64) {
+        let mut g = self.lock_inner();
+        if generation != g.generation {
+            return;
+        }
         if g.leases > 0 {
             g.leases -= 1;
         }
-        if g.leases == 0 && g.loaded_model.is_some() {
+        if g.leases == 0 && g.loaded_model.is_some() && matches!(g.state, ModelState::Active { .. })
+        {
             g.state = ModelState::IdleCountdown;
             g.idle_deadline = Some(Instant::now() + self.idle_timeout);
             self.notify.notify_waiters();
@@ -230,13 +280,14 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
 
     async fn unload_if_idle(&self) -> Result<()> {
         let should_unload = {
-            let mut g = self.inner.lock().await;
+            let mut g = self.lock_inner();
             if matches!(g.state, ModelState::IdleCountdown)
                 && g.leases == 0
                 && g.idle_deadline
                     .map(|d| d <= Instant::now())
                     .unwrap_or(false)
             {
+                g.generation = g.generation.wrapping_add(1);
                 g.state = ModelState::Unloading;
                 true
             } else {
@@ -248,7 +299,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
         }
         let res = self.backend.unload_model().await;
         trim_linux_heap();
-        let mut g = self.inner.lock().await;
+        let mut g = self.lock_inner();
         g.loaded_model = None;
         g.worker_pid = None;
         g.idle_deadline = None;
@@ -271,7 +322,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
     /// Seconds left before the idle worker is offloaded. Read-only: polling a
     /// countdown must never extend the lease.
     pub async fn idle_remaining_secs(&self) -> Option<u64> {
-        let g = self.inner.lock().await;
+        let g = self.lock_inner();
         match (&g.state, g.idle_deadline) {
             (ModelState::IdleCountdown, Some(d)) => {
                 Some(d.saturating_duration_since(Instant::now()).as_secs())
@@ -282,17 +333,21 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
 
     async fn unload_immediately(&self) -> Result<()> {
         {
-            let mut g = self.inner.lock().await;
+            let mut g = self.lock_inner();
             if matches!(g.state, ModelState::Unloaded) {
                 return Ok(());
             }
+            // Bump up front: outstanding leases are stale from this moment,
+            // so a lease dropped while the backend unload is still running
+            // cannot touch the state either.
+            g.generation = g.generation.wrapping_add(1);
             g.leases = 0;
             g.state = ModelState::Unloading;
             g.idle_deadline = None;
         }
         let res = self.backend.unload_model().await;
         trim_linux_heap();
-        let mut g = self.inner.lock().await;
+        let mut g = self.lock_inner();
         g.loaded_model = None;
         g.worker_pid = None;
         g.state = ModelState::Unloaded;
@@ -303,7 +358,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
     /// Read-only status snapshot. This never touches `idle_deadline`, so status
     /// polling cannot keep an idle worker alive.
     pub async fn snapshot(&self) -> LifecycleSnapshot {
-        let g = self.inner.lock().await;
+        let g = self.lock_inner();
         let idle_remaining_secs = match (&g.state, g.idle_deadline) {
             (ModelState::IdleCountdown, Some(d)) => {
                 Some(d.saturating_duration_since(Instant::now()).as_secs())
@@ -325,12 +380,11 @@ impl<B: ModelBackendLifecycle> Drop for SynthesisLease<B> {
             return;
         }
         self.released = true;
-        let mgr = Arc::clone(&self.manager);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                mgr.release_lease().await;
-            });
-        }
+        // Synchronous release: spawning an async release here would lose it
+        // entirely when no runtime handle is current, and could land after
+        // a reload (the generation check in `release_lease` guards the
+        // latter, but releasing inline removes the race altogether).
+        self.manager.release_lease(self.generation);
     }
 }
 
@@ -465,5 +519,43 @@ mod tests {
         // Unloading an already-unloaded model is a no-op.
         mgr.unload_now().await.unwrap();
         assert_eq!(backend.unloads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_lease_drop_does_not_decrement_new_lease_after_unload_now() {
+        let backend = fake_backend();
+        let mgr = ModelLifecycleManager::new(Arc::clone(&backend), Duration::from_secs(60));
+
+        let stale = mgr.acquire_lease("kokoro-82m-int8").await.unwrap();
+        mgr.unload_now().await.unwrap();
+        assert_eq!(mgr.snapshot().await.state, ModelState::Unloaded);
+
+        // Reacquire: a new lease under a new generation.
+        let current = mgr.acquire_lease("kokoro-82m-int8").await.unwrap();
+        assert_eq!(mgr.snapshot().await.state, ModelState::Active { leases: 1 });
+
+        // Dropping the pre-unload lease must not decrement the new lease's
+        // count or start an idle countdown under active synthesis.
+        drop(stale);
+        let snap = mgr.snapshot().await;
+        assert_eq!(snap.state, ModelState::Active { leases: 1 });
+        assert_eq!(snap.loaded_model.as_deref(), Some("kokoro-82m-int8"));
+        assert_eq!(mgr.idle_remaining_secs().await, None);
+
+        // The current lease still releases normally.
+        drop(current);
+        assert_eq!(mgr.snapshot().await.state, ModelState::IdleCountdown);
+    }
+
+    #[tokio::test]
+    async fn lease_released_synchronously_without_a_runtime_handle() {
+        let backend = fake_backend();
+        let mgr = ModelLifecycleManager::new(Arc::clone(&backend), Duration::from_secs(60));
+        let lease = mgr.acquire_lease("kokoro-82m-int8").await.unwrap();
+
+        // Drop on a plain thread with no tokio runtime handle current: the
+        // release must still land (the old async-spawn release was lost here).
+        std::thread::spawn(move || drop(lease)).join().unwrap();
+        assert_eq!(mgr.snapshot().await.state, ModelState::IdleCountdown);
     }
 }
