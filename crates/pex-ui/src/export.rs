@@ -43,6 +43,9 @@ pub struct ExportJob {
     stderr_buf: Arc<Mutex<String>>,
     stderr_thread: Option<std::thread::JoinHandle<()>>,
     finished: bool,
+    /// The first terminal outcome, replayed by later `poll()` calls (the temp file
+    /// no longer exists after a successful rename, so it cannot be re-derived).
+    terminal: Option<ExportPoll>,
 }
 
 /// What an in-flight export looks like on the progress card.
@@ -56,7 +59,7 @@ pub struct ExportProgress {
 }
 
 /// One non-blocking look at a running export.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ExportPoll {
     Running(ExportProgress),
     Done(PathBuf),
@@ -119,6 +122,7 @@ impl ExportJob {
             stderr_buf,
             stderr_thread,
             finished: false,
+            terminal: None,
         }
     }
 
@@ -129,16 +133,18 @@ impl ExportJob {
 
     /// Check on the child without blocking. Called on every progress tick.
     pub fn poll(&mut self) -> ExportPoll {
-        match self.child.try_wait() {
+        if let Some(outcome) = &self.terminal {
+            return outcome.clone();
+        }
+        let outcome = match self.child.try_wait() {
             Ok(Some(status)) => {
                 self.finished = true;
                 self.join_stderr();
                 self.cleanup_input();
                 if !status.success() {
                     self.cleanup_temp_output();
-                    return ExportPoll::Failed(self.stderr());
-                }
-                if self.temp_output.is_file() {
+                    ExportPoll::Failed(self.stderr())
+                } else if self.temp_output.is_file() {
                     match std::fs::rename(&self.temp_output, &self.output) {
                         Ok(()) => ExportPoll::Done(self.output.clone()),
                         Err(error) => {
@@ -151,14 +157,16 @@ impl ExportJob {
                     ExportPoll::Failed("pex synth wrote no file".to_string())
                 }
             }
-            Ok(None) => ExportPoll::Running(self.progress()),
+            Ok(None) => return ExportPoll::Running(self.progress()),
             Err(error) => {
                 self.finished = true;
                 self.cleanup_input();
                 self.cleanup_temp_output();
                 ExportPoll::Failed(error.to_string())
             }
-        }
+        };
+        self.terminal = Some(outcome.clone());
+        outcome
     }
 
     /// Stop the export and delete everything it wrote: the whole child process group,
@@ -292,7 +300,11 @@ pub fn export_chapter(title: &str, text: &str, format: &str) -> Result<PathBuf, 
 /// the temp path the child writes to, and the final path it is renamed onto on success.
 /// The temp name keeps the final extension (the synthesizer picks its format from it)
 /// and carries a pid+nanos suffix so concurrent exports cannot collide.
-fn output_paths(title: &str, text: &str, format: &str) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+fn output_paths(
+    title: &str,
+    text: &str,
+    format: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

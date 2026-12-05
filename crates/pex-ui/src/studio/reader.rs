@@ -114,8 +114,7 @@ fn select_chunk(state: &mut StudioState, one_based: usize) {
     let mut store = match BookmarkStore::load_from(&path) {
         Ok(store) => store,
         Err(error) if path.exists() => {
-            state.message =
-                format!("Playing chunk {one_based} · bookmark not saved: {error}");
+            state.message = format!("Playing chunk {one_based} · bookmark not saved: {error}");
             return;
         }
         Err(_) => BookmarkStore::default(),
