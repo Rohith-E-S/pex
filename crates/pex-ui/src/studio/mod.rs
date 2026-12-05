@@ -388,7 +388,7 @@ mod tests {
     fn studio_voices_tab_highlights_exactly_one_builtin_row() {
         for (model, voice) in [
             ("kokoro-82m-fp32", "bf_emma"),
-            ("kokoro-82m-int8", "bf_emma"),
+            ("kokoro-82m-fp16", "af_heart"),
             ("kokoro-82m-int8", "af_heart"),
             ("piper-en-us-lessac", "default"),
             ("qwen3-tts-0.6b", "default"),
@@ -652,7 +652,7 @@ mod tests {
             .expect("voices-scroll has a layout")
             .0;
         let seventh = rt
-            .presented("curated-voice-kokoro-82m-fp16-am_adam")
+            .presented("curated-voice-kokoro-82m-fp32-am_michael")
             .expect("the 7th curated voice has a layout")
             .0;
         (card, scroll, seventh)

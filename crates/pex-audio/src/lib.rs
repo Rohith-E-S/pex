@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     fmt,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -47,11 +47,34 @@ pub struct ExportChapter {
     pub samples: Vec<f32>,
 }
 
+/// One chapter already synthesized and spilled to a temporary WAV file,
+/// so a multi-chapter export never holds more than one chapter in RAM.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpilledChapter {
+    pub title: String,
+    pub path: PathBuf,
+    pub sample_count: usize,
+}
+
 /// Build an ffmpeg FFMETADATA1 document, with chapter times in milliseconds.
 pub fn build_ffmetadata(
     title: Option<&str>,
     sample_rate: u32,
     chapters: &[ExportChapter],
+) -> String {
+    build_ffmetadata_counts(
+        title,
+        sample_rate,
+        chapters
+            .iter()
+            .map(|chapter| (chapter.title.as_str(), chapter.samples.len())),
+    )
+}
+
+fn build_ffmetadata_counts<'a>(
+    title: Option<&str>,
+    sample_rate: u32,
+    chapters: impl Iterator<Item = (&'a str, usize)>,
 ) -> String {
     let mut metadata = String::from(";FFMETADATA1\n");
     if let Some(title) = title {
@@ -62,16 +85,16 @@ pub fn build_ffmetadata(
 
     let sample_rate = u128::from(sample_rate.max(1));
     let mut samples_elapsed = 0u128;
-    for chapter in chapters {
+    for (chapter_title, sample_count) in chapters {
         let start_ms = samples_elapsed.saturating_mul(1000) / sample_rate;
-        samples_elapsed = samples_elapsed.saturating_add(chapter.samples.len() as u128);
+        samples_elapsed = samples_elapsed.saturating_add(sample_count as u128);
         let end_ms = samples_elapsed.saturating_mul(1000) / sample_rate;
         metadata.push_str("[CHAPTER]\nTIMEBASE=1/1000\nSTART=");
         metadata.push_str(&start_ms.to_string());
         metadata.push_str("\nEND=");
         metadata.push_str(&end_ms.to_string());
         metadata.push_str("\ntitle=");
-        metadata.push_str(&escape_ffmetadata(&chapter.title));
+        metadata.push_str(&escape_ffmetadata(chapter_title));
         metadata.push('\n');
     }
     metadata
@@ -102,11 +125,20 @@ pub fn export_chapters(
     let format = AudioExportFormat::from_path(path)?;
     match format {
         AudioExportFormat::Wav => {
-            let samples = chapters
-                .iter()
-                .flat_map(|chapter| chapter.samples.iter().copied())
-                .collect::<Vec<_>>();
-            write_wav(path, sample_rate, &samples)
+            let spec = wav_spec(sample_rate);
+            let mut writer =
+                hound::WavWriter::create(path, spec).map_err(|e| PexError::Audio(e.to_string()))?;
+            for chapter in chapters {
+                for sample in &chapter.samples {
+                    writer
+                        .write_sample(*sample)
+                        .map_err(|e| PexError::Audio(e.to_string()))?;
+                }
+            }
+            writer
+                .finalize()
+                .map_err(|e| PexError::Audio(e.to_string()))?;
+            Ok(())
         }
         AudioExportFormat::Mp3 => {
             let sample_rate_arg = sample_rate.to_string();
@@ -127,47 +159,234 @@ pub fn export_chapters(
                     "-q:a",
                     "2",
                 ],
-                chapters,
+                |stdin| write_chapters_to_ffmpeg(stdin, chapters),
             )
         }
-        AudioExportFormat::M4b => {
-            let metadata_path =
-                write_temp_metadata(&build_ffmetadata(book_title, sample_rate, chapters))?;
+        AudioExportFormat::M4b => run_ffmpeg_m4b(
+            path,
+            sample_rate,
+            build_ffmetadata(book_title, sample_rate, chapters),
+            |stdin| write_chapters_to_ffmpeg(stdin, chapters),
+        ),
+    }
+}
+
+/// Export chapters that were spilled to temporary WAV files, never holding
+/// more than one chunk of samples in RAM. Every spill must be a mono float
+/// WAV at `sample_rate` with exactly `sample_count` samples.
+pub fn export_spilled_chapters(
+    path: &Path,
+    sample_rate: u32,
+    chapters: &[SpilledChapter],
+    book_title: Option<&str>,
+) -> Result<()> {
+    validate_spilled_chapters(sample_rate, chapters)?;
+    let format = AudioExportFormat::from_path(path)?;
+    match format {
+        AudioExportFormat::Wav => {
+            let spec = wav_spec(sample_rate);
+            let mut writer =
+                hound::WavWriter::create(path, spec).map_err(|e| PexError::Audio(e.to_string()))?;
+            for chapter in chapters {
+                let mut reader = hound::WavReader::open(&chapter.path).map_err(|e| {
+                    PexError::Audio(format!(
+                        "failed to open spilled chapter '{}' ({}): {e}",
+                        chapter.title,
+                        chapter.path.display()
+                    ))
+                })?;
+                for sample in reader.samples::<f32>() {
+                    let sample = sample.map_err(|e| PexError::Audio(e.to_string()))?;
+                    writer
+                        .write_sample(sample)
+                        .map_err(|e| PexError::Audio(e.to_string()))?;
+                }
+            }
+            writer
+                .finalize()
+                .map_err(|e| PexError::Audio(e.to_string()))?;
+            Ok(())
+        }
+        AudioExportFormat::Mp3 => {
             let sample_rate_arg = sample_rate.to_string();
-            let metadata_path_arg = metadata_path.as_os_str();
-            let result = run_ffmpeg_os(
+            run_ffmpeg(
                 path,
                 &[
-                    "-y".into(),
-                    "-f".into(),
-                    "f32le".into(),
-                    "-ar".into(),
-                    sample_rate_arg.into(),
-                    "-ac".into(),
-                    "1".into(),
-                    "-i".into(),
-                    "pipe:0".into(),
-                    "-i".into(),
-                    metadata_path_arg.to_owned(),
-                    "-map_metadata".into(),
-                    "1".into(),
-                    "-codec:a".into(),
-                    "aac".into(),
-                    "-b:a".into(),
-                    "96k".into(),
-                    "-f".into(),
-                    "mp4".into(),
+                    "-y",
+                    "-f",
+                    "f32le",
+                    "-ar",
+                    &sample_rate_arg,
+                    "-ac",
+                    "1",
+                    "-i",
+                    "pipe:0",
+                    "-codec:a",
+                    "libmp3lame",
+                    "-q:a",
+                    "2",
                 ],
-                chapters,
-            );
-            let cleanup_result = std::fs::remove_file(&metadata_path).map_err(|error| {
-                PexError::Audio(format!(
-                    "failed to remove temporary ffmetadata file: {error}"
-                ))
-            });
-            result.and(cleanup_result)
+                |stdin| write_spilled_to_ffmpeg(stdin, chapters),
+            )
+        }
+        AudioExportFormat::M4b => run_ffmpeg_m4b(
+            path,
+            sample_rate,
+            build_ffmetadata_counts(
+                book_title,
+                sample_rate,
+                chapters
+                    .iter()
+                    .map(|chapter| (chapter.title.as_str(), chapter.sample_count)),
+            ),
+            |stdin| write_spilled_to_ffmpeg(stdin, chapters),
+        ),
+    }
+}
+
+fn wav_spec(sample_rate: u32) -> hound::WavSpec {
+    hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    }
+}
+
+fn validate_spilled_chapters(sample_rate: u32, chapters: &[SpilledChapter]) -> Result<()> {
+    for chapter in chapters {
+        let reader = hound::WavReader::open(&chapter.path).map_err(|e| {
+            PexError::Audio(format!(
+                "failed to open spilled chapter '{}' ({}): {e}",
+                chapter.title,
+                chapter.path.display()
+            ))
+        })?;
+        let spec = reader.spec();
+        if spec.sample_rate != sample_rate {
+            return Err(PexError::Audio(format!(
+                "spilled chapter '{}' sample rate {} does not match export sample rate {sample_rate} ({})",
+                chapter.title,
+                spec.sample_rate,
+                chapter.path.display()
+            )));
+        }
+        if spec.channels != 1 || spec.sample_format != hound::SampleFormat::Float {
+            return Err(PexError::Audio(format!(
+                "spilled chapter '{}' must be mono float WAV, got {} channel(s) {:?} ({})",
+                chapter.title,
+                spec.channels,
+                spec.sample_format,
+                chapter.path.display()
+            )));
+        }
+        let duration = reader.duration() as usize;
+        if duration != chapter.sample_count {
+            return Err(PexError::Audio(format!(
+                "spilled chapter '{}' has {duration} samples but {} were recorded ({})",
+                chapter.title,
+                chapter.sample_count,
+                chapter.path.display()
+            )));
         }
     }
+    Ok(())
+}
+
+fn write_chapters_to_ffmpeg(
+    stdin: &mut dyn Write,
+    chapters: &[ExportChapter],
+) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(FFMPEG_STDIN_CHUNK_SAMPLES * 4);
+    for chapter in chapters {
+        for chunk in chapter.samples.chunks(FFMPEG_STDIN_CHUNK_SAMPLES) {
+            bytes.clear();
+            for sample in chunk {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            stdin.write_all(&bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_spilled_to_ffmpeg(
+    stdin: &mut dyn Write,
+    chapters: &[SpilledChapter],
+) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(FFMPEG_STDIN_CHUNK_SAMPLES * 4);
+    let mut buffered = 0usize;
+    for chapter in chapters {
+        let mut reader = hound::WavReader::open(&chapter.path).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!(
+                    "failed to open spilled chapter '{}' ({}): {e}",
+                    chapter.title,
+                    chapter.path.display()
+                ),
+            )
+        })?;
+        for sample in reader.samples::<f32>() {
+            let sample = sample.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            bytes.extend_from_slice(&sample.to_le_bytes());
+            buffered += 1;
+            if buffered == FFMPEG_STDIN_CHUNK_SAMPLES {
+                stdin.write_all(&bytes)?;
+                bytes.clear();
+                buffered = 0;
+            }
+        }
+    }
+    if !bytes.is_empty() {
+        stdin.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
+fn run_ffmpeg_m4b<F>(
+    path: &Path,
+    sample_rate: u32,
+    metadata: String,
+    write_samples: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut dyn Write) -> std::io::Result<()> + Send,
+{
+    let metadata_path = write_temp_metadata(&metadata)?;
+    let sample_rate_arg = sample_rate.to_string();
+    let metadata_path_arg = metadata_path.as_os_str();
+    let result = run_ffmpeg_os(
+        path,
+        &[
+            "-y".into(),
+            "-f".into(),
+            "f32le".into(),
+            "-ar".into(),
+            sample_rate_arg.into(),
+            "-ac".into(),
+            "1".into(),
+            "-i".into(),
+            "pipe:0".into(),
+            "-i".into(),
+            metadata_path_arg.to_owned(),
+            "-map_metadata".into(),
+            "1".into(),
+            "-codec:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "96k".into(),
+            "-f".into(),
+            "mp4".into(),
+        ],
+        write_samples,
+    );
+    let cleanup_result = std::fs::remove_file(&metadata_path).map_err(|error| {
+        PexError::Audio(format!(
+            "failed to remove temporary ffmetadata file: {error}"
+        ))
+    });
+    result.and(cleanup_result)
 }
 
 fn write_temp_metadata(contents: &str) -> Result<PathBuf> {
@@ -198,12 +417,15 @@ fn write_temp_metadata(contents: &str) -> Result<PathBuf> {
     ))
 }
 
-fn run_ffmpeg(path: &Path, args: &[&str], chapters: &[ExportChapter]) -> Result<()> {
+fn run_ffmpeg<F>(path: &Path, args: &[&str], write_samples: F) -> Result<()>
+where
+    F: FnOnce(&mut dyn Write) -> std::io::Result<()> + Send,
+{
     let owned_args = args
         .iter()
         .map(|arg| std::ffi::OsString::from(*arg))
         .collect::<Vec<_>>();
-    run_ffmpeg_os(path, &owned_args, chapters)
+    run_ffmpeg_os(path, &owned_args, write_samples)
 }
 
 /// Number of samples encoded per stdin write on the ffmpeg writer thread.
@@ -211,11 +433,10 @@ const FFMPEG_STDIN_CHUNK_SAMPLES: usize = 8192;
 /// Bytes of trailing ffmpeg stderr retained for the failure message.
 const FFMPEG_STDERR_TAIL_BYTES: usize = 8192;
 
-fn run_ffmpeg_os(
-    path: &Path,
-    args: &[std::ffi::OsString],
-    chapters: &[ExportChapter],
-) -> Result<()> {
+fn run_ffmpeg_os<F>(path: &Path, args: &[std::ffi::OsString], write_samples: F) -> Result<()>
+where
+    F: FnOnce(&mut dyn Write) -> std::io::Result<()> + Send,
+{
     let mut child = Command::new("ffmpeg")
         .args(args)
         .arg(path)
@@ -238,19 +459,7 @@ fn run_ffmpeg_os(
     // taken for the writer thread and stderr for the reader thread first.
     std::thread::scope(|scope| {
         let writer_thread = child.stdin.take().map(|mut stdin| {
-            scope.spawn(move || -> std::io::Result<()> {
-                let mut bytes = Vec::with_capacity(FFMPEG_STDIN_CHUNK_SAMPLES * 4);
-                for chapter in chapters {
-                    for chunk in chapter.samples.chunks(FFMPEG_STDIN_CHUNK_SAMPLES) {
-                        bytes.clear();
-                        for sample in chunk {
-                            bytes.extend_from_slice(&sample.to_le_bytes());
-                        }
-                        stdin.write_all(&bytes)?;
-                    }
-                }
-                Ok(())
-            })
+            scope.spawn(move || -> std::io::Result<()> { write_samples(&mut stdin) })
         });
         let stderr_thread = child.stderr.take().map(|mut stderr| {
             scope.spawn(move || {
@@ -425,14 +634,20 @@ pub fn wsola_time_stretch(samples: &[f32], sample_rate: u32, speed: f32) -> Vec<
 }
 
 pub fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<()> {
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
-    };
+    let file = File::create(path).map_err(|e| PexError::Audio(e.to_string()))?;
+    write_wav_to(file, sample_rate, samples)
+}
+
+/// Write mono float WAV samples to an already-open writer (e.g. a
+/// `create_new` spill file), so callers never reopen a reserved path.
+pub fn write_wav_to<W: Write + std::io::Seek>(
+    writer: W,
+    sample_rate: u32,
+    samples: &[f32],
+) -> Result<()> {
+    let spec = wav_spec(sample_rate);
     let mut writer =
-        hound::WavWriter::create(path, spec).map_err(|e| PexError::Audio(e.to_string()))?;
+        hound::WavWriter::new(writer, spec).map_err(|e| PexError::Audio(e.to_string()))?;
     for sample in samples {
         writer
             .write_sample(*sample)
@@ -479,7 +694,8 @@ struct PlayerInner {
     state: Arc<Mutex<PlayerState>>,
     stream_tx: std::sync::mpsc::Sender<StreamCommand>,
     timer_generation: AtomicU64,
-    drop_after: Duration,
+    /// Idle drop timeout in milliseconds; updatable via `set_drop_after`.
+    drop_after_ms: AtomicU64,
     headless: bool,
 }
 
@@ -544,10 +760,22 @@ impl AudioPlayer {
                 state,
                 stream_tx,
                 timer_generation: AtomicU64::new(0),
-                drop_after: Duration::from_secs(audio_drop_secs),
+                drop_after_ms: AtomicU64::new(
+                    u64::try_from(Duration::from_secs(audio_drop_secs).as_millis())
+                        .unwrap_or(u64::MAX),
+                ),
                 headless,
             }),
         }
+    }
+
+    /// Update the idle drop timeout used by future `arm_drop_timer` calls
+    /// (hot reload). Timers already armed keep the timeout they read.
+    pub fn set_drop_after(&self, timeout: Duration) {
+        self.inner.drop_after_ms.store(
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     pub async fn enqueue_segments(
@@ -802,7 +1030,7 @@ impl AudioPlayer {
     }
     fn arm_drop_timer(&self) {
         let inner = Arc::clone(&self.inner);
-        let timeout = inner.drop_after;
+        let timeout = Duration::from_millis(inner.drop_after_ms.load(Ordering::Relaxed));
         let generation = inner.timer_generation.fetch_add(1, Ordering::Relaxed) + 1;
         tokio::spawn(async move {
             let mut inactive_since = None;
@@ -1070,7 +1298,9 @@ impl AudioPlayer {
                 })),
                 stream_tx: std::sync::mpsc::channel().0,
                 timer_generation: AtomicU64::new(0),
-                drop_after,
+                drop_after_ms: AtomicU64::new(
+                    u64::try_from(drop_after.as_millis()).unwrap_or(u64::MAX),
+                ),
                 headless,
             }),
         }
@@ -1167,6 +1397,83 @@ mod tests {
             export_chapters(&path, 16_000, &export_chapters_fixture(), Some("Test book"))
                 .unwrap_or_else(|error| panic!("{extension} export failed: {error}"));
             assert!(std::fs::metadata(&path).unwrap().len() > 0);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn exports_spilled_chapters_to_wav_mp3_and_m4b() {
+        // Build two small spill WAVs, then export from the spills alone.
+        let spill_paths: Vec<PathBuf> = [("Opening", 0.1f32), ("Second", -0.1f32)]
+            .iter()
+            .map(|(title, value)| {
+                let path = export_path("wav");
+                write_wav(&path, 16_000, &vec![*value; 800]).unwrap();
+                let _ = title;
+                path
+            })
+            .collect();
+        let spills: Vec<SpilledChapter> = spill_paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| SpilledChapter {
+                title: ["Opening", "Second"][index].to_string(),
+                path: path.clone(),
+                sample_count: 800,
+            })
+            .collect();
+
+        // WAV: concatenated duration and sample rate survive the spill hop.
+        let wav_path = export_path("wav");
+        export_spilled_chapters(&wav_path, 16_000, &spills, Some("Book")).unwrap();
+        let mut reader = hound::WavReader::open(&wav_path).unwrap();
+        assert_eq!(reader.duration(), 1600);
+        assert_eq!(reader.spec().sample_rate, 16_000);
+        let samples: Vec<f32> = reader
+            .samples::<f32>()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(samples[..800].iter().all(|s| (*s - 0.1).abs() < 1e-6));
+        assert!(samples[800..].iter().all(|s| (*s + 0.1).abs() < 1e-6));
+        std::fs::remove_file(&wav_path).unwrap();
+
+        let ffmpeg_available = Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+        if ffmpeg_available {
+            for extension in ["mp3", "m4b"] {
+                let path = export_path(extension);
+                export_spilled_chapters(&path, 16_000, &spills, Some("Test book"))
+                    .unwrap_or_else(|error| panic!("{extension} spill export failed: {error}"));
+                assert!(std::fs::metadata(&path).unwrap().len() > 0);
+                if extension == "m4b" {
+                    // Chapter metadata (times from recorded sample counts):
+                    // 800 samples @16kHz = chapters at 0-50ms and 50-100ms.
+                    let metadata = build_ffmetadata_counts(
+                        Some("Test book"),
+                        16_000,
+                        spills.iter().map(|c| (c.title.as_str(), c.sample_count)),
+                    );
+                    assert!(metadata.contains("START=0\nEND=50"), "{metadata}");
+                    assert!(metadata.contains("START=50\nEND=100"), "{metadata}");
+                }
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+
+        // A spill recorded at a different rate is a clear error, not a
+        // silent reinterpretation at the export rate.
+        let wrong_rate_err =
+            export_spilled_chapters(&export_path("wav"), 24_000, &spills, None).unwrap_err();
+        assert!(
+            wrong_rate_err.to_string().contains("sample rate"),
+            "{wrong_rate_err}"
+        );
+
+        for path in spill_paths {
             std::fs::remove_file(path).unwrap();
         }
     }

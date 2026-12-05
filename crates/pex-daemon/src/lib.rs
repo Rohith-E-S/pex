@@ -3,12 +3,16 @@ pub mod http;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use pex_audio::{
-    AudioPlayer, AudioSegment, AudioSnapshot, ExportChapter, PlaybackState, export_chapters,
+    AudioPlayer, AudioSegment, AudioSnapshot, PlaybackState, SpilledChapter,
+    export_spilled_chapters, write_wav_to,
 };
 use pex_core::{
     PexError, Result,
@@ -46,6 +50,72 @@ const WORKER_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const WORKER_SYNTH_TIMEOUT: Duration = Duration::from_secs(600);
 /// Max segments allowed to queue ahead of playback before synthesis pauses.
 const MAX_QUEUED_AHEAD: usize = 16;
+
+/// Fall back to the model's first curated voice when `voice` is not one of
+/// the voices the chosen spec ships. Cloned profiles always pass through,
+/// as do unknown models and specs without a curated voice list.
+fn fallback_unsupported_voice(model_id: &str, voice: String, has_cloned_profile: bool) -> String {
+    if has_cloned_profile {
+        return voice;
+    }
+    if let Some(spec) = find_model(model_id)
+        && !spec.voices.is_empty()
+        && !spec.voices.iter().any(|candidate| candidate == &voice)
+    {
+        let fallback = spec.voices[0].clone();
+        tracing::warn!(
+            model_id,
+            requested_voice = %voice,
+            fallback_voice = %fallback,
+            "voice is not available for model; falling back to first curated voice"
+        );
+        return fallback;
+    }
+    voice
+}
+
+fn resolve_supported_voice(model_id: &str, voice: String) -> String {
+    let has_cloned_profile = VoiceStore::load_or_default()
+        .ok()
+        .and_then(|store| store.get(&voice).cloned())
+        .is_some();
+    fallback_unsupported_voice(model_id, voice, has_cloned_profile)
+}
+
+static SPILL_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Write one chapter's samples to a uniquely-named spill WAV in the temp
+/// dir (`create_new`, 0600 on Unix). The partial file is removed on error.
+fn create_spill_wav(sample_rate: u32, samples: &[f32]) -> Result<PathBuf> {
+    for _ in 0..100 {
+        let id = SPILL_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("pex-chapter-{}-{id}.wav", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => {
+                return match write_wav_to(file, sample_rate, samples) {
+                    Ok(()) => Ok(path),
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&path);
+                        Err(error)
+                    }
+                };
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(PexError::Audio(
+        "could not create a unique chapter spill file".into(),
+    ))
+}
 
 /// Clamp a requested speed to 0.5..=3.0; non-finite speeds fall back.
 fn clamp_speed(speed: f32, fallback: f32) -> f32 {
@@ -85,7 +155,8 @@ async fn poison_worker(worker: &mut Option<WorkerHandle>) {
 
 /// Owns the native worker process and its length-prefixed protocol streams.
 pub struct WorkerProcessBackend {
-    config: PexConfig,
+    /// Config snapshot used at model-load time; replaced on hot reload.
+    config: Mutex<PexConfig>,
     hardware: HardwareProfile,
     test_synth: bool,
     worker: Mutex<Option<WorkerHandle>>,
@@ -94,11 +165,19 @@ pub struct WorkerProcessBackend {
 impl WorkerProcessBackend {
     fn new(config: PexConfig, hardware: HardwareProfile, test_synth: bool) -> Self {
         Self {
-            config,
+            config: Mutex::new(config),
             hardware,
             test_synth,
             worker: Mutex::new(None),
         }
+    }
+
+    async fn set_config(&self, config: PexConfig) {
+        *self.config.lock().await = config;
+    }
+
+    async fn config_snapshot(&self) -> PexConfig {
+        self.config.lock().await.clone()
     }
 
     fn worker_path() -> PathBuf {
@@ -299,6 +378,7 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
         model_id: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<u32>>> + Send + 'a>> {
         Box::pin(async move {
+            let config = self.config_snapshot().await;
             let spec =
                 find_model(model_id).ok_or_else(|| PexError::UnknownModel(model_id.into()))?;
             let synthetic =
@@ -310,7 +390,7 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
                 match detected.check_model_fit(
                     spec.estimated_ram_mb,
                     spec.estimated_vram_mb,
-                    self.config.unified_memory_floor_mb,
+                    config.unified_memory_floor_mb,
                 ) {
                     LoadFitDecision::InsufficientMemory {
                         needed_mb,
@@ -374,7 +454,7 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
                     use_gpu,
                     threads: self
                         .hardware
-                        .recommended_cpu_threads(self.config.max_cpu_threads),
+                        .recommended_cpu_threads(config.max_cpu_threads),
                 },
             )
             .await
@@ -665,6 +745,21 @@ impl PexDaemon {
         }
     }
 
+    /// Reload the effective config and push the runtime-tunable values into
+    /// the lifecycle manager, audio player, and worker backend so edits to
+    /// `config.toml` take effect without a daemon restart. In test-synth
+    /// mode this keeps the startup config (see `effective_config`) and only
+    /// re-applies those same values.
+    async fn refresh_runtime_config(&self) -> PexConfig {
+        let config = self.effective_config();
+        self.lifecycle
+            .set_idle_timeout(Duration::from_secs(config.idle_unload_secs));
+        self.audio
+            .set_drop_after(Duration::from_secs(config.audio_drop_secs));
+        self.worker.set_config(config.clone()).await;
+        config
+    }
+
     async fn choose_model(&self, config: &PexConfig, explicit: Option<String>) -> String {
         if let Some(id) = explicit {
             return id;
@@ -694,13 +789,13 @@ impl PexDaemon {
         speed: Option<f32>,
         app_id: Option<String>,
     ) -> Result<()> {
+        let config = self.refresh_runtime_config().await;
         self.cancel_speech().await;
         {
             let mut tracker = self.phase.lock().await;
             tracker.reset();
             tracker.explicit = Some(DaemonPhase::Capturing);
         }
-        let config = self.effective_config();
         let rules = RulesConfig::load_or_default().unwrap_or_default();
         let prepared = prepare_speech(&text, app_id.as_deref(), &config.hygiene, &rules);
         let base_model = self
@@ -727,7 +822,7 @@ impl PexDaemon {
         }
         let cleaned = hook.text;
         let model_id = hook.model_id.unwrap_or(base_model);
-        let voice = hook.voice.unwrap_or(base_voice);
+        let voice = resolve_supported_voice(&model_id, hook.voice.unwrap_or(base_voice));
         let speed = clamp_speed(hook.speed.unwrap_or(base_speed), active_speed);
         let synthetic =
             self.worker.test_synth || std::env::var("PEX_WORKER_TEST_SYNTH").as_deref() == Ok("1");
@@ -1076,15 +1171,18 @@ impl PexDaemon {
         voice: Option<String>,
         speed: Option<f32>,
     ) -> Result<(u32, Vec<f32>)> {
-        let config = self.effective_config();
+        let config = self.refresh_runtime_config().await;
         let rules = RulesConfig::load_or_default().unwrap_or_default();
         let prepared = prepare_speech(text, None, &config.hygiene, &rules);
         let chosen_model = self
             .choose_model(&config, model_id.or(prepared.model_id))
             .await;
-        let chosen_voice = voice
-            .or(prepared.voice)
-            .unwrap_or_else(|| config.default_voice.clone());
+        let chosen_voice = resolve_supported_voice(
+            &chosen_model,
+            voice
+                .or(prepared.voice)
+                .unwrap_or_else(|| config.default_voice.clone()),
+        );
         let raw_speed = speed.or(prepared.speed).unwrap_or(config.default_speed);
         let chosen_speed = clamp_speed(raw_speed, config.default_speed);
         let plan = plan_chunks_and_bursts(
@@ -1117,19 +1215,56 @@ impl PexDaemon {
         speed: Option<f32>,
         out_path: &Path,
     ) -> Result<()> {
-        let mut export_list = Vec::with_capacity(chapters.len());
-        let mut sample_rate = 24_000;
+        // Synthesize one chapter at a time, spilling each to a temp WAV so
+        // the whole book's samples are never resident at once. Spills are
+        // removed on every path below.
+        let mut spills: Vec<SpilledChapter> = Vec::with_capacity(chapters.len());
+        let mut sample_rate: Option<u32> = None;
+        let mut result: Result<()> = Ok(());
         for chapter in chapters {
-            let (rate, ch_samples) = self
+            let (rate, samples) = match self
                 .synthesize_buffer(&chapter.text, model_id.clone(), voice.clone(), speed)
-                .await?;
-            sample_rate = rate;
-            export_list.push(ExportChapter {
-                title: chapter.title.clone(),
-                samples: ch_samples,
-            });
+                .await
+            {
+                Ok(audio) => audio,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            if let Some(expected) = sample_rate.filter(|expected| *expected != rate) {
+                result = Err(PexError::Audio(format!(
+                    "chapter '{}' synthesized at {rate} Hz but earlier chapters used {expected} Hz; all chapters must share a sample rate",
+                    chapter.title
+                )));
+                break;
+            }
+            sample_rate = Some(rate);
+            let sample_count = samples.len();
+            match create_spill_wav(rate, &samples) {
+                Ok(path) => spills.push(SpilledChapter {
+                    title: chapter.title.clone(),
+                    path,
+                    sample_count,
+                }),
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
         }
-        export_chapters(out_path, sample_rate, &export_list, book_title)
+        if result.is_ok() {
+            result = export_spilled_chapters(
+                out_path,
+                sample_rate.unwrap_or(24_000),
+                &spills,
+                book_title,
+            );
+        }
+        for spill in &spills {
+            let _ = std::fs::remove_file(&spill.path);
+        }
+        result
     }
 
     pub async fn serve_unix_socket(self: Arc<Self>, socket_path: &Path) -> Result<()> {
@@ -1409,6 +1544,87 @@ mod tests {
         assert_eq!(clamp_speed(f32::NAN, 1.5), 1.5);
         assert_eq!(clamp_speed(f32::INFINITY, 0.25), 0.5);
         assert_eq!(clamp_speed(f32::NEG_INFINITY, f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn unsupported_voice_falls_back_unless_cloned() {
+        // kokoro-82m-int8 ships only af_heart after the catalog trim.
+        assert_eq!(
+            fallback_unsupported_voice("kokoro-82m-int8", "bf_emma".into(), false),
+            "af_heart"
+        );
+        assert_eq!(
+            fallback_unsupported_voice("kokoro-82m-int8", "af_heart".into(), false),
+            "af_heart"
+        );
+        // A cloned profile always passes through, even off-catalog.
+        assert_eq!(
+            fallback_unsupported_voice("kokoro-82m-int8", "my-clone".into(), true),
+            "my-clone"
+        );
+        // Unknown models are left alone (the unknown-model error follows).
+        assert_eq!(
+            fallback_unsupported_voice("no-such-model", "bf_emma".into(), false),
+            "bf_emma"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_runtime_config_pushes_values_into_runtime() {
+        let daemon = daemon();
+        let mut updated = PexConfig::default();
+        updated.idle_unload_secs = 7;
+        updated.audio_drop_secs = 9;
+        updated.max_cpu_threads = Some(3);
+        daemon.worker.set_config(updated.clone()).await;
+        // Test-synth mode keeps the startup config, so refresh re-applies
+        // the daemon's own config rather than `updated`.
+        let config = daemon.refresh_runtime_config().await;
+        assert_eq!(config.idle_unload_secs, 60);
+        assert_eq!(
+            daemon.lifecycle.idle_timeout(),
+            Duration::from_secs(config.idle_unload_secs)
+        );
+        assert_eq!(daemon.worker.config_snapshot().await.idle_unload_secs, 60);
+    }
+
+    #[tokio::test]
+    async fn synthesize_chapters_writes_spilled_export_to_wav() {
+        let daemon = daemon();
+        let out_path = std::env::temp_dir().join(format!(
+            "pex-daemon-chapters-{}-{}.wav",
+            std::process::id(),
+            SPILL_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let chapters = vec![
+            Chapter {
+                title: "Opening".into(),
+                text: "A first chapter for the spill export test.".into(),
+            },
+            Chapter {
+                title: "Second".into(),
+                text: "A second chapter for the spill export test.".into(),
+            },
+        ];
+        daemon
+            .synthesize_chapters(
+                &chapters,
+                Some("Test book"),
+                Some("kokoro-82m-int8".into()),
+                None,
+                Some(1.0),
+                &out_path,
+            )
+            .await
+            .unwrap();
+        let bytes = std::fs::read(&out_path).unwrap();
+        assert!(bytes.starts_with(b"RIFF"), "expected WAV output");
+        assert!(
+            bytes.len() > 44,
+            "expected audio frames, got {} bytes",
+            bytes.len()
+        );
+        std::fs::remove_file(out_path).unwrap();
     }
 
     #[test]

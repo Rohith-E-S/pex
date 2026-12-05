@@ -2,6 +2,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -53,6 +54,10 @@ pub trait ModelBackendLifecycle: Send + Sync + 'static {
     fn unload_model<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 }
 
+fn duration_to_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 struct InnerState {
     loaded_model: Option<String>,
     state: ModelState,
@@ -69,7 +74,9 @@ struct InnerState {
 
 pub struct ModelLifecycleManager<B: ModelBackendLifecycle> {
     backend: Arc<B>,
-    idle_timeout: Duration,
+    /// Idle timeout in milliseconds; updatable at runtime via
+    /// `set_idle_timeout` (milliseconds preserve sub-second test timeouts).
+    idle_timeout_ms: AtomicU64,
     inner: Arc<Mutex<InnerState>>,
     notify: Arc<Notify>,
 }
@@ -84,7 +91,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
     pub fn new(backend: Arc<B>, idle_timeout: Duration) -> Arc<Self> {
         let mgr = Arc::new(Self {
             backend,
-            idle_timeout,
+            idle_timeout_ms: AtomicU64::new(duration_to_millis(idle_timeout)),
             inner: Arc::new(Mutex::new(InnerState {
                 loaded_model: None,
                 state: ModelState::Unloaded,
@@ -97,6 +104,18 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
         });
         Self::spawn_reaper(Arc::clone(&mgr));
         mgr
+    }
+
+    /// Current idle timeout applied to the next lease release.
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.idle_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// Update the idle timeout for future lease releases (hot reload).
+    /// An already-running idle countdown keeps its existing deadline.
+    pub fn set_idle_timeout(&self, timeout: Duration) {
+        self.idle_timeout_ms
+            .store(duration_to_millis(timeout), Ordering::Relaxed);
     }
 
     /// Lock the state with a `std` mutex. Every critical section here is
@@ -291,7 +310,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
         if g.leases == 0 && g.loaded_model.is_some() && matches!(g.state, ModelState::Active { .. })
         {
             g.state = ModelState::IdleCountdown;
-            g.idle_deadline = Some(Instant::now() + self.idle_timeout);
+            g.idle_deadline = Some(Instant::now() + self.idle_timeout());
             self.notify.notify_waiters();
         } else if g.leases > 0 {
             g.state = ModelState::Active { leases: g.leases };
@@ -517,6 +536,21 @@ mod tests {
         let later = mgr.snapshot().await;
         assert_eq!(later.unload_in_secs(), Some(0));
         assert_eq!(backend.unloads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn set_idle_timeout_applies_to_next_release() {
+        let backend = fake_backend();
+        // Start with a long timeout, then hot-shrink it before release.
+        let mgr = ModelLifecycleManager::new(Arc::clone(&backend), Duration::from_secs(60));
+        assert_eq!(mgr.idle_timeout(), Duration::from_secs(60));
+        mgr.set_idle_timeout(Duration::from_millis(60));
+        assert_eq!(mgr.idle_timeout(), Duration::from_millis(60));
+        let lease = mgr.acquire_lease("kokoro-82m-int8").await.unwrap();
+        drop(lease);
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert_eq!(mgr.snapshot().await.state, ModelState::Unloaded);
+        assert_eq!(backend.unloads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
