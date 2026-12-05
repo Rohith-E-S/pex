@@ -1,8 +1,8 @@
 //! Pex Studio window: document reader, speech rules, voices, and model setup.
 
-use std::sync::mpsc::Sender;
+use std::sync::{OnceLock, mpsc::Sender};
 
-use pex_core::catalog::curated_catalog;
+use pex_core::catalog::{ModelSpec, curated_catalog};
 use pex_core::config::PexConfig;
 use pex_core::ipc::{DaemonRequest, DaemonStatus};
 use pex_core::voices::{VoiceProfile, VoiceStore};
@@ -24,6 +24,13 @@ mod voices;
 mod widgets;
 
 pub use jobs::StudioJob;
+
+/// Process-wide cache of the curated model catalog so Studio views and actions never
+/// re-allocate dozens of `ModelSpec` strings per rebuild.
+pub(super) fn cached_catalog() -> &'static [ModelSpec] {
+    static CATALOG: OnceLock<Vec<ModelSpec>> = OnceLock::new();
+    CATALOG.get_or_init(curated_catalog)
+}
 
 #[derive(Clone)]
 pub struct StudioState {

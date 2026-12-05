@@ -3,19 +3,19 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
+use crate::theme::{hex, stitch_theme};
 use pex_core::config::PexConfig;
 use pex_core::ipc::{DaemonPhase, DaemonRequest, DaemonStatus};
-use rune::{AppSpec, Cx, El, Key, KeyEvent, TextStyle, Tx, col, el, row, text};
-
-use crate::theme::{hex, stitch_theme};
+use rune::{
+    AppSpec, Curve, Cx, Easing, El, Key, KeyEvent, LoopSpec, Spring, TextStyle, Tx, col, el, row,
+    text,
+};
 
 pub mod run;
 
 pub const MINI_SIZE: (f32, f32) = (560.0, 126.0);
 /// Characters kept in the one-line captured-text preview.
 pub const PREVIEW_CHARS: usize = 60;
-/// Segments in the lightweight phase progress bar.
-const BAR_SEGMENTS: usize = 22;
 
 #[derive(Clone)]
 pub struct UiState {
@@ -24,8 +24,6 @@ pub struct UiState {
     pub error: Option<String>,
     /// Full text of the last capture/spoken request, kept for the Studio handoff.
     pub last_text: Option<String>,
-    /// Advances on every status poll so the indeterminate bar visibly moves.
-    pub spinner: usize,
     pub action_tx: Option<Sender<DaemonRequest>>,
     pub read_sel_tx: Option<Sender<()>>,
     pub quit_tx: Option<Sender<()>>,
@@ -44,7 +42,6 @@ impl Default for UiState {
             loading_model: None,
             error: None,
             last_text: None,
-            spinner: 0,
             action_tx: None,
             read_sel_tx: None,
             quit_tx: None,
@@ -82,20 +79,23 @@ pub(crate) fn truncate_preview(text: &str) -> String {
     cut
 }
 
-/// What the mini-player currently reads as: the last capture/spoken text, else the daemon's
-/// preview of what it is speaking.
-pub(crate) fn active_text(s: &UiState) -> Option<String> {
+/// Borrowed [`active_text`], so the view can render the preview without cloning it.
+pub(crate) fn active_text_ref(s: &UiState) -> Option<&str> {
     s.last_text
-        .as_ref()
+        .as_deref()
         .filter(|t| !t.trim().is_empty())
-        .cloned()
         .or_else(|| {
             s.status
                 .preview_text
-                .as_ref()
+                .as_deref()
                 .filter(|t| !t.trim().is_empty())
-                .cloned()
         })
+}
+
+/// What the mini-player currently reads as: the last capture/spoken text, else the daemon's
+/// preview of what it is speaking.
+pub(crate) fn active_text(s: &UiState) -> Option<String> {
+    active_text_ref(s).map(str::to_owned)
 }
 
 /// Phase label plus a determinate fraction where one exists (`None` means indeterminate).
@@ -157,7 +157,7 @@ fn chunk_fraction(s: &UiState) -> Option<f32> {
     Some((done as f32 / total as f32).clamp(0.0, 1.0))
 }
 
-fn state_label(s: &UiState) -> String {
+fn state_label(s: &UiState, phase_label: &str) -> String {
     if s.error.is_some()
         || s.loading_model.is_some()
         || s.status.model_state == "loading"
@@ -166,7 +166,7 @@ fn state_label(s: &UiState) -> String {
             DaemonPhase::Capturing | DaemonPhase::LoadingModel | DaemonPhase::Error(_)
         )
     {
-        return phase_progress(s).label;
+        return phase_label.to_string();
     }
     let model = s.status.loaded_model.as_deref().unwrap_or("model");
     if s.status.playback_state.eq_ignore_ascii_case("playing") {
@@ -198,23 +198,50 @@ fn chapter_label(s: &UiState) -> String {
     }
 }
 
-/// Segmented bar: filled up to `fraction`, or a moving window while `fraction` is unknown.
-fn progress_bar(fraction: Option<f32>, tick: usize) -> El {
-    let head = tick % BAR_SEGMENTS;
-    let mut bar = row().key("progress-bar").w_full().h(3.0).gap(3.0);
-    for i in 0..BAR_SEGMENTS {
-        let active = match fraction {
-            Some(f) => i < ((f * BAR_SEGMENTS as f32).ceil() as usize).max(1),
-            None => (i + BAR_SEGMENTS - head) % BAR_SEGMENTS < 5,
-        };
-        bar = bar.child(
-            el().h(3.0)
-                .grow(1.0)
-                .radius(2.0)
-                .fill(hex(0xffffff, if active { 0.88 } else { 0.14 })),
+/// Whether the daemon is visibly working, so an unknown fraction needs a moving pill.
+fn phase_animating(s: &UiState) -> bool {
+    s.loading_model.is_some()
+        || s.status.model_state == "loading"
+        || matches!(
+            s.status.phase,
+            DaemonPhase::Capturing | DaemonPhase::LoadingModel | DaemonPhase::Synthesizing
+        )
+}
+
+/// Smooth bar: a determinate fill glides to `fraction`, or a sliding pill marks unknown progress.
+/// Laid out and animated by the renderer's display clock, so it costs no poll-driven frames.
+fn progress_bar(fraction: Option<f32>, animating: bool) -> El {
+    let track = row()
+        .key("progress-bar")
+        .w_full()
+        .h(3.0)
+        .radius(9999.0)
+        .clip_rounded(9999.0)
+        .fill(hex(0xffffff, 0.14));
+    if let Some(f) = fraction {
+        return track.child(
+            el().key("progress-fill")
+                .w_frac(f.clamp(0.0, 1.0))
+                .h_full()
+                .radius(9999.0)
+                .fill(hex(0xffffff, 0.88))
+                .frame_motion(Curve::tween(0.24, Easing::EASE_OUT)),
         );
     }
-    bar
+    if animating {
+        return track.child(
+            el().key("progress-indeterminate")
+                .w_frac(0.28)
+                .h_full()
+                .radius(9999.0)
+                .fill(hex(0xffffff, 0.88))
+                .looping(
+                    LoopSpec::slide(1.35, [-1.0, 0.0], [3.6, 0.0]).easing(Easing::EASE_IN_OUT),
+                ),
+        );
+    }
+    // Idle, paused or errored with nothing queued: leave the track calm.
+    track
 }
 
 fn chip(
@@ -243,6 +270,7 @@ fn chip(
         .role("button")
         .label(aria)
         .hit()
+        .motion(Spring::SNAPPY)
         .px(11.0)
         .py(5.0)
         .radius(radius)
@@ -262,10 +290,13 @@ fn chip_button(
 }
 
 fn launch_studio(s: &mut UiState, _: &mut Tx) {
-    let result = spawn_studio(&s.socket);
-    if let Err(err) = result {
-        s.error = Some(format!("Could not open Studio: {err}"));
-    }
+    // Process spawn blocks on I/O; keep it off the UI thread so a slow fork can't drop a frame.
+    let socket = s.socket.clone();
+    std::thread::spawn(move || {
+        if let Err(err) = spawn_studio(&socket) {
+            eprintln!("pex mini-player: could not open Studio: {err}");
+        }
+    });
 }
 
 /// Write the Studio handoff payload (full text plus the active chunk) beside the config.
@@ -303,16 +334,21 @@ fn spawn_studio(socket: &Path) -> Result<(), String> {
 }
 
 /// Hand the active text to Studio before opening it, so Studio can pick it up on boot.
+///
+/// The handoff write and process spawn both hit the filesystem, so they run off the UI thread.
 fn open_in_studio(s: &mut UiState, _: &mut Tx) {
     let text = active_text(s).unwrap_or_default();
-    let path = handoff_path();
-    if let Err(err) = write_handoff(&path, &text, s.status.current_chunk) {
-        s.error = Some(format!("Could not write Studio handoff: {err}"));
-        return;
-    }
-    if let Err(err) = spawn_studio(&s.socket) {
-        s.error = Some(format!("Could not open Studio: {err}"));
-    }
+    let chunk_index = s.status.current_chunk;
+    let socket = s.socket.clone();
+    std::thread::spawn(move || {
+        if let Err(err) = write_handoff(&handoff_path(), &text, chunk_index) {
+            eprintln!("pex mini-player: could not write Studio handoff: {err}");
+            return;
+        }
+        if let Err(err) = spawn_studio(&socket) {
+            eprintln!("pex mini-player: could not open Studio: {err}");
+        }
+    });
 }
 
 fn toggle_playback(s: &UiState) {
@@ -377,9 +413,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
     let st = stitch_theme();
     let phase = phase_progress(s);
-    let preview = active_text(s)
-        .map(|t| truncate_preview(&t))
-        .unwrap_or_default();
+    let preview = active_text_ref(s).map(truncate_preview).unwrap_or_default();
     let play_label = if s.status.playback_state.eq_ignore_ascii_case("playing") {
         "Pause"
     } else {
@@ -400,7 +434,7 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
             }
         })
         .child(
-            text(state_label(s))
+            text(state_label(s, &phase.label))
                 .key("state-label")
                 .grow(1.0)
                 .truncate()
@@ -506,7 +540,7 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         .border(1.0, st.border_subtle)
         .child(header)
         .child(preview_line)
-        .child(progress_bar(phase.fraction, s.spinner))
+        .child(progress_bar(phase.fraction, phase_animating(s)))
         .child(controls)
 }
 
@@ -822,5 +856,30 @@ mod tests {
 
         s.error = Some("no selection".into());
         assert!(phase_progress(&s).label.contains("no selection"));
+    }
+
+    #[test]
+    fn progress_bar_uses_sliding_pill_when_active_and_fill_when_determinate() {
+        let mut rt = runtime(UiState::default());
+        rt.frame(0.0);
+        assert!(rt.find("progress-bar").is_some());
+        assert!(rt.find("progress-fill").is_none());
+        assert!(rt.find("progress-indeterminate").is_none());
+
+        rt.update(|s, _| {
+            s.status.phase = DaemonPhase::LoadingModel;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("progress-indeterminate").is_some());
+        assert!(rt.find("progress-fill").is_none());
+
+        rt.update(|s, _| {
+            s.status.phase = DaemonPhase::Playing;
+            s.status.current_chunk = 1;
+            s.status.total_chunks = 4;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("progress-fill").is_some());
+        assert!(rt.find("progress-indeterminate").is_none());
     }
 }

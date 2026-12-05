@@ -1,21 +1,21 @@
 //! Voices tab: curated voices, saved cloned profiles, audition controls.
 
-use pex_core::catalog::{ModelSpec, curated_catalog};
+use pex_core::catalog::ModelSpec;
 use pex_core::config::PexConfig;
 use pex_core::voices::VoiceProfile;
 use rune::{El, TextStyle, col, el, row, text};
 
 use crate::theme::StitchTheme;
 
-use super::StudioState;
 use super::actions::{preview_voice, reload_voices};
 use super::widgets::studio_button;
+use super::{StudioState, cached_catalog};
 
 pub fn view(s: &StudioState, st: &StitchTheme) -> El {
-    let catalog = curated_catalog();
-    let selected_clone = selected_cloned_profile(&catalog, &s.cloned_voices, &s.config);
+    let catalog = cached_catalog();
+    let selected_clone = selected_cloned_profile(catalog, &s.cloned_voices, &s.config);
     let mut voice_rows = col().w_full().gap(6.0);
-    for model in &catalog {
+    for model in catalog {
         for voice in &model.voices {
             let selected = s.config.default_model == model.id
                 && s.config.default_voice == *voice
@@ -57,7 +57,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     let mut cloned_rows = col().w_full().gap(6.0);
     for profile in &s.cloned_voices {
         let selected = selected_clone.is_some_and(|selected| selected.id == profile.id);
-        let matched_model_id = cloned_profile_model(&catalog, &s.config, profile);
+        let matched_model_id = cloned_profile_model(catalog, &s.config, profile);
         let label = format!("{} · {:?}", profile.name, profile.engine);
         let voice_id = profile.id.clone();
         let voice_label = label.clone();
@@ -360,21 +360,15 @@ fn cloned_profile_model(
 fn select_voice(state: &mut StudioState, model_id: &str, voice: &str, label: &str) {
     state.config.default_model = model_id.to_string();
     state.config.default_voice = voice.to_string();
-    let model = curated_catalog()
-        .into_iter()
-        .find(|model| model.id == model_id);
-    let installed = model
-        .as_ref()
-        .is_some_and(|model| model.is_installed(&PexConfig::models_dir()));
+    let model = cached_catalog().iter().find(|model| model.id == model_id);
+    let installed = model.is_some_and(|model| model.is_installed(&PexConfig::models_dir()));
     if installed {
         state.message = match state.config.save_to(&PexConfig::config_path()) {
             Ok(()) => format!("Default voice set to {label}"),
             Err(error) => format!("Could not save default voice: {error}"),
         };
     } else {
-        let display_name = model
-            .as_ref()
-            .map_or(model_id, |model| model.display_name.as_str());
+        let display_name = model.map_or(model_id, |model| model.display_name.as_str());
         state.message =
             format!("Selected {label} (install {display_name} in Models & Setup to use)");
     }

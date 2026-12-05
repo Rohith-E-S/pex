@@ -93,7 +93,7 @@ impl std::fmt::Display for DaemonPhase {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub pid: u32,
     pub loaded_model: Option<String>,

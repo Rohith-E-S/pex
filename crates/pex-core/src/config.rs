@@ -10,7 +10,7 @@ pub enum CodeBlockMode {
     Read,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HygieneConfig {
     pub strip_markdown: bool,
     pub collapse_urls: bool,
