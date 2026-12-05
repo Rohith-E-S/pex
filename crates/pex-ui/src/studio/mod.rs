@@ -62,7 +62,14 @@ pub enum StudioTab {
 
 impl Default for StudioState {
     fn default() -> Self {
-        let config = PexConfig::load_or_default().unwrap_or_default();
+        Self::with_config(PexConfig::load_or_default().unwrap_or_default())
+    }
+}
+
+impl StudioState {
+    /// Build the initial state from an already-loaded config, so tests can pass
+    /// `PexConfig::default()` instead of reading the developer's on-disk config.
+    pub fn with_config(config: PexConfig) -> Self {
         let has_installed_model = curated_catalog()
             .iter()
             .any(|model| model.is_installed(&PexConfig::models_dir()));
@@ -94,9 +101,7 @@ impl Default for StudioState {
             job_tx: None,
         }
     }
-}
 
-impl StudioState {
     fn send(&self, req: DaemonRequest) {
         if let Some(tx) = &self.action_tx {
             let _ = tx.send(req);
@@ -701,7 +706,7 @@ mod tests {
             "rendering the status must never ask the daemon for anything"
         );
 
-        let (rt, _rx) = studio_runtime(StudioState::default());
+        let (rt, _rx) = studio_runtime(StudioState::with_config(PexConfig::default()));
         assert_eq!(text_of(&rt, "lifecycle-pill-label"), "Idle · 0 MB");
 
         // A long message truncates instead of pushing the pill out of the window.
@@ -737,7 +742,7 @@ mod tests {
 
     #[test]
     fn bottom_bar_transport_persists_on_every_tab() {
-        let (mut rt, rx) = studio_runtime(StudioState::default());
+        let (mut rt, rx) = studio_runtime(StudioState::with_config(PexConfig::default()));
         for tab in ["tab-rules", "tab-voices", "tab-models", "tab-reader"] {
             click(&mut rt, tab);
             for key in ["bar-play", "bar-stop", "bar-prev", "bar-next", "bar-speed"] {
@@ -778,7 +783,7 @@ mod tests {
     #[test]
     fn bottom_bar_play_pauses_resumes_or_speaks_the_chapter() {
         // Idle: nothing loaded, so Play starts the selected chapter.
-        let (mut rt, rx) = studio_runtime(StudioState::default());
+        let (mut rt, rx) = studio_runtime(StudioState::with_config(PexConfig::default()));
         click(&mut rt, "bar-play");
         assert!(
             matches!(rx.try_recv(), Ok(DaemonRequest::Speak { .. })),
@@ -815,7 +820,7 @@ mod tests {
 
     #[test]
     fn bottom_bar_speed_cycles_and_applies_live() {
-        let (mut rt, rx) = studio_runtime(StudioState::default());
+        let (mut rt, rx) = studio_runtime(StudioState::with_config(PexConfig::default()));
         let mut speeds = Vec::new();
         for _ in 0..5 {
             click(&mut rt, "bar-speed");
@@ -845,7 +850,7 @@ mod tests {
 
     #[test]
     fn bottom_bar_chunk_counter_uses_reported_chunks() {
-        let (rt, _rx) = studio_runtime(StudioState::default());
+        let (rt, _rx) = studio_runtime(StudioState::with_config(PexConfig::default()));
         assert_eq!(text_of(&rt, "bar-chunk"), "Ready");
 
         let (rt, _rx) = studio_runtime(StudioState {

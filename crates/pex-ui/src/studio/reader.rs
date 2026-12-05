@@ -108,7 +108,18 @@ fn select_chunk(state: &mut StudioState, one_based: usize) {
     state.send(DaemonRequest::SeekChunk { index: one_based });
 
     let path = BookmarkStore::path();
-    let mut store = BookmarkStore::load_from(&path).unwrap_or_default();
+    // A corrupt existing file must not be clobbered by starting from an empty store:
+    // report the failure and leave it untouched for the user (or a future fix) to recover.
+    // A missing file simply means there are no bookmarks yet.
+    let mut store = match BookmarkStore::load_from(&path) {
+        Ok(store) => store,
+        Err(error) if path.exists() => {
+            state.message =
+                format!("Playing chunk {one_based} · bookmark not saved: {error}");
+            return;
+        }
+        Err(_) => BookmarkStore::default(),
+    };
     store.upsert(Bookmark {
         source: state.document.source.clone(),
         chapter_index: state.selected_chapter,
