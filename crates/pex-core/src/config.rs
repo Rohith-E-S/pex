@@ -1,6 +1,8 @@
 use crate::{PexError, Result};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,7 +34,6 @@ pub struct PexConfig {
     pub default_model: String,
     pub default_voice: String,
     pub default_speed: f32,
-    pub short_text_char_limit: usize,
     pub idle_unload_secs: u64,
     pub audio_drop_secs: u64,
     pub unified_memory_floor_mb: u64,
@@ -48,7 +49,6 @@ impl Default for PexConfig {
             default_model: "kokoro-82m-int8".to_string(),
             default_voice: "af_heart".to_string(),
             default_speed: 1.0,
-            short_text_char_limit: 500,
             idle_unload_secs: 60,
             audio_drop_secs: 5,
             unified_memory_floor_mb: 2560,
@@ -123,12 +123,48 @@ impl PexConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let raw = toml::to_string_pretty(self).map_err(|e| PexError::Config(e.to_string()))?;
-        std::fs::write(path, raw)?;
-        Ok(())
+        atomic_write(path, &raw)
+    }
+}
+
+/// Write `contents` to `path` atomically: a unique temp file in the same
+/// directory (`create_new`, pid + counter suffix) renamed over the target,
+/// so a crash mid-write can never corrupt the existing file.
+pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pex-data".to_string());
+    loop {
+        let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = path.with_file_name(format!(".{file_name}.tmp-{pid}-{counter}"));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let result = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        let result = result.and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+        return Ok(());
     }
 }
 
@@ -188,8 +224,57 @@ mod tests {
     }
 
     #[test]
+    fn config_with_removed_short_text_char_limit_still_loads() {
+        // The key was removed as dead config; a stale config file that still
+        // carries it must load (serde ignores unknown keys) and drop it on save.
+        let dir = std::env::temp_dir().join(format!(
+            "pex-config-removed-key-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let stale = toml::to_string_pretty(&PexConfig::default())
+            .unwrap()
+            .replace("[hygiene]", "short_text_char_limit = 12345\n\n[hygiene]");
+        assert!(stale.contains("short_text_char_limit = 12345"));
+        std::fs::write(&path, stale).unwrap();
+        let config = PexConfig::load_from(&path).unwrap();
+        assert_eq!(config.default_model, "kokoro-82m-int8");
+        let saved = dir.join("roundtrip.toml");
+        config.save_to(&saved).unwrap();
+        let raw = std::fs::read_to_string(&saved).unwrap();
+        assert!(!raw.contains("short_text_char_limit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn default_config_has_a_single_default_model() {
         let config = PexConfig::default();
         assert_eq!(config.default_model, "kokoro-82m-int8");
+    }
+
+    #[test]
+    fn save_to_replaces_atomically_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!("pex-atomic-test-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let mut config = PexConfig::default();
+        config.save_to(&path).unwrap();
+        config.default_model = "kokoro-82m-fp16".to_string();
+        config.save_to(&path).unwrap();
+        assert_eq!(
+            PexConfig::load_from(&path).unwrap().default_model,
+            "kokoro-82m-fp16"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

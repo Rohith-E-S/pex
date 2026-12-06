@@ -91,35 +91,32 @@ async fn output(program: &str, args: &[&str]) -> Option<String> {
 
 /// Detect the currently focused application using the available desktop backend.
 pub async fn detect_active_app() -> Option<ActiveAppInfo> {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-        if let Some(raw) = output("hyprctl", &["activewindow", "-j"]).await {
-            if let Some(app) = parse_hyprland(&raw) {
-                return Some(app);
-            }
-        }
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        && let Some(raw) = output("hyprctl", &["activewindow", "-j"]).await
+        && let Some(app) = parse_hyprland(&raw)
+    {
+        return Some(app);
     }
-    if std::env::var_os("SWAYSOCK").is_some() {
-        if let Some(raw) = output("swaymsg", &["-t", "get_tree"]).await {
-            if let Some(app) = parse_sway(&raw) {
-                return Some(app);
-            }
-        }
+    if std::env::var_os("SWAYSOCK").is_some()
+        && let Some(raw) = output("swaymsg", &["-t", "get_tree"]).await
+        && let Some(app) = parse_sway(&raw)
+    {
+        return Some(app);
     }
-    if std::env::var_os("NIRI_SOCKET").is_some() {
-        if let Some(raw) = output("niri", &["msg", "-j", "focused-window"]).await {
-            if let Ok(value) = serde_json::from_str::<Value>(&raw) {
-                let id = value
-                    .get("app_id")
-                    .or_else(|| value.get("app-id"))
-                    .and_then(Value::as_str);
-                let title = value
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if let Some(info) = id.and_then(|id| app_info(id, title)) {
-                    return Some(info);
-                }
-            }
+    if std::env::var_os("NIRI_SOCKET").is_some()
+        && let Some(raw) = output("niri", &["msg", "-j", "focused-window"]).await
+        && let Ok(value) = serde_json::from_str::<Value>(&raw)
+    {
+        let id = value
+            .get("app_id")
+            .or_else(|| value.get("app-id"))
+            .and_then(Value::as_str);
+        let title = value
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(info) = id.and_then(|id| app_info(id, title)) {
+            return Some(info);
         }
     }
     if std::env::var_os("DISPLAY").is_some() {

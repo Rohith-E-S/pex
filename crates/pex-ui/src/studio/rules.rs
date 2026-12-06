@@ -213,7 +213,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
             cycle_code_mode,
         ))
         .child(
-            studio_card(&st)
+            studio_card(st)
                 .child(
                     row()
                         .w_full()
@@ -245,7 +245,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                 ),
         )
         .child(
-            studio_card(&st)
+            studio_card(st)
                 .child(
                     row()
                         .w_full()
@@ -322,7 +322,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                 )),
         )
         .child(
-            studio_card(&st)
+            studio_card(st)
                 .grow(1.0)
                 .child(
                     row()
@@ -373,7 +373,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         )
         .child(
             // What the typed phrase turns into: `prepare_speech` on the test input, live.
-            studio_card(&st)
+            studio_card(st)
                 .child(
                     row()
                         .w_full()

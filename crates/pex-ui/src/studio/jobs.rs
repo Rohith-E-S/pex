@@ -661,7 +661,7 @@ fn content_length(url: &str) -> Option<u64> {
         .filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
         .filter_map(|(_, value)| value.trim().parse::<u64>().ok())
         // The last response wins: HEAD follows redirects to the CDN that serves the file.
-        .last()
+        .next_back()
 }
 
 /// Delete every partial download of an aborted install.

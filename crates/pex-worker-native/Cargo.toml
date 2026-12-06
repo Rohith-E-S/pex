@@ -7,6 +7,17 @@ license.workspace = true
 [features]
 default = ["onnx"]
 onnx = ["dep:ort"]
+# GPU execution providers, off by default. `gpu-cuda` forwards to `ort/cuda`
+# and `gpu-rocm` to `ort/rocm`: ort-sys downloads/builds a prebuilt ONNX
+# Runtime containing the provider (see ort-sys `download-binaries`, on by
+# default, or point ORT_LIB_LOCATION at a local build). Actually *using* a
+# provider also needs its runtime libraries present at runtime: CUDA 13
+# (libcudart.so.13, libcublas.so.13, ...) plus cuDNN 9 and a compatible
+# NVIDIA driver for CUDA; the ROCm/HIP runtime for ROCm. Without them (or
+# without these features) a GPU request falls back to a CPU session and the
+# loaded backend label says so.
+gpu-cuda = ["onnx", "ort/cuda"]
+gpu-rocm = ["onnx", "ort/rocm"]
 
 [dependencies]
 anyhow.workspace = true

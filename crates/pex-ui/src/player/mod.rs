@@ -510,7 +510,7 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         }))
         .child(chip_button(
             "speed",
-            &["1.0x", "1.25x", "1.5x", "2.0x", "0.8x"][s.speed_index % 5],
+            ["1.0x", "1.25x", "1.5x", "2.0x", "0.8x"][s.speed_index % 5],
             false,
             |s, _| {
                 const SPEEDS: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 0.8];
@@ -834,8 +834,10 @@ mod tests {
 
     #[test]
     fn phase_progress_prefers_immediate_capture_feedback() {
-        let mut s = UiState::default();
-        s.loading_model = Some("selection".into());
+        let mut s = UiState {
+            loading_model: Some("selection".into()),
+            ..Default::default()
+        };
         s.status.phase = DaemonPhase::Idle;
         assert_eq!(phase_progress(&s).label, "Capturing selection...");
         assert!(phase_progress(&s).fraction.is_none());

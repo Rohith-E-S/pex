@@ -2,7 +2,7 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, anyhow};
 use pex_core::{
-    catalog::curated_catalog,
+    catalog::{curated_catalog, find_model},
     config::PexConfig,
     hardware::HardwareProfile,
     ipc::{DaemonRequest, DaemonResponse, read_json_frame, write_json_frame},
@@ -16,8 +16,26 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-const SHORT_SPEAK_WAIT: Duration = Duration::from_millis(700);
 const SPEAK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long enqueue/coalesce wait for current speech to finish before giving up.
+const ENQUEUE_WAIT: Duration = Duration::from_secs(30);
+
+/// Model preferred for `speak_summary` when it is installed on disk.
+const SUMMARY_MODEL: &str = "kokoro-82m-int8";
+
+fn choose_summary_model(int8_installed: bool, configured_default: &str) -> String {
+    if int8_installed {
+        SUMMARY_MODEL.to_owned()
+    } else {
+        configured_default.to_owned()
+    }
+}
+
+fn summary_model_id(configured_default: &str) -> String {
+    let installed =
+        find_model(SUMMARY_MODEL).is_some_and(|model| model.is_installed(&PexConfig::models_dir()));
+    choose_summary_model(installed, configured_default)
+}
 
 /// Newline-delimited JSON-RPC MCP frontend for the Pex daemon.
 pub struct McpServer {
@@ -51,9 +69,7 @@ impl McpServer {
             return None;
         }
         // Other notifications also must not receive JSON-RPC responses.
-        let Some(id) = id else {
-            return None;
-        };
+        let id = id?;
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let result: anyhow::Result<Value> = match method {
             "initialize" => Ok(json!({
@@ -119,7 +135,9 @@ impl McpServer {
                         .get("model_id")
                         .and_then(Value::as_str)
                         .map(str::to_owned)
-                        .or_else(|| (name == "speak_summary").then(|| cfg.default_model.clone())),
+                        .or_else(|| {
+                            (name == "speak_summary").then(|| summary_model_id(&cfg.default_model))
+                        }),
                     voice: args.get("voice").and_then(Value::as_str).map(str::to_owned),
                     speed: args.get("speed").and_then(Value::as_f64).map(|n| n as f32),
                     app_id: (name == "speak_summary")
@@ -131,8 +149,11 @@ impl McpServer {
                         .flatten(),
                     coalesce: mode == "coalesce",
                 };
-                if mode == "enqueue" {
-                    self.wait_until_idle().await?;
+                // `enqueue` waits for idle (erroring if still busy); `coalesce`
+                // currently behaves the same — it queues after current speech —
+                // while still sending coalesce=true to the daemon.
+                if matches!(mode, "enqueue" | "coalesce") {
+                    self.wait_until_idle(ENQUEUE_WAIT).await?;
                 }
                 daemon_response_json(daemon_call(&self.socket_path, request).await?)
             }
@@ -162,8 +183,8 @@ impl McpServer {
         }
     }
 
-    async fn wait_until_idle(&self) -> anyhow::Result<()> {
-        let deadline = Instant::now() + SHORT_SPEAK_WAIT;
+    async fn wait_until_idle(&self, wait: Duration) -> anyhow::Result<()> {
+        let deadline = Instant::now() + wait;
         loop {
             let status = daemon_call(&self.socket_path, DaemonRequest::Status).await?;
             let busy = match status {
@@ -172,8 +193,11 @@ impl McpServer {
                 }
                 other => anyhow::bail!("daemon returned unexpected status response: {other:?}"),
             };
-            if !busy || Instant::now() >= deadline {
+            if !busy {
                 return Ok(());
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!("daemon busy");
             }
             sleep(SPEAK_POLL_INTERVAL).await;
         }
@@ -263,7 +287,7 @@ fn tools_list() -> Value {
         "type": "object",
         "properties": {
             "text": string,
-            "mode": {"type":"string", "enum":["enqueue", "interrupt", "coalesce"], "default":"interrupt"},
+            "mode": {"type":"string", "enum":["enqueue", "interrupt", "coalesce"], "default":"interrupt", "description": "interrupt speaks now; enqueue waits until the daemon is idle (up to 30s, then errors 'daemon busy'); coalesce queues after current speech (waits for current speech to finish, then speaks)"},
             "model_id": string,
             "voice": string,
             "speed": number
@@ -271,10 +295,14 @@ fn tools_list() -> Value {
         "required": ["text"]
     });
     let tools = vec![
-        tool("speak", "Speak text through Pex", speak_schema),
+        tool(
+            "speak",
+            "Speak text through Pex. Modes: interrupt (default) speaks now; enqueue waits until idle (up to 30s, then errors if still busy); coalesce queues after current speech — it waits for current speech to finish, then speaks",
+            speak_schema,
+        ),
         tool(
             "speak_summary",
-            "Speak a short summary using the fast model",
+            "Speak a short summary using kokoro-82m-int8 when installed, otherwise the configured default model. Queues after current speech (waits for current speech to finish, then speaks)",
             json!({
                 "type":"object", "properties":{"summary":string,"source":string}, "required":["summary"]
             }),
@@ -418,6 +446,53 @@ mod tests {
         let result = call(&server, "list_voices", json!({})).await;
         assert!(!result["curated"].as_array().unwrap().is_empty());
         assert!(result["cloned"].is_array());
+    }
+
+    #[test]
+    fn summary_model_prefers_installed_int8() {
+        assert_eq!(
+            choose_summary_model(true, "kokoro-82m-fp16"),
+            "kokoro-82m-int8"
+        );
+        assert_eq!(
+            choose_summary_model(false, "kokoro-82m-fp16"),
+            "kokoro-82m-fp16"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_until_idle_errors_daemon_busy_after_deadline() {
+        let mut playing = status();
+        playing.playback_state = "playing".into();
+        let (path, _task) = mock_daemon(vec![DaemonResponse::Status(playing); 20]).await;
+        let server = McpServer::new(path.clone(), false);
+        let err = server
+            .wait_until_idle(Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("daemon busy"), "{err}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn enqueue_waits_for_idle_then_speaks() {
+        let mut playing = status();
+        playing.playback_state = "playing".into();
+        let (path, task) = mock_daemon(vec![
+            DaemonResponse::Status(playing),
+            DaemonResponse::Status(status()),
+            DaemonResponse::Ok {
+                message: "speech queued".into(),
+            },
+        ])
+        .await;
+        let server = McpServer::new(path.clone(), false);
+        assert_eq!(
+            call(&server, "speak", json!({"text":"hello", "mode":"enqueue"})).await["message"],
+            "speech queued"
+        );
+        task.await.unwrap();
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

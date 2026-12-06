@@ -1,9 +1,11 @@
 //! Reader tab: document source, chapter list, chunked reader, transport, export.
 //!
-//! The chunk list mirrors what the daemon synthesizes: `prepare_speech` cleans the chapter text
-//! and `plan_chunks_and_bursts` splits it into the same paragraphs, so a chunk rendered here is
-//! the chunk `DaemonStatus::current_chunk` / `DaemonRequest::SeekChunk` count.
+//! The chunk list mirrors what the daemon synthesizes: `prepare_speech` cleans the chapter text,
+//! the user's `onBeforeSpeak` hook rewrites it, and `plan_chunks_and_bursts` splits the result
+//! into the same paragraphs, so a chunk rendered here is the chunk
+//! `DaemonStatus::current_chunk` / `DaemonRequest::SeekChunk` count.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +14,7 @@ use pex_core::config::HygieneConfig;
 use pex_core::ipc::DaemonRequest;
 use pex_text::bookmarks::{Bookmark, BookmarkStore};
 use pex_text::rules::{RulesConfig, prepare_speech};
+use pex_text::sandbox::SpeakHookContext;
 use rune::tok::type_;
 use rune::{Color, Curve, Easing, El, ScrollSpec, TextStyle, Tx, col, el, row, text, text_input};
 
@@ -40,17 +43,55 @@ struct CachedChunks {
     rules: RulesConfig,
     burst_short_max_chars: usize,
     burst_long_window_chars: usize,
+    /// Stamp of the `onBeforeSpeak` hook file the chunks were planned from:
+    /// (exists, modified, len) of the resolved hook path, or the zero stamp
+    /// `(false, UNIX_EPOCH, 0)` when it is missing. A changed stamp (the user
+    /// edited, added, or removed their hook) must recompute the chunks.
+    hook_stamp: (bool, SystemTime, u64),
     chunks: Vec<String>,
 }
 
 static CHUNK_CACHE: Mutex<Option<CachedChunks>> = Mutex::new(None);
 
+/// The hook file the daemon would run: the preferred `.ts` config if it
+/// exists, else its `.js` sibling (same resolution as
+/// `pex_text::sandbox::maybe_run_before_speak`).
+fn resolved_hook_path() -> PathBuf {
+    let ts_path = pex_text::sandbox::config_ts_path();
+    if ts_path.exists() {
+        ts_path
+    } else {
+        ts_path.with_extension("js")
+    }
+}
+
+/// `(exists, modified, len)` of `path`, or the zero stamp when it is missing.
+fn hook_stamp(path: &Path) -> (bool, SystemTime, u64) {
+    match std::fs::metadata(path) {
+        Ok(metadata) => (
+            true,
+            metadata.modified().unwrap_or(UNIX_EPOCH),
+            metadata.len(),
+        ),
+        Err(_) => (false, UNIX_EPOCH, 0),
+    }
+}
+
 /// The daemon's view of a chapter: cleaned text split into the chunks it will synthesize.
 pub fn chapter_chunks(s: &StudioState) -> Vec<String> {
+    chapter_chunks_with_hook(s, &resolved_hook_path())
+}
+
+/// [`chapter_chunks`] with an explicit hook path, so tests can point at a
+/// temporary hook file instead of the user's real `pex.config.ts`/`.js`.
+fn chapter_chunks_with_hook(s: &StudioState, hook_path: &Path) -> Vec<String> {
     let Some(chapter) = s.document.chapters.get(s.selected_chapter) else {
         return Vec::new();
     };
     let hygiene = &s.config.hygiene;
+    // Computed before locking the cache, so a hook edit landing while another
+    // thread holds the lock cannot be folded into this call's stamp.
+    let hook_stamp = hook_stamp(hook_path);
     let mut cache = CHUNK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(cached) = cache.as_ref()
         && cached.chapter_index == s.selected_chapter
@@ -59,21 +100,40 @@ pub fn chapter_chunks(s: &StudioState) -> Vec<String> {
         && cached.rules == s.rules
         && cached.burst_short_max_chars == s.config.burst_short_max_chars
         && cached.burst_long_window_chars == s.config.burst_long_window_chars
+        && cached.hook_stamp == hook_stamp
     {
         return cached.chunks.clone();
     }
     let prepared = prepare_speech(&chapter.text, Some("pex-studio"), hygiene, &s.rules);
-    let plan = plan_chunks_and_bursts(
+    // Mirror the daemon exactly: the `onBeforeSpeak` hook rewrites (or skips)
+    // the cleaned text before chunk planning, so the reader's chunk
+    // count/indexes stay in step with what the daemon synthesizes even when a
+    // hook rewrites the chapter.
+    let outcome = pex_text::sandbox::maybe_run_from(
+        hook_path,
         &prepared.cleaned_text,
-        s.config.burst_short_max_chars,
-        s.config.burst_long_window_chars,
+        &SpeakHookContext {
+            app_id: Some("pex-studio".into()),
+            source: "pex-studio".into(),
+            voice: s.config.default_voice.clone(),
+            model_id: s.config.default_model.clone(),
+            speed: s.config.default_speed,
+        },
     );
-    let chunks = plan
-        .windows
-        .into_iter()
-        .flatten()
-        .map(|chunk| chunk.text)
-        .collect::<Vec<String>>();
+    let chunks = if outcome.skip {
+        Vec::new()
+    } else {
+        let plan = plan_chunks_and_bursts(
+            &outcome.text,
+            s.config.burst_short_max_chars,
+            s.config.burst_long_window_chars,
+        );
+        plan.windows
+            .into_iter()
+            .flatten()
+            .map(|chunk| chunk.text)
+            .collect::<Vec<String>>()
+    };
     *cache = Some(CachedChunks {
         chapter_index: s.selected_chapter,
         source_text: chapter.text.clone(),
@@ -81,6 +141,7 @@ pub fn chapter_chunks(s: &StudioState) -> Vec<String> {
         rules: s.rules.clone(),
         burst_short_max_chars: s.config.burst_short_max_chars,
         burst_long_window_chars: s.config.burst_long_window_chars,
+        hook_stamp,
         chunks: chunks.clone(),
     });
     chunks
@@ -108,7 +169,17 @@ fn select_chunk(state: &mut StudioState, one_based: usize) {
     state.send(DaemonRequest::SeekChunk { index: one_based });
 
     let path = BookmarkStore::path();
-    let mut store = BookmarkStore::load_from(&path).unwrap_or_default();
+    // A corrupt existing file must not be clobbered by starting from an empty store:
+    // report the failure and leave it untouched for the user (or a future fix) to recover.
+    // A missing file simply means there are no bookmarks yet.
+    let mut store = match BookmarkStore::load_from(&path) {
+        Ok(store) => store,
+        Err(error) if path.exists() => {
+            state.message = format!("Playing chunk {one_based} · bookmark not saved: {error}");
+            return;
+        }
+        Err(_) => BookmarkStore::default(),
+    };
     store.upsert(Bookmark {
         source: state.document.source.clone(),
         chapter_index: state.selected_chapter,
@@ -253,7 +324,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         );
     }
 
-    let source_card = studio_card(&st)
+    let source_card = studio_card(st)
         .child(
             row()
                 .w_full()
@@ -318,7 +389,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     for (offset, chunk_text) in chunks.iter().enumerate() {
         let one_based = offset + 1;
         chunk_rows = chunk_rows.child(chunk_row(
-            &st,
+            st,
             one_based,
             chunk_text,
             active == Some(one_based),
@@ -339,7 +410,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         .map(|c| c.text.split_whitespace().count())
         .unwrap_or(0);
 
-    let chapters_card = studio_card(&st)
+    let chapters_card = studio_card(st)
         .grow(1.0)
         .min_h(0.0)
         .child(
@@ -444,7 +515,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                 .frame_motion(Curve::tween(0.22, Easing::EASE_OUT)),
         );
     }
-    let controls_card = studio_card(&st)
+    let controls_card = studio_card(st)
         .child(
             row()
                 .w_full()
@@ -692,6 +763,50 @@ mod tests {
             assert!(rt.find(&format!("reader-chunk-{one_based}")).is_some());
         }
         assert!(rt.find(&format!("reader-chunk-{}", planned + 1)).is_none());
+    }
+
+    #[test]
+    fn chapter_chunks_applies_before_speak_hook_like_the_daemon() {
+        // Unique marker/hook path: the chunk cache is a process-wide static,
+        // so this test must not share its key (or hook stamp) with other tests
+        // running in parallel.
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let marker = format!("probe{unique}");
+        let state = StudioState {
+            tab: StudioTab::Reader,
+            document: book(&format!("# Hook parity\n\nHello {marker} stands here.\n")),
+            ..Default::default()
+        };
+        let hook_path = std::env::temp_dir().join(format!("pex-reader-hook-{unique}.ts"));
+
+        // No hook file yet: the single original chunk (also warms the cache
+        // with the zero hook stamp).
+        assert_eq!(
+            chapter_chunks_with_hook(&state, &hook_path),
+            vec![format!("Hello {marker} stands here.")]
+        );
+
+        // The hook rewrites "Hello" into two paragraphs, so the daemon would
+        // synthesize two chunks where the unhooked text has one. The reader
+        // must plan the same two chunks; the stamp change from the newly
+        // written hook file must defeat the warm cache above.
+        std::fs::write(
+            &hook_path,
+            r#"export default { onBeforeSpeak(text) { return { text: text.replace("Hello", "One. Two three.\n\nFour five six.") }; } };"#,
+        )
+        .unwrap();
+        let hooked = chapter_chunks_with_hook(&state, &hook_path);
+        let _ = std::fs::remove_file(&hook_path);
+        assert_eq!(
+            hooked,
+            vec![
+                "One. Two three.".to_string(),
+                format!("Four five six. {marker} stands here."),
+            ]
+        );
     }
 
     #[test]

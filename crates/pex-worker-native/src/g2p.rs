@@ -145,15 +145,15 @@ impl G2pBridge {
         if normalized.is_empty() {
             return String::new();
         }
-        if let Some(ipa) = self.query_misaki(kokoro_mode, voice, &normalized) {
-            if !ipa.trim().is_empty() {
-                return ipa;
-            }
+        if let Some(ipa) = self.query_misaki(kokoro_mode, voice, &normalized)
+            && !ipa.trim().is_empty()
+        {
+            return ipa;
         }
-        if let Some(ipa) = query_system_espeak(kokoro_mode, voice, &normalized) {
-            if !ipa.trim().is_empty() {
-                return ipa;
-            }
+        if let Some(ipa) = query_system_espeak(kokoro_mode, voice, &normalized)
+            && !ipa.trim().is_empty()
+        {
+            return ipa;
         }
         phonemize_english_ipa(&normalized, kokoro_mode)
     }
@@ -188,17 +188,27 @@ fn normalize_whitespace(text: &str) -> String {
 }
 
 fn find_g2p_python() -> Option<PathBuf> {
+    g2p_python_candidates()
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+}
+
+/// Ordered search list for the g2p venv interpreter: explicit
+/// `PEX_G2P_PYTHON` override, then the provisioned venv under
+/// `venvs_dir()/g2p-venv`, then the legacy `data_dir()/g2p-venv` location.
+fn g2p_python_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("PEX_G2P_PYTHON") {
-        let candidate = PathBuf::from(path);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+        candidates.push(PathBuf::from(path));
     }
-    let data_dir = pex_core::config::PexConfig::models_dir()
-        .parent()?
-        .to_path_buf();
-    let candidate = data_dir.join("g2p-venv/bin/python");
-    candidate.is_file().then_some(candidate)
+    candidates.push(pex_core::config::PexConfig::venvs_dir().join("g2p-venv/bin/python"));
+    if let Some(data_dir) = pex_core::config::PexConfig::models_dir()
+        .parent()
+        .map(|p| p.to_path_buf())
+    {
+        candidates.push(data_dir.join("g2p-venv/bin/python"));
+    }
+    candidates
 }
 
 fn query_system_espeak(kokoro_mode: bool, voice: &str, text: &str) -> Option<String> {
@@ -244,5 +254,20 @@ mod tests {
     #[test]
     fn converts_espeak_diphthongs_to_kokoro_shorthands() {
         assert_eq!(espeak_ipa_to_kokoro("haɪ tʃeɪndʒ"), "hI ʧAnʤ");
+    }
+
+    #[test]
+    fn g2p_candidates_include_venvs_and_legacy_paths() {
+        let candidates = g2p_python_candidates();
+        let venvs_candidate = pex_core::config::PexConfig::venvs_dir().join("g2p-venv/bin/python");
+        assert!(
+            candidates.contains(&venvs_candidate),
+            "missing venvs_dir candidate: {candidates:?}"
+        );
+        let legacy_candidate = pex_core::config::PexConfig::data_dir().join("g2p-venv/bin/python");
+        assert!(
+            candidates.contains(&legacy_candidate),
+            "missing legacy candidate: {candidates:?}"
+        );
     }
 }
