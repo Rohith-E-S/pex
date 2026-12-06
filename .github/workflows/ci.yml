@@ -87,6 +87,11 @@ jobs:
           export XDG_STATE_HOME="$HOME/.local/state"
           export XDG_RUNTIME_DIR="$HOME/runtime"
           mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+          # cargo test does not build the plain pex-worker-native binary,
+          # which daemon tests spawn; build it and point PEX_WORKER_BIN at it.
+          cargo build -p pex-worker-native
+          export PEX_WORKER_BIN="$(find "$PWD/target" -name 'pex-worker-native' -type f | head -n 1)"
+          test -x "$PEX_WORKER_BIN"
           cargo test --workspace --no-fail-fast
 
   python-worker:
