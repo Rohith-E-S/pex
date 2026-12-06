@@ -195,12 +195,21 @@ impl WorkerProcessBackend {
         if let Some(path) = std::env::var_os("PEX_WORKER_BIN") {
             return PathBuf::from(path);
         }
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(parent) = exe.parent()
-        {
-            let sibling = parent.join("pex-worker-native");
-            if sibling.is_file() {
-                return sibling;
+        if let Ok(exe) = std::env::current_exe() {
+            // Installed layout puts the worker beside the daemon binary;
+            // cargo's test layout puts the test executable several levels
+            // below the directory holding the built worker binary
+            // (e.g. target/debug/deps/<test> or
+            // target/debug/build/<pkg>/<hash>/out/<test>), so search
+            // ancestors as well as the exe's own directory.
+            let mut dir = exe.parent();
+            for _ in 0..6 {
+                let Some(current) = dir else { break };
+                let candidate = current.join("pex-worker-native");
+                if candidate.is_file() {
+                    return candidate;
+                }
+                dir = current.parent();
             }
         }
         PathBuf::from("pex-worker-native")
@@ -463,7 +472,11 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
                 use std::os::unix::process::CommandExt;
                 command.as_std_mut().process_group(0);
             }
-            let mut child = command.spawn().map_err(Self::map_worker_io)?;
+            let mut child = command.spawn().map_err(|e| {
+                PexError::Worker(format!(
+                    "failed to spawn worker: {e} (set PEX_WORKER_BIN to override)"
+                ))
+            })?;
             let pid = child.id();
             let stdin = child
                 .stdin
