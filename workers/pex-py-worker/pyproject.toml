@@ -5,7 +5,23 @@ description = "Optional Python speech synthesis worker for Pex"
 requires-python = ">=3.10"
 dependencies = []
 
+# Floors are the earliest releases verified (against upstream docs/metadata)
+# to expose the APIs worker.py uses; ceilings stop at the next major.
+# chatterbox-tts/qwen-tts are pre-1.0, where a minor bump can break APIs,
+# so they are capped below the next minor instead.
 [project.optional-dependencies]
-f5 = ["f5-tts", "soundfile"]
-chatterbox = ["chatterbox-tts", "soundfile"]
-qwen3 = ["qwen-tts", "soundfile"]
+f5 = [
+    # f5_tts.api.F5TTS(model=..., device=...).infer(..., speed=...)
+    "f5-tts>=1.1.0,<2.0.0",
+    "soundfile>=0.12,<1.0.0",
+]
+chatterbox = [
+    # chatterbox.tts_turbo.ChatterboxTurboTTS.from_pretrained(device=...)
+    "chatterbox-tts>=0.1.5,<0.2.0",
+    "soundfile>=0.12,<1.0.0",
+]
+qwen3 = [
+    # qwen_tts.Qwen3TTSModel.from_pretrained(...)
+    "qwen-tts>=0.1.0,<0.2.0",
+    "soundfile>=0.12,<1.0.0",
+]

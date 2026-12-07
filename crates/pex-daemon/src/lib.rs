@@ -3,12 +3,16 @@ pub mod http;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use pex_audio::{
-    AudioPlayer, AudioSegment, AudioSnapshot, ExportChapter, PlaybackState, export_chapters,
+    AudioPlayer, AudioSegment, AudioSnapshot, PlaybackState, SpilledChapter,
+    export_spilled_chapters, write_wav_to,
 };
 use pex_core::{
     PexError, Result,
@@ -22,7 +26,7 @@ use pex_core::{
         le_bytes_to_f32_vec, read_json_frame, read_raw_frame, write_json_frame,
     },
     lifecycle::{ModelBackendLifecycle, ModelLifecycleManager, ModelState},
-    voices::VoiceStore,
+    voices::{VoiceProfile, VoiceStore},
 };
 use pex_text::{
     Chapter, RulesConfig, prepare_speech,
@@ -32,7 +36,7 @@ use tokio::{
     io::BufReader,
     net::UnixListener,
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
+    sync::{Mutex, watch},
     task::JoinHandle,
 };
 
@@ -42,34 +46,170 @@ struct WorkerHandle {
     stdout: BufReader<ChildStdout>,
 }
 
+const WORKER_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const WORKER_SYNTH_TIMEOUT: Duration = Duration::from_secs(600);
+/// Max segments allowed to queue ahead of playback before synthesis pauses.
+const MAX_QUEUED_AHEAD: usize = 16;
+
+/// Fall back to the model's first curated voice when `voice` is not one of
+/// the voices the chosen spec ships. Cloned profiles always pass through,
+/// as do unknown models and specs without a curated voice list.
+fn fallback_unsupported_voice(model_id: &str, voice: String, has_cloned_profile: bool) -> String {
+    if has_cloned_profile {
+        return voice;
+    }
+    if let Some(spec) = find_model(model_id)
+        && !spec.voices.is_empty()
+        && !spec.voices.iter().any(|candidate| candidate == &voice)
+    {
+        let fallback = spec.voices[0].clone();
+        tracing::warn!(
+            model_id,
+            requested_voice = %voice,
+            fallback_voice = %fallback,
+            "voice is not available for model; falling back to first curated voice"
+        );
+        return fallback;
+    }
+    voice
+}
+
+fn resolve_supported_voice(model_id: &str, voice: String) -> String {
+    let has_cloned_profile = VoiceStore::load_or_default()
+        .ok()
+        .and_then(|store| store.get(&voice).cloned())
+        .is_some();
+    fallback_unsupported_voice(model_id, voice, has_cloned_profile)
+}
+
+static SPILL_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Write one chapter's samples to a uniquely-named spill WAV in the temp
+/// dir (`create_new`, 0600 on Unix). The partial file is removed on error.
+fn create_spill_wav(sample_rate: u32, samples: &[f32]) -> Result<PathBuf> {
+    for _ in 0..100 {
+        let id = SPILL_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("pex-chapter-{}-{id}.wav", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => {
+                return match write_wav_to(file, sample_rate, samples) {
+                    Ok(()) => Ok(path),
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&path);
+                        Err(error)
+                    }
+                };
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(PexError::Audio(
+        "could not create a unique chapter spill file".into(),
+    ))
+}
+
+/// Clamp a requested speed to 0.5..=3.0; non-finite speeds fall back.
+fn clamp_speed(speed: f32, fallback: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(0.5, 3.0)
+    } else if fallback.is_finite() {
+        fallback.clamp(0.5, 3.0)
+    } else {
+        1.0
+    }
+}
+
+#[cfg(unix)]
+fn chmod_best_effort(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        tracing::warn!(
+            "failed to set permissions {mode:o} on {}: {err}",
+            path.display()
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn chmod_best_effort(_path: &Path, _mode: u32) {}
+
+/// Poison a desynced worker: drop its handle and SIGKILL its process group so
+/// the next request reloads a fresh worker instead of reusing a bad stream.
+async fn poison_worker(worker: &mut Option<WorkerHandle>) {
+    let Some(mut handle) = worker.take() else {
+        return;
+    };
+    signal_process_group(handle.child.id(), libc::SIGKILL);
+    let _ = handle.child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle.child.wait()).await;
+}
+
+/// Cached [`VoiceStore`] plus the `voices.json` (mtime, len) stamp it was
+/// loaded under (`None` stamp when the file is missing).
+type VoiceStoreCache = std::sync::Mutex<Option<(Option<(SystemTime, u64)>, Arc<VoiceStore>)>>;
+
 /// Owns the native worker process and its length-prefixed protocol streams.
 pub struct WorkerProcessBackend {
-    config: PexConfig,
+    /// Config snapshot used at model-load time; replaced on hot reload.
+    config: Mutex<PexConfig>,
     hardware: HardwareProfile,
     test_synth: bool,
     worker: Mutex<Option<WorkerHandle>>,
+    /// Cached [`VoiceStore`] keyed by the `voices.json` (mtime, len) stamp
+    /// (`None` stamp when the file is missing): synthesis runs per chunk, so
+    /// re-reading the file for every chunk is wasted IO. Reloads only when
+    /// the stamp changes; a load error caches the default (empty) store,
+    /// which yields no profile exactly like the previous per-chunk load.
+    voice_store_cache: VoiceStoreCache,
 }
 
 impl WorkerProcessBackend {
     fn new(config: PexConfig, hardware: HardwareProfile, test_synth: bool) -> Self {
         Self {
-            config,
+            config: Mutex::new(config),
             hardware,
             test_synth,
             worker: Mutex::new(None),
+            voice_store_cache: std::sync::Mutex::new(None),
         }
+    }
+
+    async fn set_config(&self, config: PexConfig) {
+        *self.config.lock().await = config;
+    }
+
+    async fn config_snapshot(&self) -> PexConfig {
+        self.config.lock().await.clone()
     }
 
     fn worker_path() -> PathBuf {
         if let Some(path) = std::env::var_os("PEX_WORKER_BIN") {
             return PathBuf::from(path);
         }
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(parent) = exe.parent()
-        {
-            let sibling = parent.join("pex-worker-native");
-            if sibling.is_file() {
-                return sibling;
+        if let Ok(exe) = std::env::current_exe() {
+            // Installed layout puts the worker beside the daemon binary;
+            // cargo's test layout puts the test executable several levels
+            // below the directory holding the built worker binary
+            // (e.g. target/debug/deps/<test> or
+            // target/debug/build/<pkg>/<hash>/out/<test>), so search
+            // ancestors as well as the exe's own directory.
+            let mut dir = exe.parent();
+            for _ in 0..6 {
+                let Some(current) = dir else { break };
+                let candidate = current.join("pex-worker-native");
+                if candidate.is_file() {
+                    return candidate;
+                }
+                dir = current.parent();
             }
         }
         PathBuf::from("pex-worker-native")
@@ -79,10 +219,31 @@ impl WorkerProcessBackend {
         PexError::Worker(error.to_string())
     }
 
+    /// The cloned voice profile for `voice`, from the cached [`VoiceStore`]
+    /// (see `voice_store_cache`). A load error yields no profile, matching
+    /// the previous load-per-chunk behavior.
+    fn cached_voice_profile(&self, voice: &str) -> Option<VoiceProfile> {
+        let stamp = match std::fs::metadata(VoiceStore::path()) {
+            Ok(metadata) => Some((metadata.modified().unwrap_or(UNIX_EPOCH), metadata.len())),
+            Err(_) => None,
+        };
+        let mut cache = self
+            .voice_store_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_stamp, store)) = cache.as_ref()
+            && *cached_stamp == stamp
+        {
+            return store.get(voice).cloned();
+        }
+        let store = Arc::new(VoiceStore::load_or_default().unwrap_or_default());
+        let profile = store.get(voice).cloned();
+        *cache = Some((stamp, store));
+        profile
+    }
+
     async fn synthesize(&self, text: &str, voice: &str, speed: f32) -> Result<(u32, Vec<f32>)> {
-        let profile = VoiceStore::load_or_default()
-            .ok()
-            .and_then(|store| store.get(voice).cloned());
+        let profile = self.cached_voice_profile(voice);
         let (reference_audio, reference_text) = match profile {
             Some(p) => (
                 Some(p.reference_audio.to_string_lossy().into_owned()),
@@ -91,46 +252,83 @@ impl WorkerProcessBackend {
             None => (None, None),
         };
         let mut worker_guard = self.worker.lock().await;
-        let worker = worker_guard
-            .as_mut()
-            .ok_or_else(|| PexError::Worker("worker is not running".into()))?;
-        write_json_frame(
-            &mut worker.stdin,
-            &WorkerRequest::Synthesize {
-                text: text.to_owned(),
-                voice: voice.to_owned(),
-                speed,
-                reference_audio,
-                reference_text,
-            },
-        )
-        .await
-        .map_err(Self::map_worker_io)?;
-        let response: WorkerResponse = read_json_frame(&mut worker.stdout)
+        // A well-framed worker `Error` reply leaves the stream in sync, so
+        // the worker stays usable; only IO errors, timeouts, and frame
+        // mismatches poison it.
+        let framed_error = std::sync::atomic::AtomicBool::new(false);
+        let result = async {
+            let worker = worker_guard
+                .as_mut()
+                .ok_or_else(|| PexError::Worker("worker is not running".into()))?;
+            write_json_frame(
+                &mut worker.stdin,
+                &WorkerRequest::Synthesize {
+                    text: text.to_owned(),
+                    voice: voice.to_owned(),
+                    speed,
+                    reference_audio,
+                    reference_text,
+                },
+            )
             .await
-            .map_err(Self::map_worker_io)?
-            .ok_or_else(|| PexError::Worker("worker exited while synthesizing".into()))?;
-        match response {
-            WorkerResponse::AudioChunk {
-                sample_rate,
-                pcm_f32_le_bytes,
-            } => {
-                let bytes = read_raw_frame(&mut worker.stdout)
+            .map_err(Self::map_worker_io)?;
+            let response: WorkerResponse =
+                tokio::time::timeout(WORKER_SYNTH_TIMEOUT, read_json_frame(&mut worker.stdout))
                     .await
+                    .map_err(|_| {
+                        PexError::Worker(format!(
+                            "worker timed out after {}s while synthesizing",
+                            WORKER_SYNTH_TIMEOUT.as_secs()
+                        ))
+                    })?
+                    .map_err(Self::map_worker_io)?
+                    .ok_or_else(|| PexError::Worker("worker exited while synthesizing".into()))?;
+            match response {
+                WorkerResponse::AudioChunk {
+                    sample_rate,
+                    pcm_f32_le_bytes,
+                } => {
+                    let bytes = tokio::time::timeout(
+                        WORKER_SYNTH_TIMEOUT,
+                        read_raw_frame(&mut worker.stdout),
+                    )
+                    .await
+                    .map_err(|_| {
+                        PexError::Worker(format!(
+                            "worker timed out after {}s while reading audio",
+                            WORKER_SYNTH_TIMEOUT.as_secs()
+                        ))
+                    })?
                     .map_err(Self::map_worker_io)?
                     .ok_or_else(|| PexError::Worker("worker omitted audio frame".into()))?;
-                if bytes.len() != pcm_f32_le_bytes {
-                    return Err(PexError::Worker(format!(
-                        "worker announced {pcm_f32_le_bytes} audio bytes but sent {}",
-                        bytes.len()
-                    )));
+                    if bytes.len() != pcm_f32_le_bytes {
+                        Err(PexError::Worker(format!(
+                            "worker announced {pcm_f32_le_bytes} audio bytes but sent {}",
+                            bytes.len()
+                        )))
+                    } else {
+                        Ok((sample_rate, le_bytes_to_f32_vec(&bytes)))
+                    }
                 }
-                Ok((sample_rate, le_bytes_to_f32_vec(&bytes)))
+                WorkerResponse::Error { message } => {
+                    framed_error.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Err(PexError::Worker(message))
+                }
+                other => Err(PexError::Worker(format!(
+                    "unexpected worker response: {other:?}"
+                ))),
             }
-            WorkerResponse::Error { message } => Err(PexError::Worker(message)),
-            other => Err(PexError::Worker(format!(
-                "unexpected worker response: {other:?}"
-            ))),
+        }
+        .await;
+        match result {
+            Ok(audio) => Ok(audio),
+            Err(error) => {
+                if !framed_error.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Never leave a half-consumed frame stream as the live worker.
+                    poison_worker(&mut worker_guard).await;
+                }
+                Err(error)
+            }
         }
     }
 
@@ -221,6 +419,7 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
         model_id: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<u32>>> + Send + 'a>> {
         Box::pin(async move {
+            let config = self.config_snapshot().await;
             let spec =
                 find_model(model_id).ok_or_else(|| PexError::UnknownModel(model_id.into()))?;
             let synthetic =
@@ -232,7 +431,7 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
                 match detected.check_model_fit(
                     spec.estimated_ram_mb,
                     spec.estimated_vram_mb,
-                    self.config.unified_memory_floor_mb,
+                    config.unified_memory_floor_mb,
                 ) {
                     LoadFitDecision::InsufficientMemory {
                         needed_mb,
@@ -273,7 +472,11 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
                 use std::os::unix::process::CommandExt;
                 command.as_std_mut().process_group(0);
             }
-            let mut child = command.spawn().map_err(Self::map_worker_io)?;
+            let mut child = command.spawn().map_err(|e| {
+                PexError::Worker(format!(
+                    "failed to spawn worker: {e} (set PEX_WORKER_BIN to override)"
+                ))
+            })?;
             let pid = child.id();
             let stdin = child
                 .stdin
@@ -288,7 +491,7 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
                 stdin,
                 stdout: BufReader::new(stdout),
             };
-            write_json_frame(
+            if let Err(error) = write_json_frame(
                 &mut handle.stdin,
                 &WorkerRequest::LoadModel {
                     model_id: model_id.to_owned(),
@@ -296,15 +499,41 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
                     use_gpu,
                     threads: self
                         .hardware
-                        .recommended_cpu_threads(self.config.max_cpu_threads),
+                        .recommended_cpu_threads(config.max_cpu_threads),
                 },
             )
             .await
-            .map_err(Self::map_worker_io)?;
-            let response: WorkerResponse = read_json_frame(&mut handle.stdout)
-                .await
-                .map_err(Self::map_worker_io)?
-                .ok_or_else(|| PexError::Worker("worker exited while loading model".into()))?;
+            .map_err(Self::map_worker_io)
+            {
+                signal_process_group(handle.child.id(), libc::SIGKILL);
+                let _ = handle.child.start_kill();
+                let _ = handle.child.wait().await;
+                return Err(error);
+            }
+            let response_result =
+                tokio::time::timeout(WORKER_LOAD_TIMEOUT, read_json_frame(&mut handle.stdout))
+                    .await
+                    .map_err(|_| {
+                        PexError::Worker(format!(
+                            "worker timed out after {}s while loading model",
+                            WORKER_LOAD_TIMEOUT.as_secs()
+                        ))
+                    })
+                    .and_then(|result| result.map_err(Self::map_worker_io))
+                    .and_then(|option| {
+                        option.ok_or_else(|| {
+                            PexError::Worker("worker exited while loading model".into())
+                        })
+                    });
+            let response: WorkerResponse = match response_result {
+                Ok(response) => response,
+                Err(error) => {
+                    signal_process_group(handle.child.id(), libc::SIGKILL);
+                    let _ = handle.child.start_kill();
+                    let _ = handle.child.wait().await;
+                    return Err(error);
+                }
+            };
             match response {
                 WorkerResponse::Loaded { .. } => {
                     *self.worker.lock().await = Some(handle);
@@ -403,6 +632,10 @@ pub struct PexDaemon {
     speech: Mutex<Option<ActiveSpeech>>,
     phase: Mutex<PhaseTracker>,
     jobs: JobRegistry,
+    shutdown_tx: watch::Sender<bool>,
+    // Kept alive so `request_shutdown` still records the flag before the
+    // serve loop subscribes.
+    _shutdown_rx: watch::Receiver<bool>,
 }
 
 impl PexDaemon {
@@ -427,6 +660,7 @@ impl PexDaemon {
             AudioPlayer::new(config.audio_drop_secs)
         };
         let default_speed = config.default_speed;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Arc::new(Self {
             config,
             active_speed: Mutex::new(default_speed),
@@ -436,12 +670,32 @@ impl PexDaemon {
             speech: Mutex::new(None),
             phase: Mutex::new(PhaseTracker::default()),
             jobs: JobRegistry::new(),
+            shutdown_tx,
+            _shutdown_rx: shutdown_rx,
         })
     }
 
     /// Cancellable download/export jobs registered by daemon callers.
     pub fn jobs(&self) -> &JobRegistry {
         &self.jobs
+    }
+
+    fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Resolves once `ShutdownDaemon` has been honored (subscribe point for
+    /// other servers sharing this daemon, e.g. HTTP graceful shutdown).
+    pub(crate) async fn wait_for_shutdown(&self) {
+        let mut rx = self.shutdown_tx.subscribe();
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     async fn cancel_speech(&self) {
@@ -536,6 +790,21 @@ impl PexDaemon {
         }
     }
 
+    /// Reload the effective config and push the runtime-tunable values into
+    /// the lifecycle manager, audio player, and worker backend so edits to
+    /// `config.toml` take effect without a daemon restart. In test-synth
+    /// mode this keeps the startup config (see `effective_config`) and only
+    /// re-applies those same values.
+    async fn refresh_runtime_config(&self) -> PexConfig {
+        let config = self.effective_config();
+        self.lifecycle
+            .set_idle_timeout(Duration::from_secs(config.idle_unload_secs));
+        self.audio
+            .set_drop_after(Duration::from_secs(config.audio_drop_secs));
+        self.worker.set_config(config.clone()).await;
+        config
+    }
+
     async fn choose_model(&self, config: &PexConfig, explicit: Option<String>) -> String {
         if let Some(id) = explicit {
             return id;
@@ -565,13 +834,13 @@ impl PexDaemon {
         speed: Option<f32>,
         app_id: Option<String>,
     ) -> Result<()> {
+        let config = self.refresh_runtime_config().await;
         self.cancel_speech().await;
         {
             let mut tracker = self.phase.lock().await;
             tracker.reset();
             tracker.explicit = Some(DaemonPhase::Capturing);
         }
-        let config = self.effective_config();
         let rules = RulesConfig::load_or_default().unwrap_or_default();
         let prepared = prepare_speech(&text, app_id.as_deref(), &config.hygiene, &rules);
         let base_model = self
@@ -598,8 +867,8 @@ impl PexDaemon {
         }
         let cleaned = hook.text;
         let model_id = hook.model_id.unwrap_or(base_model);
-        let voice = hook.voice.unwrap_or(base_voice);
-        let speed = hook.speed.unwrap_or(base_speed);
+        let voice = resolve_supported_voice(&model_id, hook.voice.unwrap_or(base_voice));
+        let speed = clamp_speed(hook.speed.unwrap_or(base_speed), active_speed);
         let synthetic =
             self.worker.test_synth || std::env::var("PEX_WORKER_TEST_SYNTH").as_deref() == Ok("1");
         if !synthetic {
@@ -657,6 +926,20 @@ impl PexDaemon {
                 for chunk in window {
                     chunk_index += 1;
                     daemon.phase.lock().await.synth_chunk = chunk_index;
+                    if !first_chunk {
+                        // Backpressure: pause synthesis while too much audio is
+                        // already queued ahead of playback. Plain sleeps keep the
+                        // loop cancellable via task abort.
+                        loop {
+                            let snapshot = audio.snapshot().await;
+                            let queued_ahead =
+                                snapshot.total_chunks.saturating_sub(snapshot.current_chunk);
+                            if queued_ahead <= MAX_QUEUED_AHEAD {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
                     let (sample_rate, samples) =
                         match worker.synthesize(&chunk.text, &voice, speed).await {
                             Ok(audio) => audio,
@@ -702,10 +985,11 @@ impl PexDaemon {
                 }
                 drop(lease);
             }
-            if first_chunk && !startup_buffer.is_empty() {
-                if let Err(error) = audio.enqueue_segments(startup_buffer, true).await {
-                    tracing::error!("audio enqueue failed: {error}");
-                }
+            if first_chunk
+                && !startup_buffer.is_empty()
+                && let Err(error) = audio.enqueue_segments(startup_buffer, true).await
+            {
+                tracing::error!("audio enqueue failed: {error}");
             }
         });
         *self.speech.lock().await = Some(ActiveSpeech { handle: task });
@@ -900,6 +1184,9 @@ impl PexDaemon {
                 self.cancel_speech().await;
                 self.reset_phase().await;
                 let _ = self.lifecycle.force_unload().await;
+                // The shutdown signal is fired by the serve loop only after
+                // this response has been written to the client, so the
+                // caller reliably receives the Ok before the loop exits.
                 DaemonResponse::Ok {
                     message: "daemon shutdown requested".into(),
                 }
@@ -930,16 +1217,20 @@ impl PexDaemon {
         voice: Option<String>,
         speed: Option<f32>,
     ) -> Result<(u32, Vec<f32>)> {
-        let config = self.effective_config();
+        let config = self.refresh_runtime_config().await;
         let rules = RulesConfig::load_or_default().unwrap_or_default();
         let prepared = prepare_speech(text, None, &config.hygiene, &rules);
         let chosen_model = self
             .choose_model(&config, model_id.or(prepared.model_id))
             .await;
-        let chosen_voice = voice
-            .or(prepared.voice)
-            .unwrap_or_else(|| config.default_voice.clone());
-        let chosen_speed = speed.or(prepared.speed).unwrap_or(config.default_speed);
+        let chosen_voice = resolve_supported_voice(
+            &chosen_model,
+            voice
+                .or(prepared.voice)
+                .unwrap_or_else(|| config.default_voice.clone()),
+        );
+        let raw_speed = speed.or(prepared.speed).unwrap_or(config.default_speed);
+        let chosen_speed = clamp_speed(raw_speed, config.default_speed);
         let plan = plan_chunks_and_bursts(
             &prepared.cleaned_text,
             config.burst_short_max_chars,
@@ -970,54 +1261,127 @@ impl PexDaemon {
         speed: Option<f32>,
         out_path: &Path,
     ) -> Result<()> {
-        let mut export_list = Vec::with_capacity(chapters.len());
-        let mut sample_rate = 24_000;
+        // Synthesize one chapter at a time, spilling each to a temp WAV so
+        // the whole book's samples are never resident at once. Spills are
+        // removed on every path below.
+        let mut spills: Vec<SpilledChapter> = Vec::with_capacity(chapters.len());
+        let mut sample_rate: Option<u32> = None;
+        let mut result: Result<()> = Ok(());
         for chapter in chapters {
-            let (rate, ch_samples) = self
+            let (rate, samples) = match self
                 .synthesize_buffer(&chapter.text, model_id.clone(), voice.clone(), speed)
-                .await?;
-            sample_rate = rate;
-            export_list.push(ExportChapter {
-                title: chapter.title.clone(),
-                samples: ch_samples,
-            });
+                .await
+            {
+                Ok(audio) => audio,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            if let Some(expected) = sample_rate.filter(|expected| *expected != rate) {
+                result = Err(PexError::Audio(format!(
+                    "chapter '{}' synthesized at {rate} Hz but earlier chapters used {expected} Hz; all chapters must share a sample rate",
+                    chapter.title
+                )));
+                break;
+            }
+            sample_rate = Some(rate);
+            let sample_count = samples.len();
+            match create_spill_wav(rate, &samples) {
+                Ok(path) => spills.push(SpilledChapter {
+                    title: chapter.title.clone(),
+                    path,
+                    sample_count,
+                }),
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
         }
-        export_chapters(out_path, sample_rate, &export_list, book_title)
+        if result.is_ok() {
+            result = export_spilled_chapters(
+                out_path,
+                sample_rate.unwrap_or(24_000),
+                &spills,
+                book_title,
+            );
+        }
+        for spill in &spills {
+            let _ = std::fs::remove_file(&spill.path);
+        }
+        result
     }
 
     pub async fn serve_unix_socket(self: Arc<Self>, socket_path: &Path) -> Result<()> {
         if let Some(parent) = socket_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
+            // Tighten the runtime dir to owner-only. The shared system temp
+            // dir itself (a socket placed directly in it) is left untouched.
+            if parent != std::env::temp_dir().as_path() {
+                chmod_best_effort(parent, 0o700);
+            }
         }
-        if socket_path.exists() {
-            tokio::fs::remove_file(socket_path).await?;
+        if std::fs::symlink_metadata(socket_path).is_ok() {
+            // Single instance: a live socket answers a connect probe, a stale
+            // file does not and may be removed.
+            if tokio::net::UnixStream::connect(socket_path).await.is_ok() {
+                return Err(PexError::Worker(format!(
+                    "daemon already running: socket {} is already in use",
+                    socket_path.display()
+                )));
+            }
+            match tokio::fs::remove_file(socket_path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         let listener = UnixListener::bind(socket_path)?;
+        chmod_best_effort(socket_path, 0o600);
         let mpris_socket = socket_path.to_path_buf();
         tokio::spawn(async move {
             if let Err(err) = pex_platform::mpris::serve_mpris_at(&mpris_socket).await {
                 tracing::debug!("MPRIS2 disabled: {err}");
             }
         });
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
         loop {
-            let (mut stream, _) = listener.accept().await?;
-            let daemon = Arc::clone(&self);
-            tokio::spawn(async move {
-                loop {
-                    let request: Option<DaemonRequest> = match read_json_frame(&mut stream).await {
-                        Ok(request) => request,
-                        Err(error) => {
-                            tracing::debug!("daemon socket request failed: {error}");
-                            break;
-                        }
-                    };
-                    let Some(request) = request else { break };
-                    let response = daemon.handle_request(request).await;
-                    if write_json_frame(&mut stream, &response).await.is_err() {
-                        break;
-                    }
+            if *shutdown_rx.borrow() {
+                return Ok(());
+            }
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    let _ = changed;
+                    return Ok(());
                 }
-            });
+                accepted = listener.accept() => {
+                    let (mut stream, _) = accepted?;
+                    let daemon = Arc::clone(&self);
+                    tokio::spawn(async move {
+                        loop {
+                            let request: Option<DaemonRequest> = match read_json_frame(&mut stream).await {
+                                Ok(request) => request,
+                                Err(error) => {
+                                    tracing::debug!("daemon socket request failed: {error}");
+                                    break;
+                                }
+                            };
+                            let Some(request) = request else { break };
+                            let is_shutdown =
+                                matches!(request, DaemonRequest::ShutdownDaemon);
+                            let response = daemon.handle_request(request).await;
+                            if write_json_frame(&mut stream, &response).await.is_err() {
+                                break;
+                            }
+                            if is_shutdown {
+                                daemon.request_shutdown();
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
         }
     }
 }
@@ -1045,8 +1409,10 @@ mod tests {
     }
 
     fn daemon() -> Arc<PexDaemon> {
-        let mut config = PexConfig::default();
-        config.idle_unload_secs = 60;
+        let config = PexConfig {
+            idle_unload_secs: 60,
+            ..Default::default()
+        };
         PexDaemon::new(config, test_hardware(), true, true)
     }
 
@@ -1219,6 +1585,99 @@ mod tests {
     }
 
     #[test]
+    fn clamp_speed_clamps_finite_and_falls_back_for_non_finite() {
+        assert_eq!(clamp_speed(0.1, 1.0), 0.5);
+        assert_eq!(clamp_speed(4.0, 1.0), 3.0);
+        assert_eq!(clamp_speed(1.25, 1.0), 1.25);
+        assert_eq!(clamp_speed(f32::NAN, 1.5), 1.5);
+        assert_eq!(clamp_speed(f32::INFINITY, 0.25), 0.5);
+        assert_eq!(clamp_speed(f32::NEG_INFINITY, f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn unsupported_voice_falls_back_unless_cloned() {
+        // kokoro-82m-int8 ships only af_heart after the catalog trim.
+        assert_eq!(
+            fallback_unsupported_voice("kokoro-82m-int8", "bf_emma".into(), false),
+            "af_heart"
+        );
+        assert_eq!(
+            fallback_unsupported_voice("kokoro-82m-int8", "af_heart".into(), false),
+            "af_heart"
+        );
+        // A cloned profile always passes through, even off-catalog.
+        assert_eq!(
+            fallback_unsupported_voice("kokoro-82m-int8", "my-clone".into(), true),
+            "my-clone"
+        );
+        // Unknown models are left alone (the unknown-model error follows).
+        assert_eq!(
+            fallback_unsupported_voice("no-such-model", "bf_emma".into(), false),
+            "bf_emma"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_runtime_config_pushes_values_into_runtime() {
+        let daemon = daemon();
+        let updated = PexConfig {
+            idle_unload_secs: 7,
+            audio_drop_secs: 9,
+            max_cpu_threads: Some(3),
+            ..Default::default()
+        };
+        daemon.worker.set_config(updated.clone()).await;
+        // Test-synth mode keeps the startup config, so refresh re-applies
+        // the daemon's own config rather than `updated`.
+        let config = daemon.refresh_runtime_config().await;
+        assert_eq!(config.idle_unload_secs, 60);
+        assert_eq!(
+            daemon.lifecycle.idle_timeout(),
+            Duration::from_secs(config.idle_unload_secs)
+        );
+        assert_eq!(daemon.worker.config_snapshot().await.idle_unload_secs, 60);
+    }
+
+    #[tokio::test]
+    async fn synthesize_chapters_writes_spilled_export_to_wav() {
+        let daemon = daemon();
+        let out_path = std::env::temp_dir().join(format!(
+            "pex-daemon-chapters-{}-{}.wav",
+            std::process::id(),
+            SPILL_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let chapters = vec![
+            Chapter {
+                title: "Opening".into(),
+                text: "A first chapter for the spill export test.".into(),
+            },
+            Chapter {
+                title: "Second".into(),
+                text: "A second chapter for the spill export test.".into(),
+            },
+        ];
+        daemon
+            .synthesize_chapters(
+                &chapters,
+                Some("Test book"),
+                Some("kokoro-82m-int8".into()),
+                None,
+                Some(1.0),
+                &out_path,
+            )
+            .await
+            .unwrap();
+        let bytes = std::fs::read(&out_path).unwrap();
+        assert!(bytes.starts_with(b"RIFF"), "expected WAV output");
+        assert!(
+            bytes.len() > 44,
+            "expected audio frames, got {} bytes",
+            bytes.len()
+        );
+        std::fs::remove_file(out_path).unwrap();
+    }
+
+    #[test]
     fn preview_text_is_whitespace_normalized_and_capped() {
         assert_eq!(preview_of("   "), None);
         assert_eq!(preview_of("hello   world\n"), Some("hello world".into()));
@@ -1297,6 +1756,69 @@ mod tests {
         let _ = tokio::fs::remove_file(path).await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_is_private_single_instance_and_shutdown_ends_serve_loop() {
+        use std::os::unix::fs::MetadataExt;
+        let first_daemon = daemon();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("pex-daemon-test-{}-{nanos}", std::process::id()));
+        let path = dir.join("pex.sock");
+        let serve_path = path.clone();
+        let server_daemon = Arc::clone(&first_daemon);
+        let server =
+            tokio::spawn(async move { server_daemon.serve_unix_socket(&serve_path).await });
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let socket_mode = std::fs::metadata(&path).ok().map(|m| m.mode() & 0o777);
+                if socket_mode == Some(0o600) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().mode() & 0o777,
+            0o700,
+            "runtime dir should be private"
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+
+        // A second daemon must not steal a live socket.
+        let second = daemon();
+        let err = timeout(Duration::from_secs(2), second.serve_unix_socket(&path))
+            .await
+            .expect("second serve should fail fast, not hang")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("daemon already running"),
+            "unexpected error: {err}"
+        );
+
+        // Shutdown over the socket: the client must receive its Ok reply
+        // before the serve loop exits.
+        let mut client = UnixStream::connect(&path).await.unwrap();
+        write_json_frame(&mut client, &DaemonRequest::ShutdownDaemon)
+            .await
+            .unwrap();
+        let response: DaemonResponse = read_json_frame(&mut client).await.unwrap().unwrap();
+        assert!(matches!(response, DaemonResponse::Ok { .. }));
+        let joined = timeout(Duration::from_secs(2), server)
+            .await
+            .expect("serve loop should end after shutdown");
+        assert!(
+            matches!(joined, Ok(Ok(()))),
+            "serve loop result: {joined:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn python_worker_synthesizes_and_offloads_on_unload() {
         let daemon = daemon();
@@ -1364,6 +1886,60 @@ mod tests {
         let bytes = resp.bytes().await.unwrap();
         assert!(bytes.starts_with(b"RIFF"));
         let _ = daemon.handle_request(DaemonRequest::UnloadModel).await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn http_speech_validates_before_synthesis_and_hides_synthesis_errors() {
+        use axum::http::StatusCode;
+        let daemon = daemon();
+        let app = crate::http::router(Arc::clone(&daemon));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://{addr}/v1/audio/speech");
+        let client = reqwest::Client::new();
+
+        // Unsupported format is rejected before synthesis, even with a bad model.
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "model": "no-such-model",
+            "input": "Hello.",
+            "response_format": "ogg"
+        }))
+        .unwrap();
+        let resp = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            resp.text()
+                .await
+                .unwrap()
+                .contains("unsupported response_format")
+        );
+
+        // Synthesis failures are 500 with a generic body (no internal detail).
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "model": "no-such-model",
+            "input": "Hello.",
+            "response_format": "wav"
+        }))
+        .unwrap();
+        let resp = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, "speech synthesis failed");
+        assert!(!body.contains("no-such-model"));
         srv.abort();
     }
 }

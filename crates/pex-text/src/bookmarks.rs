@@ -1,6 +1,9 @@
 use pex_core::{Result, config::PexConfig};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
@@ -33,11 +36,7 @@ impl BookmarkStore {
         }
     }
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
-        Ok(())
+        write_atomic(path, &serde_json::to_vec_pretty(self)?)
     }
     pub fn get(&self, source: &str) -> Option<&Bookmark> {
         self.bookmarks.iter().find(|b| b.source == source)
@@ -53,6 +52,24 @@ impl BookmarkStore {
             self.bookmarks.push(bookmark);
         }
     }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Write via a temp file in the same directory, then rename over `path`,
+/// so a crash mid-write cannot leave a truncated bookmarks file behind.
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{counter}", std::process::id()));
+    std::fs::write(&tmp, contents)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

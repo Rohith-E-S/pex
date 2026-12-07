@@ -33,8 +33,18 @@ pub fn router(daemon: Arc<PexDaemon>) -> Router {
 }
 
 pub async fn serve_http(daemon: Arc<PexDaemon>, addr: SocketAddr) -> pex_core::Result<()> {
+    if !addr.ip().is_loopback() {
+        tracing::warn!(
+            "binding pex HTTP server to non-loopback address {addr}; the speech API is unauthenticated"
+        );
+        eprintln!(
+            "warning: pex HTTP server binding non-loopback address {addr}; the speech API is unauthenticated"
+        );
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let shutdown_daemon = Arc::clone(&daemon);
     axum::serve(listener, router(daemon))
+        .with_graceful_shutdown(async move { shutdown_daemon.wait_for_shutdown().await })
         .await
         .map_err(|e| pex_core::PexError::Worker(format!("http server failed: {e}")))
 }
@@ -66,6 +76,38 @@ async fn models_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "object": "list", "data": data }))
 }
 
+/// Reserve a uniquely-named export file under `temp_dir` (pid + counter +
+/// nanos) without following a pre-existing/symlinked path.
+fn create_export_temp_file(ext: &str) -> std::io::Result<std::path::PathBuf> {
+    for _ in 0..32 {
+        let id = HTTP_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "pex-http-{}-{id}-{nanos}.{ext}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(_) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique temp file",
+    ))
+}
+
 async fn speech_handler(
     State(daemon): State<Arc<PexDaemon>>,
     Json(req): Json<SpeechRequest>,
@@ -78,26 +120,11 @@ async fn speech_handler(
         .as_deref()
         .unwrap_or("wav")
         .to_ascii_lowercase();
-    let (sample_rate, samples) = match daemon
-        .synthesize_buffer(&req.input, req.model, req.voice, req.speed)
-        .await
-    {
-        Ok(res) => res,
-        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
-    };
-
-    if fmt == "pcm" {
-        let bytes = f32_slice_to_le_bytes(&samples);
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "audio/pcm")
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    }
-
+    // Validate the format before paying for synthesis.
     let ext = match fmt.as_str() {
         "wav" => "wav",
         "mp3" => "mp3",
+        "pcm" => "pcm",
         other => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -106,21 +133,48 @@ async fn speech_handler(
                 .into_response();
         }
     };
-    let id = HTTP_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!("pex-http-{}-{id}.{ext}", std::process::id()));
+    let (sample_rate, samples) = match daemon
+        .synthesize_buffer(&req.input, req.model, req.voice, req.speed)
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::error!("http speech synthesis failed: {err}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "speech synthesis failed").into_response();
+        }
+    };
+
+    if ext == "pcm" {
+        let bytes = f32_slice_to_le_bytes(&samples);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "audio/pcm")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let tmp = match create_export_temp_file(ext) {
+        Ok(path) => path,
+        Err(err) => {
+            tracing::error!("http speech export failed: {err}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "audio export failed").into_response();
+        }
+    };
     let chapters = [ExportChapter {
         title: "Speech".into(),
         samples,
     }];
     if let Err(err) = export_chapters(&tmp, sample_rate, &chapters, None) {
+        tracing::error!("http speech export failed: {err}");
         let _ = std::fs::remove_file(&tmp);
-        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        return (StatusCode::INTERNAL_SERVER_ERROR, "audio export failed").into_response();
     }
     let bytes = match tokio::fs::read(&tmp).await {
         Ok(b) => b,
         Err(err) => {
+            tracing::error!("http speech export failed: {err}");
             let _ = std::fs::remove_file(&tmp);
-            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            return (StatusCode::INTERNAL_SERVER_ERROR, "audio export failed").into_response();
         }
     };
     let _ = std::fs::remove_file(&tmp);

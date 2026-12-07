@@ -4,7 +4,7 @@ use pex_core::{PexError, config::PexConfig};
 use rquickjs::{CatchResultExt, Context, Runtime};
 use serde::Deserialize;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -94,11 +94,12 @@ pub fn run_before_speak_hook(
     let runtime = Runtime::new().map_err(js_error)?;
     runtime.set_memory_limit(16 * 1024 * 1024);
     runtime.set_max_stack_size(512 * 1024);
-    let deadline = Instant::now() + Duration::from_millis(200);
+    let deadline = Instant::now() + Duration::from_secs(1);
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
 
     let context = Context::full(&runtime).map_err(js_error)?;
-    let result = context.with(|ctx| {
+
+    context.with(|ctx| {
         let script = format!("{}\n; void 0;", transpile_ts_config(script_source));
         ctx.eval::<(), _>(script)
             .catch(&ctx)
@@ -122,11 +123,14 @@ pub fn run_before_speak_hook(
         let value: serde_json::Value = serde_json::from_str(&serialized)
             .map_err(|e| PexError::Config(format!("invalid hook result: {e}")))?;
         outcome_from_value(value, text)
-    });
-    result
+    })
 }
 
 /// Load and run the user hook if a config file exists, otherwise pass text through.
+///
+/// Fail-soft: an unreadable, throwing, or timed-out hook must not fail speech,
+/// so any hook error is logged and the original text passes through unchanged.
+/// [`run_before_speak_hook`] remains strict for callers/tests that want the error.
 pub fn maybe_run_before_speak(text: &str, ctx: &SpeakHookContext) -> pex_core::Result<HookOutcome> {
     let ts_path = config_ts_path();
     let path = if ts_path.exists() {
@@ -134,11 +138,28 @@ pub fn maybe_run_before_speak(text: &str, ctx: &SpeakHookContext) -> pex_core::R
     } else {
         ts_path.with_extension("js")
     };
+    Ok(maybe_run_from(&path, text, ctx))
+}
+
+/// Run the hook at `path` if present; on any failure, log and pass text through.
+pub fn maybe_run_from(path: &Path, text: &str, ctx: &SpeakHookContext) -> HookOutcome {
     if !path.exists() {
-        return Ok(HookOutcome::passthrough(text));
+        return HookOutcome::passthrough(text);
     }
-    let source = std::fs::read_to_string(path)?;
-    run_before_speak_hook(&source, text, ctx)
+    let result = std::fs::read_to_string(path)
+        .map_err(|e| PexError::Config(e.to_string()))
+        .and_then(|source| run_before_speak_hook(&source, text, ctx));
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "before-speak hook failed; speaking the original text"
+            );
+            HookOutcome::passthrough(text)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -221,6 +242,31 @@ mod tests {
         .unwrap();
         assert!(skip_result.skip);
         assert_eq!(skip_result.text, "hello");
+    }
+
+    #[test]
+    fn maybe_run_from_passes_through_when_hook_throws() {
+        let path = std::env::temp_dir().join(format!("pex-hook-throw-{}.ts", std::process::id()));
+        std::fs::write(
+            &path,
+            "export default { onBeforeSpeak() { throw new Error('boom'); } };",
+        )
+        .unwrap();
+        let got = maybe_run_from(&path, "hello", &test_context());
+        assert_eq!(got.text, "hello");
+        assert!(!got.skip);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn maybe_run_from_passes_through_when_hook_unreadable_or_missing() {
+        let dir = std::env::temp_dir();
+        // A directory cannot be read as the hook source.
+        let got = maybe_run_from(&dir, "hello", &test_context());
+        assert_eq!(got.text, "hello");
+        let missing = dir.join(format!("pex-hook-missing-{}.ts", std::process::id()));
+        let got = maybe_run_from(&missing, "hello", &test_context());
+        assert_eq!(got.text, "hello");
     }
 
     #[test]

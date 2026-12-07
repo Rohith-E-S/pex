@@ -77,6 +77,42 @@ class WorkerTests(unittest.TestCase):
         _, fast = self.synthesize("duration check", speed=2.0)
         self.assertAlmostEqual(len(normal) / len(fast), 2.0, delta=0.02)
 
+    def test_invalid_speed_is_rejected_and_worker_recovers(self) -> None:
+        self.stdin.write(request("synthesize", text="hello", voice="reference", speed=float("nan"), reference_audio=None, reference_text=None))
+        self.stdin.flush()
+        response = json.loads(read_frame(self.stdout))
+        self.assertEqual(response["type"], "error")
+        self.assertIn("speed", response["message"])
+        # The framing is intact: a valid request still synthesizes.
+        ok, pcm = self.synthesize("hello again")
+        self.assertEqual(ok["type"], "audio_chunk")
+        self.assertGreater(len(pcm), 0)
+
+    def test_failed_engine_load_errors_and_worker_still_shuts_down(self) -> None:
+        env = os.environ.copy()
+        env.pop("PEX_WORKER_TEST_SYNTH", None)
+        process = subprocess.Popen(
+            [sys.executable, str(WORKER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+        )
+        try:
+            assert process.stdin is not None and process.stdout is not None
+            process.stdin.write(request("load_model", model_id="qwen3-tts-bogus", model_dir="/unused", use_gpu=False, threads=1))
+            process.stdin.flush()
+            response = json.loads(read_frame(process.stdout))
+            self.assertEqual(response["type"], "error")
+            self.assertIn("qwen3", response["message"])
+            process.stdin.write(request("shutdown"))
+            process.stdin.flush()
+            self.assertEqual(json.loads(read_frame(process.stdout)), {"type": "bye"})
+            self.assertEqual(process.wait(timeout=5), 0)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+
     def test_shutdown_is_clean(self) -> None:
         self.stdin.write(request("shutdown"))
         self.stdin.flush()

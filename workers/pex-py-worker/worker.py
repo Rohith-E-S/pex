@@ -21,6 +21,27 @@ _backend: str | None = None
 _engine: Any = None
 _torch: Any = None
 _test_mode = False
+# Buffered writer over a dup of the real stdout fd. At startup fd 1 is
+# redirected to stderr (see `_init_protocol_writer`), so engine libraries
+# printing to stdout can never corrupt protocol framing; protocol frames
+# go to the saved fd, which is the same pipe the client reads.
+_protocol_writer: Any = None
+
+
+def _init_protocol_writer() -> None:
+    global _protocol_writer
+    if _protocol_writer is not None:
+        return
+    try:
+        saved_fd = os.dup(1)
+    except OSError:
+        _protocol_writer = sys.stdout.buffer
+        return
+    try:
+        os.dup2(2, 1)
+    except OSError:
+        pass
+    _protocol_writer = os.fdopen(saved_fd, "wb")
 
 
 def _read_exact(stream: Any, size: int) -> bytes | None:
@@ -46,7 +67,7 @@ def read_frame(stream: Any) -> bytes | None:
 def write_raw_frame(payload: bytes) -> None:
     if len(payload) > 0xFFFFFFFF:
         raise ValueError("frame too large")
-    out = sys.stdout.buffer
+    out = _protocol_writer if _protocol_writer is not None else sys.stdout.buffer
     out.write(struct.pack("<I", len(payload)))
     out.write(payload)
     out.flush()
@@ -93,7 +114,7 @@ def _load_model(request: dict[str, Any]) -> dict[str, Any]:
         return {"type": "loaded", "model_id": model_id, "sample_rate": SAMPLE_RATE, "backend": _backend}
     try:
         _torch = importlib.import_module("torch")
-    except ImportError:
+    except Exception:
         _torch = None
     device = _select_device(use_gpu)
     try:
@@ -120,6 +141,12 @@ def _load_model(request: dict[str, Any]) -> dict[str, Any]:
         return {
             "type": "error",
             "message": f"The {label} Python engine is unavailable ({exc}). Install it with `pex models setup-worker {label}`.",
+        }
+    except Exception as exc:
+        _engine = None
+        return {
+            "type": "error",
+            "message": f"Failed to load the {label} Python engine ({type(exc).__name__}): {exc}",
         }
     _loaded_model, _backend = model_id, label
     return {"type": "loaded", "model_id": model_id, "sample_rate": rate, "backend": label}
@@ -185,7 +212,15 @@ def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
         pcm = _synthesize_test(request)
         return {"type": "audio_chunk", "sample_rate": SAMPLE_RATE, "pcm_f32_le_bytes": len(pcm)}, pcm
     text = str(request.get("text", ""))
-    speed = float(request.get("speed", 1.0) or 1.0)
+    raw_speed = request.get("speed", 1.0)
+    if raw_speed is None:
+        raw_speed = 1.0
+    try:
+        speed = float(raw_speed)
+    except (TypeError, ValueError):
+        return {"type": "error", "message": "speed must be a finite positive number"}, None
+    if not math.isfinite(speed) or speed <= 0:
+        return {"type": "error", "message": "speed must be a finite positive number"}, None
     ref_audio = request.get("reference_audio")
     ref_text = request.get("reference_text") or ""
     if _backend == "f5-tts":
@@ -230,6 +265,7 @@ def _unload() -> None:
 
 
 def main() -> int:
+    _init_protocol_writer()
     while True:
         try:
             payload = read_frame(sys.stdin.buffer)

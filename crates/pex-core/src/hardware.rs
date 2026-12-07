@@ -100,9 +100,27 @@ impl HardwareProfile {
         let live_avail_ram = read_proc_meminfo()
             .map(|(_, a)| a)
             .unwrap_or(self.available_ram_mb);
+        self.check_model_fit_with_available(
+            required_ram_mb,
+            required_vram_mb,
+            unified_floor_mb,
+            live_avail_ram,
+        )
+    }
 
+    /// Fit check against an explicit available-RAM figure. Split out so
+    /// tests are hermetic and do not depend on the host's live memory.
+    pub(crate) fn check_model_fit_with_available(
+        &self,
+        required_ram_mb: u64,
+        required_vram_mb: Option<u64>,
+        unified_floor_mb: u64,
+        live_avail_ram: u64,
+    ) -> LoadFitDecision {
         if self.unified_memory {
-            let needed_with_floor = required_vram_mb.unwrap_or(required_ram_mb) + unified_floor_mb;
+            let needed_with_floor = required_vram_mb
+                .unwrap_or(required_ram_mb)
+                .saturating_add(unified_floor_mb);
             if live_avail_ram >= needed_with_floor {
                 return match self.gpu_backend {
                     GpuBackend::None => LoadFitDecision::FallbackCpu {
@@ -117,7 +135,7 @@ impl HardwareProfile {
             } else {
                 unified_floor_mb.min(1024)
             };
-            if live_avail_ram >= required_ram_mb + cpu_floor {
+            if live_avail_ram >= required_ram_mb.saturating_add(cpu_floor) {
                 return LoadFitDecision::FallbackCpu {
                     reason: format!(
                         "unified memory tight ({live_avail_ram} MB free < {needed_with_floor} MB needed with floor)"
@@ -125,39 +143,40 @@ impl HardwareProfile {
                 };
             }
             return LoadFitDecision::InsufficientMemory {
-                needed_mb: required_ram_mb + cpu_floor,
+                needed_mb: required_ram_mb.saturating_add(cpu_floor),
                 available_mb: live_avail_ram,
             };
         }
 
         // Discrete GPU or CPU-only host
         if let (Some(need_vram), Some(free_vram)) = (required_vram_mb, self.free_vram_mb) {
-            if self.gpu_backend != GpuBackend::None && free_vram >= need_vram + 256 {
-                if live_avail_ram >= required_ram_mb.min(1024) + 512 {
-                    return LoadFitDecision::FitsGpu;
-                }
+            if self.gpu_backend != GpuBackend::None
+                && free_vram >= need_vram.saturating_add(256)
+                && live_avail_ram >= required_ram_mb.min(1024).saturating_add(512)
+            {
+                return LoadFitDecision::FitsGpu;
             }
-            if live_avail_ram >= required_ram_mb + 1024 {
+            if live_avail_ram >= required_ram_mb.saturating_add(1024) {
                 return LoadFitDecision::FallbackCpu {
                     reason: format!(
                         "free VRAM low ({free_vram} MB free < {} MB needed)",
-                        need_vram + 256
+                        need_vram.saturating_add(256)
                     ),
                 };
             }
             return LoadFitDecision::InsufficientMemory {
-                needed_mb: required_ram_mb + 1024,
+                needed_mb: required_ram_mb.saturating_add(1024),
                 available_mb: live_avail_ram,
             };
         }
 
-        if live_avail_ram >= required_ram_mb + 512 {
+        if live_avail_ram >= required_ram_mb.saturating_add(512) {
             LoadFitDecision::FallbackCpu {
                 reason: "no discrete GPU VRAM detected".to_string(),
             }
         } else {
             LoadFitDecision::InsufficientMemory {
-                needed_mb: required_ram_mb + 512,
+                needed_mb: required_ram_mb.saturating_add(512),
                 available_mb: live_avail_ram,
             }
         }
@@ -202,18 +221,15 @@ fn detect_gpu_and_unified(
             "--format=csv,noheader,nounits",
         ])
         .output()
+        && out.status.success()
     {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = txt.lines().next() {
-                let parts: Vec<_> = line.split(',').map(|s| s.trim()).collect();
-                if parts.len() == 2 {
-                    if let (Ok(total), Ok(free)) =
-                        (parts[0].parse::<u64>(), parts[1].parse::<u64>())
-                    {
-                        return (GpuBackend::Cuda, Some(total), Some(free), false);
-                    }
-                }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = txt.lines().next() {
+            let parts: Vec<_> = line.split(',').map(|s| s.trim()).collect();
+            if parts.len() == 2
+                && let (Ok(total), Ok(free)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>())
+            {
+                return (GpuBackend::Cuda, Some(total), Some(free), false);
             }
         }
     }
@@ -229,23 +245,22 @@ fn detect_gpu_and_unified(
             let dev_dir = entry.path().join("device");
             let vram_total_path = dev_dir.join("mem_info_vram_total");
             let vram_used_path = dev_dir.join("mem_info_vram_used");
-            if vram_total_path.exists() {
-                if let Ok(total_bytes) = fs::read_to_string(&vram_total_path)
+            if vram_total_path.exists()
+                && let Ok(total_bytes) = fs::read_to_string(&vram_total_path)
                     .ok()
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .ok_or(())
-                {
-                    let total_mb = total_bytes / (1024 * 1024);
-                    let used_mb = fs::read_to_string(&vram_used_path)
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .map(|b| b / (1024 * 1024))
-                        .unwrap_or(0);
-                    let free_mb = total_mb.saturating_sub(used_mb);
-                    // Small carved-out UMA (<= 2048 MB) or AMD APU often shares system RAM
-                    let is_apu = total_mb <= 2048 && total_ram_mb <= 32768;
-                    return (GpuBackend::Rocm, Some(total_mb), Some(free_mb), is_apu);
-                }
+            {
+                let total_mb = total_bytes / (1024 * 1024);
+                let used_mb = fs::read_to_string(&vram_used_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|b| b / (1024 * 1024))
+                    .unwrap_or(0);
+                let free_mb = total_mb.saturating_sub(used_mb);
+                // Small carved-out UMA (<= 2048 MB) or AMD APU often shares system RAM
+                let is_apu = total_mb <= 2048 && total_ram_mb <= 32768;
+                return (GpuBackend::Rocm, Some(total_mb), Some(free_mb), is_apu);
             }
             if is_apple_drm(&dev_dir) || is_apple_cpu(cpuinfo) {
                 return (
@@ -339,7 +354,9 @@ mod tests {
             tier: HardwareTier::Tier0Cpu,
         };
         // A heavy 2500 MB model cannot fit above unified floor on an 8GB M1 when ~1.9GB is free.
-        let decision = profile.check_model_fit(2500, Some(2500), 2560);
+        // Pass the available figure explicitly: check_model_fit re-reads the
+        // live host memory, which would make this test machine-dependent.
+        let decision = profile.check_model_fit_with_available(2500, Some(2500), 2560, 1900);
         assert!(matches!(
             decision,
             LoadFitDecision::InsufficientMemory { .. }

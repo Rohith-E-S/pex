@@ -308,7 +308,6 @@ Return `null`/nothing to pass text through, a string to replace the text, or an 
 | `default_model` | `kokoro-82m-int8` | The one model used for speech (legacy `default_short_model` / `default_long_model` keys are merged into this on load) |
 | `default_voice` | `af_heart` | Initial voice |
 | `default_speed` | `1.0` | Initial speed (0.5–3.0 at runtime) |
-| `short_text_char_limit` | `500` | Threshold for the short-model path |
 | `idle_unload_secs` | `60` | Idle time before the model is unloaded |
 | `audio_drop_secs` | `5` | Idle time before the audio device is released |
 | `unified_memory_floor_mb` | `2560` | Headroom kept free on unified-memory systems |
@@ -326,7 +325,6 @@ Return `null`/nothing to pass text through, a string to replace the text, or an 
 default_model = "kokoro-82m-int8"
 default_voice = "af_heart"
 default_speed = 1.0
-short_text_char_limit = 500
 idle_unload_secs = 60
 audio_drop_secs = 5
 unified_memory_floor_mb = 2560

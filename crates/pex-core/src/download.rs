@@ -2,12 +2,13 @@ use crate::catalog::ModelSpec;
 use crate::{PexError, Result};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::io::AsyncWriteExt;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Cooperative cancellation flag shared with a long-running download/export.
 #[derive(Debug, Clone, Default)]
@@ -148,7 +149,14 @@ pub async fn install_model_cancellable(
     }
     let dir = spec.model_dir(models_root);
     tokio::fs::create_dir_all(&dir).await?;
-    let client = reqwest::Client::new();
+    // Overall timeout is a generous backstop for a stalled transfer (the
+    // cancel token is the primary interrupt); connect timeout bounds the
+    // initial connection attempt.
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(3600))
+        .build()
+        .map_err(|e| PexError::Worker(format!("failed to build HTTP client: {e}")))?;
 
     for art in &spec.artifacts {
         if token.is_cancelled() {
@@ -157,12 +165,17 @@ pub async fn install_model_cancellable(
         }
         let dest = dir.join(&art.filename);
         if dest.is_file() {
-            continue;
+            if existing_file_is_valid(&dest, art.sha256.as_deref()).await? {
+                continue;
+            }
+            // Corrupt (hash mismatch) or empty: discard and re-download
+            // rather than blindly trusting whatever is on disk.
+            tokio::fs::remove_file(&dest).await?;
         }
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let tmp = dest.with_extension("part");
+        let tmp = part_tmp_path(&dest);
         let mut resp = client
             .get(&art.url)
             .send()
@@ -178,17 +191,23 @@ pub async fn install_model_cancellable(
 
         let mut file = tokio::fs::File::create(&tmp).await?;
         let mut hasher = Sha256::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| PexError::Worker(format!("stream read error: {e}")))?
-        {
+        loop {
             if token.is_cancelled() {
                 drop(file);
                 let _ = tokio::fs::remove_file(&tmp).await;
                 remove_partial_files(&dir).await?;
                 return Err(cancelled(&spec.id));
             }
+            // Poll for cancellation while waiting on the next chunk, so a
+            // stalled chunk read is interrupted promptly instead of only
+            // being noticed once the next chunk arrives.
+            let chunk = tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                result = resp.chunk() => result
+                    .map_err(|e| PexError::Worker(format!("stream read error: {e}")))?,
+            };
+            let Some(chunk) = chunk else { break };
             hasher.update(&chunk);
             file.write_all(&chunk).await?;
         }
@@ -220,21 +239,64 @@ fn cancelled(model_id: &str) -> PexError {
     PexError::Worker(format!("download of '{model_id}' was cancelled"))
 }
 
-/// Delete leftover `*.part` files (partial downloads) in a model directory.
+/// Temp path for an in-progress download: `.part` appended to the full file
+/// name. (`Path::with_extension("part")` would mangle names such as
+/// `en_US-lessac-medium.onnx.json` into `en_US-lessac-medium.onnx.part`.)
+fn part_tmp_path(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+/// Whether an existing destination file can be trusted: with an expected
+/// sha256, the file's hash must match (which also covers its size — the
+/// catalog carries no separate size field); without one, at least the file
+/// must be non-empty.
+async fn existing_file_is_valid(dest: &Path, expected_sha256: Option<&str>) -> Result<bool> {
+    match expected_sha256 {
+        Some(expected) => file_matches_sha256(dest, expected).await,
+        None => Ok(tokio::fs::metadata(dest).await?.len() > 0),
+    }
+}
+
+async fn file_matches_sha256(path: &Path, expected: &str) -> Result<bool> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected))
+}
+
+/// Delete leftover `*.part` files (partial downloads) in a model directory,
+/// recursing into subdirectories (e.g. `voices/*.part`).
 pub async fn remove_partial_files(dir: &Path) -> Result<()> {
-    let mut entries = match tokio::fs::read_dir(dir).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        let is_part = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("part"));
-        if is_part && entry.file_type().await?.is_file() {
-            tokio::fs::remove_file(&path).await?;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let mut entries = match tokio::fs::read_dir(&current).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            let file_type = entry.file_type().await?;
+            if file_type.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let is_part = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("part"));
+            if is_part && file_type.is_file() {
+                tokio::fs::remove_file(&path).await?;
+            }
         }
     }
     Ok(())
@@ -293,18 +355,56 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pex-part-test-{}", std::process::id()));
         let spec = find_model("kokoro-82m-int8").unwrap();
         let dir = spec.model_dir(&root);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("voices/nested")).unwrap();
         std::fs::write(dir.join("model_quantized.onnx.part"), b"half").unwrap();
         std::fs::write(dir.join("voices.bin.part"), b"half").unwrap();
+        std::fs::write(dir.join("voices/af_heart.bin.part"), b"half").unwrap();
+        std::fs::write(dir.join("voices/nested/deep.bin.part"), b"half").unwrap();
         std::fs::write(dir.join("voices.bin"), b"complete").unwrap();
+        std::fs::write(dir.join("voices/af_heart.bin"), b"complete").unwrap();
 
         remove_partial_files(&dir).await.unwrap();
         assert!(!dir.join("model_quantized.onnx.part").exists());
         assert!(!dir.join("voices.bin.part").exists());
+        assert!(!dir.join("voices/af_heart.bin.part").exists());
+        assert!(!dir.join("voices/nested/deep.bin.part").exists());
         assert!(dir.join("voices.bin").exists());
+        assert!(dir.join("voices/af_heart.bin").exists());
 
         // Cleaning up a missing directory is a no-op.
         remove_partial_files(&root.join("missing")).await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn part_tmp_path_appends_part_without_replacing_the_extension() {
+        let dest = Path::new("en_US-lessac-medium.onnx.json");
+        assert_eq!(
+            part_tmp_path(dest),
+            Path::new("en_US-lessac-medium.onnx.json.part")
+        );
+        let dest = Path::new("voices/af_heart.bin");
+        assert_eq!(part_tmp_path(dest), Path::new("voices/af_heart.bin.part"));
+    }
+
+    #[tokio::test]
+    async fn existing_file_is_valid_verifies_hash_or_non_empty() {
+        let root = std::env::temp_dir().join(format!("pex-valid-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("model.onnx");
+        std::fs::write(&file, b"payload").unwrap();
+        let good = hex::encode(Sha256::digest(b"payload"));
+        assert!(existing_file_is_valid(&file, Some(&good)).await.unwrap());
+        assert!(
+            !existing_file_is_valid(&file, Some(&"0".repeat(64)))
+                .await
+                .unwrap()
+        );
+        assert!(existing_file_is_valid(&file, None).await.unwrap());
+
+        std::fs::write(&file, b"").unwrap();
+        assert!(!existing_file_is_valid(&file, None).await.unwrap());
+        assert!(!existing_file_is_valid(&file, Some(&good)).await.unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 

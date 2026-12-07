@@ -1,6 +1,12 @@
 use pex_core::{PexError, Result};
 use regex::Regex;
-use std::{path::Path, sync::OnceLock};
+use std::{io::Read, path::Path, sync::OnceLock, time::Duration};
+
+/// Hard cap for a fetched HTTP body; larger responses are rejected, not read whole.
+pub const MAX_HTTP_BYTES: usize = 20 * 1024 * 1024;
+/// Hard cap for local text/HTML files read by ingest (EPUB/PDF go through their libraries unchanged).
+pub const MAX_LOCAL_BYTES: usize = 100 * 1024 * 1024;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chapter {
@@ -138,19 +144,76 @@ pub fn ingest_markdown(title: &str, source: &str, markdown: &str) -> Document {
     }
 }
 
+fn read_capped<R: Read>(mut reader: R, cap: usize, label: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    // Read one byte past the cap so an oversized input is detected, not truncated silently.
+    reader
+        .by_ref()
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| PexError::Config(format!("reading {label} failed: {e}")))?;
+    if bytes.len() > cap {
+        return Err(PexError::Config(format!(
+            "file too large: {label} exceeds the {cap} byte limit"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_capped_text(path: &Path) -> Result<String> {
+    // Reject oversized files from metadata alone when possible; the capped
+    // reader still guards against a file growing after this check.
+    if std::fs::metadata(path)?.len() > MAX_LOCAL_BYTES as u64 {
+        return Err(PexError::Config(format!(
+            "file too large: {} exceeds the {MAX_LOCAL_BYTES} byte limit",
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(path)?;
+    read_capped(file, MAX_LOCAL_BYTES, &path.display().to_string())
+}
+
+async fn fetch_http_text(target: &str) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| PexError::Config(format!("building HTTP client failed: {e}")))?;
+    let mut response = client
+        .get(target)
+        .send()
+        .await
+        .map_err(|e| PexError::Config(format!("fetch failed: {e}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(PexError::Config(format!("fetch failed with HTTP {status}")));
+    }
+    if let Some(len) = response.content_length()
+        && len > MAX_HTTP_BYTES as u64
+    {
+        return Err(PexError::Config(format!(
+            "response too large: {len} bytes exceeds the {MAX_HTTP_BYTES} byte limit"
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| PexError::Config(format!("reading response failed: {e}")))?
+    {
+        if bytes.len() + chunk.len() > MAX_HTTP_BYTES {
+            return Err(PexError::Config(format!(
+                "response too large: exceeds the {MAX_HTTP_BYTES} byte limit"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub async fn ingest_target(target: &str) -> Result<Document> {
     if target.starts_with("http://") || target.starts_with("https://") {
-        let response = reqwest::get(target)
-            .await
-            .map_err(|e| PexError::Config(format!("fetch failed: {e}")))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(PexError::Config(format!("fetch failed with HTTP {status}")));
-        }
-        let html = response
-            .text()
-            .await
-            .map_err(|e| PexError::Config(format!("reading response failed: {e}")))?;
+        let html = fetch_http_text(target).await?;
         let (found_title, text) = extract_html_text(&html);
         let title = found_title.unwrap_or_else(|| target.to_string());
         return Ok(Document {
@@ -173,7 +236,7 @@ pub async fn ingest_target(target: &str) -> Result<Document> {
         "epub" => ingest_epub(path, target),
         "pdf" => ingest_pdf(path, target),
         "html" | "htm" => {
-            let html = std::fs::read_to_string(path)?;
+            let html = read_capped_text(path)?;
             let (found_title, text) = extract_html_text(&html);
             let title = found_title.unwrap_or_else(|| {
                 path.file_stem()
@@ -191,8 +254,8 @@ pub async fn ingest_target(target: &str) -> Result<Document> {
                 },
             })
         }
-        "md" | "txt" | _ => {
-            let text = std::fs::read_to_string(path)?;
+        _ => {
+            let text = read_capped_text(path)?;
             let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or(target);
             Ok(ingest_markdown(title, target, &text))
         }
@@ -272,7 +335,7 @@ fn ingest_epub(path: &Path, source: &str) -> Result<Document> {
         .map(|item| item.idref.clone())
         .collect::<Vec<_>>();
     for (idx, idref) in spine_ids.iter().enumerate() {
-        if let Some((content, _mime)) = book.get_resource_str(&idref) {
+        if let Some((content, _mime)) = book.get_resource_str(idref) {
             let (chapter_title, text) = extract_html_text(&content);
             if !text.is_empty() {
                 chapters.push(Chapter {
@@ -300,6 +363,14 @@ mod tests {
         assert_eq!(doc.chapters[0].title, "Introduction");
         assert_eq!(doc.chapters[1].title, "One");
         assert_eq!(doc.chapters[2].title, "Two");
+    }
+
+    #[test]
+    fn capped_reader_rejects_oversized_input() {
+        use std::io::Cursor;
+        assert_eq!(read_capped(Cursor::new(b"abc"), 3, "test").unwrap(), "abc");
+        let err = read_capped(Cursor::new(b"abcd"), 3, "test").unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
     }
 
     #[test]
