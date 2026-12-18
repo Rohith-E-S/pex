@@ -679,6 +679,8 @@ pub struct PexDaemon {
     /// Set while the user paused current playback. Guards pause-aware
     /// synthesis and the pause-unload timer.
     paused: AtomicBool,
+    /// Serializes synthesis with forced pause-time unloads.
+    synthesis_gate: Arc<Mutex<()>>,
     /// Bumped whenever a pause timer should be abandoned (resume, stop, new speech).
     pause_generation: AtomicU64,
     pause_unload_timeout: Duration,
@@ -737,6 +739,7 @@ impl PexDaemon {
             phase: Mutex::new(PhaseTracker::default()),
             jobs: JobRegistry::new(),
             paused: AtomicBool::new(false),
+            synthesis_gate: Arc::new(Mutex::new(())),
             pause_generation: AtomicU64::new(0),
             pause_unload_timeout,
             shutdown_tx,
@@ -804,6 +807,7 @@ impl PexDaemon {
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
             tokio::time::sleep(timeout).await;
+            let _synthesis_guard = daemon.synthesis_gate.lock().await;
             if daemon.pause_generation.load(Ordering::SeqCst) != generation {
                 return;
             }
@@ -1069,6 +1073,7 @@ impl PexDaemon {
         let worker = Arc::clone(&self.worker);
         let audio = self.audio.clone();
         let daemon = Arc::clone(self);
+        let synthesis_gate = Arc::clone(&self.synthesis_gate);
         let speech_model = model_id.clone();
         let task = tokio::spawn(async move {
             let mut first_chunk = true;
@@ -1084,7 +1089,7 @@ impl PexDaemon {
                     // lease (so the pause timer can unload it) and wait before
                     // synthesizing the next chunk. Plain sleeps keep the loop
                     // cancellable via task abort.
-                    loop {
+                    let synthesis_guard = loop {
                         if daemon.paused.load(Ordering::SeqCst) {
                             drop(lease.take());
                             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1099,8 +1104,13 @@ impl PexDaemon {
                                 continue;
                             }
                         }
-                        break;
-                    }
+                        let guard = synthesis_gate.lock().await;
+                        if daemon.paused.load(Ordering::SeqCst) {
+                            drop(guard);
+                            continue;
+                        }
+                        break guard;
+                    };
                     if lease.is_none() {
                         lease = Some(match lifecycle.acquire_lease(&model_id).await {
                             Ok(lease) => lease,
@@ -1118,22 +1128,28 @@ impl PexDaemon {
                             }
                         });
                     }
-                    let (sample_rate, samples) =
-                        match worker.synthesize(&chunk.text, &voice, speed).await {
-                            Ok(audio) => audio,
-                            Err(error) => {
-                                if first_chunk && !startup_buffer.is_empty() {
-                                    let _ = audio
-                                        .enqueue_segments(std::mem::take(&mut startup_buffer), true)
-                                        .await;
-                                }
-                                tracing::error!("speech synthesis failed: {error}");
-                                daemon
-                                    .note_error(format!("speech synthesis failed: {error}"))
+                    if daemon.paused.load(Ordering::SeqCst) {
+                        drop(synthesis_guard);
+                        drop(lease.take());
+                        continue;
+                    }
+                    let synthesis = worker.synthesize(&chunk.text, &voice, speed).await;
+                    drop(synthesis_guard);
+                    let (sample_rate, samples) = match synthesis {
+                        Ok(audio) => audio,
+                        Err(error) => {
+                            if first_chunk && !startup_buffer.is_empty() {
+                                let _ = audio
+                                    .enqueue_segments(std::mem::take(&mut startup_buffer), true)
                                     .await;
-                                return;
                             }
-                        };
+                            tracing::error!("speech synthesis failed: {error}");
+                            daemon
+                                .note_error(format!("speech synthesis failed: {error}"))
+                                .await;
+                            return;
+                        }
+                    };
                     let segment = AudioSegment {
                         paragraph_index: chunk.paragraph_index,
                         sample_rate,
@@ -1423,6 +1439,7 @@ impl PexDaemon {
         let mut samples = Vec::new();
         let mut sample_rate = 24_000;
         for window in plan.windows {
+            let _synthesis_guard = self.synthesis_gate.lock().await;
             let _lease = self.lifecycle.acquire_lease(&chosen_model).await?;
             for chunk in window {
                 let (rate, chunk_pcm) = self
@@ -1970,6 +1987,66 @@ mod tests {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "resume never reloaded the model"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pause_unload_waits_for_synthesis_to_finish() {
+        let config = PexConfig {
+            idle_unload_secs: 60,
+            ..Default::default()
+        };
+        let daemon = PexDaemon::new_with_pause_timeout(
+            config,
+            test_hardware(),
+            true,
+            true,
+            Duration::from_millis(100),
+        );
+        assert!(matches!(
+            daemon
+                .handle_request(DaemonRequest::Speak {
+                    text: "Synthesis must finish before unload.".into(),
+                    model_id: None,
+                    voice: None,
+                    speed: None,
+                    app_id: None,
+                    coalesce: false,
+                })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if status_of(&daemon).await.loaded_model.is_some() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "model never loaded");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let synthesis_guard = daemon.synthesis_gate.lock().await;
+        assert!(matches!(
+            daemon.handle_request(DaemonRequest::Pause).await,
+            DaemonResponse::Ok { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            status_of(&daemon).await.loaded_model.is_some(),
+            "pause timeout unloaded the model while synthesis was in flight"
+        );
+
+        drop(synthesis_guard);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if status_of(&daemon).await.loaded_model.is_none() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "model did not unload after synthesis became quiescent"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
