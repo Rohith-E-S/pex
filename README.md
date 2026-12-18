@@ -180,7 +180,7 @@ pex speak --model f5-tts-fp16 --voice narrator "Cloned voices stay on this machi
 
 ### Lifecycle, in one paragraph
 
-A speech request acquires a **lease**, which pins the model while chunks are synthesized. When the lease is dropped, the idle reaper arms a countdown (`idle_unload_secs`, default 60). Expiry shuts the worker down, and `pex unload` forces it immediately. The native worker is a separate process group, so Pex can escalate cleanly from `SIGTERM` to `SIGKILL` and never leaves an orphan model process behind.
+A speech request acquires a **lease**, which pins the model while chunks are synthesized. When the lease is dropped, the idle reaper arms a countdown (`idle_unload_secs`, default 60). Expiry shuts the worker down, and `pex unload` forces it immediately. Pausing a speech releases its synthesis lease; after **30 seconds paused** the model is unloaded, and resuming reloads it and continues from the held playback position. The native worker is a separate process group, so Pex can escalate cleanly from `SIGTERM` to `SIGKILL` and never leaves an orphan model process behind.
 
 ---
 
