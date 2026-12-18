@@ -378,6 +378,7 @@ fn toggle_playback(s: &UiState) {
 /// session all agree. Takes `&mut UiState` for error reporting only.
 fn cycle_speed(s: &mut UiState) {
     let next = crate::daemon::next_speed(s.status.speed);
+    s.status.speed = next;
     s.send_action(DaemonRequest::SetSpeed { speed: next });
     match crate::daemon::persist_default_speed(next) {
         Ok(()) => s.error = None,
@@ -873,6 +874,16 @@ mod tests {
             pex_core::config::PexConfig::load_from(&pex_core::config::PexConfig::config_path())
                 .expect("config saved by speed click");
         assert!((saved.default_speed - 1.5).abs() < f32::EPSILON);
+
+        // A rapid second click before the next status poll advances from
+        // the optimistic speed (1.5 -> 2.0) instead of repeating 1.5.
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::SetSpeed { speed }) if (speed - 2.0).abs() < f32::EPSILON),
+            "rapid click must advance optimistically"
+        );
     }
 
     #[test]

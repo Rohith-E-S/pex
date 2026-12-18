@@ -75,10 +75,16 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
                     }
                     Ok(DaemonResponse::Status(status)) => {
                         handle.update_if(move |s, tx| {
-                            if s.status == *status {
+                            let speed_valid = status.speed.is_finite() && status.speed > 0.0;
+                            let speed_changed = speed_valid
+                                && (s.config.default_speed - status.speed).abs() > f32::EPSILON;
+                            if s.status == *status && !speed_changed {
                                 return false;
                             }
                             s.status = *status;
+                            if speed_valid {
+                                s.config.default_speed = s.status.speed;
+                            }
                             tx.animated();
                             true
                         });
@@ -110,10 +116,16 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
                         failures = 0;
                         poll_handle.update_if(move |s, tx| {
                             let recovered = s.message.starts_with(UNREACHABLE_PREFIX);
-                            if s.status == *status && !recovered {
+                            let speed_valid = status.speed.is_finite() && status.speed > 0.0;
+                            let speed_changed = speed_valid
+                                && (s.config.default_speed - status.speed).abs() > f32::EPSILON;
+                            if s.status == *status && !recovered && !speed_changed {
                                 return false;
                             }
                             s.status = *status;
+                            if speed_valid {
+                                s.config.default_speed = s.status.speed;
+                            }
                             if recovered {
                                 s.message = "Ready".into();
                             }

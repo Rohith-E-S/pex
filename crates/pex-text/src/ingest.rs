@@ -90,8 +90,9 @@ pub fn extract_html_text(html: &str) -> (Option<String>, String) {
         .map(|s| collapse_whitespace(&s))
         .filter(|s| !s.is_empty());
     let without_comments = comment_regex().replace_all(html, " ");
-    let without_noise = noise_regex().replace_all(drop_unclosed_noise(&without_comments), " ");
-    let blocks = block_regex().replace_all(&without_noise, "\n");
+    let without_closed_noise = noise_regex().replace_all(&without_comments, " ");
+    let without_noise = drop_unclosed_noise(&without_closed_noise);
+    let blocks = block_regex().replace_all(without_noise, "\n");
     let no_tags = any_tag_regex().replace_all(&blocks, " ");
     let decoded = decode_entities(&no_tags);
     let text = decoded
@@ -110,6 +111,14 @@ fn drop_unclosed_noise(html: &str) -> &str {
     let lower = html.to_ascii_lowercase();
     for caps in noise_open_regex().captures_iter(html) {
         let m = caps.get(0).expect("full match");
+        // Self-closing XHTML/SVG tags (`<svg .../>`, `<script .../>`) have no
+        // closing tag and must not truncate the rest of the document.
+        if m.as_str()
+            .strip_suffix('>')
+            .is_some_and(|s| s.trim_end().ends_with('/'))
+        {
+            continue;
+        }
         let tag = caps[1].to_ascii_lowercase();
         let close = format!("</{tag}");
         if !lower[m.end()..].contains(&close) {
@@ -688,6 +697,18 @@ mod tests {
         assert_eq!(text, "keep \u{2014} this");
         let (_, text) = extract_html_text("<p>a&#0;b</p><!-- hidden --><p>c</p>");
         assert_eq!(text, "a b\n\nc");
+    }
+
+    #[test]
+    fn html_keeps_content_after_self_closing_noise_and_closed_scripts() {
+        let (_, text) = extract_html_text(
+            r#"<p>Before</p><svg class="icon" /><script src="app.js"/><p>After</p>"#,
+        );
+        assert_eq!(text, "Before\n\nAfter");
+
+        let (_, text) =
+            extract_html_text(r#"<script>const x = "<nav>menu";</script><p>Real article</p>"#);
+        assert_eq!(text, "Real article");
     }
 
     #[test]

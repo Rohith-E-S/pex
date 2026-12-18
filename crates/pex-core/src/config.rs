@@ -77,6 +77,19 @@ impl PexConfig {
             .join("pex")
     }
 
+    /// XDG user applications directory (`$XDG_DATA_HOME/applications`) where
+    /// desktop entries are discovered. Errors instead of falling back to `.` or
+    /// `/tmp` so launcher installation never writes into an unexpected tree.
+    pub fn desktop_applications_dir() -> Result<PathBuf> {
+        dirs::data_local_dir()
+            .map(|dir| dir.join("applications"))
+            .ok_or_else(|| {
+                PexError::Config(
+                    "cannot determine the local data dir (set XDG_DATA_HOME or HOME)".into(),
+                )
+            })
+    }
+
     pub fn models_dir() -> PathBuf {
         Self::data_dir().join("models")
     }
