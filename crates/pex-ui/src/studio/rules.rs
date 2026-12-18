@@ -12,7 +12,8 @@ use crate::theme::StitchTheme;
 
 use super::StudioState;
 use super::actions::{
-    cycle_code_mode, load_default_rules, save_configs, toggle_collapse_urls, toggle_strip_markdown,
+    add_app_rule, add_pronunciation, cycle_code_mode, load_default_rules, remove_app_rule,
+    remove_pronunciation, save_configs, toggle_collapse_urls, toggle_strip_markdown,
 };
 use super::widgets::{studio_button, studio_card, studio_green_button};
 
@@ -93,25 +94,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         CodeBlockMode::Summarize => "Summarize",
         CodeBlockMode::Read => "Read",
     };
-    let pronunciations = s
-        .rules
-        .pronunciations
-        .iter()
-        .map(|rule| format!("{} → {}", rule.pattern, rule.replacement))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let app_rules = s
-        .rules
-        .app_rules
-        .iter()
-        .map(|rule| {
-            format!(
-                "{} · model {:?} · voice {:?}",
-                rule.app_id_contains, rule.model_id, rule.voice
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let validation_warnings = s.rules.validate();
     let active_rules_count =
         usize::from(s.config.hygiene.strip_markdown) + usize::from(s.config.hygiene.collapse_urls);
     let preview_words = preview.cleaned_text.split_whitespace().count();
@@ -152,9 +135,65 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
             )
     };
 
-    let left_col = col()
+    let mut pronunciation_rows = col().w_full().gap(4.0);
+    for (index, rule) in s.rules.pronunciations.iter().enumerate() {
+        let display = format!("{} → {}", rule.pattern, rule.replacement);
+        let mut row_el = row().w_full().center_y().gap(6.0).child(
+            text(display)
+                .grow(1.0)
+                .wrap()
+                .font(TextStyle::new(11.0, 400.0))
+                .color(st.text_muted),
+        );
+        row_el = row_el.child(studio_button(
+            &format!("remove-pronunciation-{index}"),
+            "Remove",
+            false,
+            move |state: &mut StudioState, _: &mut Tx| remove_pronunciation(state, index),
+        ));
+        pronunciation_rows = pronunciation_rows.child(row_el);
+    }
+    if s.rules.pronunciations.is_empty() {
+        pronunciation_rows = pronunciation_rows.child(
+            text("No pronunciation rules yet — add one below")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(st.text_muted),
+        );
+    }
+
+    let mut app_rule_rows = col().w_full().gap(4.0);
+    for (index, rule) in s.rules.app_rules.iter().enumerate() {
+        let model = rule.model_id.as_deref().unwrap_or("default model");
+        let voice = rule.voice.as_deref().unwrap_or("default voice");
+        let display = format!("{} · {model} · {voice}", rule.app_id_contains);
+        let mut row_el = row().w_full().center_y().gap(6.0).child(
+            text(display)
+                .grow(1.0)
+                .wrap()
+                .font(TextStyle::new(11.0, 400.0))
+                .color(st.text_muted),
+        );
+        row_el = row_el.child(studio_button(
+            &format!("remove-app-rule-{index}"),
+            "Remove",
+            false,
+            move |state: &mut StudioState, _: &mut Tx| remove_app_rule(state, index),
+        ));
+        app_rule_rows = app_rule_rows.child(row_el);
+    }
+    if s.rules.app_rules.is_empty() {
+        app_rule_rows = app_rule_rows.child(
+            text("No app rules yet — add one below")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(st.text_muted),
+        );
+    }
+
+    let mut left_col = col()
         .w(360.0)
+        .min_h(0.0)
         .gap(8.0)
+        .scroll(rune::ScrollSpec::default())
         .child(
             row()
                 .w_full()
@@ -177,7 +216,32 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                                 .color(st.text_muted),
                         ),
                 ),
-        )
+        );
+    if !validation_warnings.is_empty() {
+        left_col = left_col.child(
+            col()
+                .key("rules-warnings")
+                .w_full()
+                .gap(3.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(st.danger_tint)
+                .border(1.0, st.danger_border)
+                .child(
+                    text(format!("{} rule warning(s)", validation_warnings.len()))
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(st.danger),
+                )
+                .child(
+                    text(validation_warnings.join("\n"))
+                        .wrap()
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(st.danger),
+                ),
+        );
+    }
+    left_col = left_col
         .child(toggle_row(
             "strip-markdown",
             if s.config.hygiene.strip_markdown {
@@ -237,14 +301,46 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                                 }),
                         ),
                 )
+                .child(pronunciation_rows)
                 .child(
-                    text(if pronunciations.is_empty() {
-                        "No pronunciation rules in rules.toml".into()
-                    } else {
-                        pronunciations
-                    })
-                    .font(TextStyle::new(11.0, 400.0))
-                    .color(st.text_muted),
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(4.0)
+                        .child(
+                            text_input(&s.rule_pattern, type_::BODY)
+                                .key("new-pronunciation-pattern")
+                                .label("Word or phrase")
+                                .placeholder("Word/phrase", st.text_muted)
+                                .color(st.text)
+                                .grow(1.0)
+                                .h(32.0)
+                                .padding(7.0)
+                                .radius(6.0)
+                                .fill(st.bg)
+                                .border(1.0, st.border)
+                                .on_edit(|state: &mut StudioState| &mut state.rule_pattern),
+                        )
+                        .child(
+                            text_input(&s.rule_replacement, type_::BODY)
+                                .key("new-pronunciation-replacement")
+                                .label("Say it as")
+                                .placeholder("Say as", st.text_muted)
+                                .color(st.text)
+                                .grow(1.0)
+                                .h(32.0)
+                                .padding(7.0)
+                                .radius(6.0)
+                                .fill(st.bg)
+                                .border(1.0, st.border)
+                                .on_edit(|state: &mut StudioState| &mut state.rule_replacement),
+                        )
+                        .child(studio_button(
+                            "add-pronunciation",
+                            "Add",
+                            false,
+                            add_pronunciation,
+                        )),
                 ),
         )
         .child(
@@ -265,20 +361,63 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                                 .color(st.text_muted),
                         ),
                 )
+                .child(app_rule_rows)
                 .child(
-                    text(if app_rules.is_empty() {
-                        "No app rules in rules.toml".into()
-                    } else {
-                        app_rules
-                    })
-                    .font(TextStyle::new(11.0, 400.0))
-                    .color(st.text_muted),
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(4.0)
+                        .child(
+                            text_input(&s.rule_app_id, type_::BODY)
+                                .key("new-app-id")
+                                .label("App name or id")
+                                .placeholder("App id contains", st.text_muted)
+                                .color(st.text)
+                                .grow(1.0)
+                                .h(32.0)
+                                .padding(7.0)
+                                .radius(6.0)
+                                .fill(st.bg)
+                                .border(1.0, st.border)
+                                .on_edit(|state: &mut StudioState| &mut state.rule_app_id),
+                        )
+                        .child(
+                            text_input(&s.rule_model, type_::BODY)
+                                .key("new-app-model")
+                                .label("Model id override")
+                                .placeholder("Model (optional)", st.text_muted)
+                                .color(st.text)
+                                .grow(1.0)
+                                .h(32.0)
+                                .padding(7.0)
+                                .radius(6.0)
+                                .fill(st.bg)
+                                .border(1.0, st.border)
+                                .on_edit(|state: &mut StudioState| &mut state.rule_model),
+                        )
+                        .child(
+                            text_input(&s.rule_voice, type_::BODY)
+                                .key("new-app-voice")
+                                .label("Voice override")
+                                .placeholder("Voice (optional)", st.text_muted)
+                                .color(st.text)
+                                .grow(1.0)
+                                .h(32.0)
+                                .padding(7.0)
+                                .radius(6.0)
+                                .fill(st.bg)
+                                .border(1.0, st.border)
+                                .on_edit(|state: &mut StudioState| &mut state.rule_voice),
+                        )
+                        .child(studio_button("add-app-rule", "Add", false, add_app_rule)),
                 ),
         );
 
     let right_col = col()
         .grow(1.4)
+        .min_h(0.0)
         .gap(10.0)
+        .scroll(rune::ScrollSpec::default())
         .child(
             row()
                 .w_full()
@@ -326,7 +465,6 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         )
         .child(
             studio_card(st)
-                .grow(1.0)
                 .child(
                     row()
                         .w_full()
@@ -433,6 +571,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     row()
         .w_full()
         .grow(1.0)
+        .min_h(0.0)
         .gap(14.0)
         .child(left_col)
         .child(right_col)
@@ -612,5 +751,70 @@ mod tests {
             Ok(DaemonRequest::Speak { text, .. }) => assert_eq!(text, SAMPLE_PHRASE),
             other => panic!("Speak test must speak the sample, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pronunciation_and_app_rule_editors_validate_add_and_remove() {
+        let (mut rt, _rx) = rules_tab();
+        rt.update(|s, _| s.rules = pex_text::rules::RulesConfig::default());
+        rt.frame(0.0);
+
+        // Empty submission is rejected.
+        click(&mut rt, "add-pronunciation");
+        assert!(rt.state.rules.pronunciations.is_empty());
+
+        rt.update(|s, _| {
+            s.rule_pattern.text = "grpc".into();
+            s.rule_replacement.text = "G R P C".into();
+        });
+        rt.frame(0.0);
+        click(&mut rt, "add-pronunciation");
+        assert_eq!(rt.state.rules.pronunciations.len(), 1);
+        assert!(rt.state.rule_pattern.text.is_empty());
+        assert!(rt.state.rule_replacement.text.is_empty());
+
+        click(&mut rt, "remove-pronunciation-0");
+        assert!(rt.state.rules.pronunciations.is_empty());
+
+        click(&mut rt, "add-app-rule");
+        assert!(rt.state.rules.app_rules.is_empty());
+
+        rt.update(|s, _| {
+            s.rule_app_id.text = "firefox".into();
+            s.rule_model.text = "kokoro-82m-int8".into();
+        });
+        rt.frame(0.0);
+        click(&mut rt, "add-app-rule");
+        assert_eq!(rt.state.rules.app_rules.len(), 1);
+        assert!(rt.state.rule_app_id.text.is_empty());
+        assert!(rt.state.rule_model.text.is_empty());
+
+        click(&mut rt, "remove-app-rule-0");
+        assert!(rt.state.rules.app_rules.is_empty());
+    }
+
+    #[test]
+    fn corrupt_rules_blocks_save_configs_from_overwriting_it() {
+        let (mut rt, _rx) = rules_tab();
+        rt.update(|s, _| {
+            s.config_corrupt = true;
+            s.rules_corrupt = true;
+        });
+        rt.frame(0.0);
+        click(&mut rt, "save-config");
+        assert!(
+            rt.state.message.contains("rules.toml could not be loaded"),
+            "{}",
+            rt.state.message
+        );
+    }
+
+    #[test]
+    fn cloned_voice_remove_confirm_and_cancel_cycle() {
+        let (mut rt, _rx) = rules_tab();
+        rt.update(|s, _| super::super::actions::confirm_remove_voice(s, "narrator"));
+        assert_eq!(rt.state.confirm_remove_voice.as_deref(), Some("narrator"));
+        rt.update(super::super::actions::cancel_remove_voice);
+        assert!(rt.state.confirm_remove_voice.is_none());
     }
 }

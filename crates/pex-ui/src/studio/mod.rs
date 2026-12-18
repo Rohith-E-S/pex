@@ -2,7 +2,7 @@
 
 use std::sync::{OnceLock, mpsc::Sender};
 
-use pex_core::catalog::{ModelSpec, curated_catalog};
+use pex_core::catalog::{EngineKind, ModelSpec, curated_catalog};
 use pex_core::config::PexConfig;
 use pex_core::ipc::{DaemonRequest, DaemonStatus};
 use pex_core::voices::{VoiceProfile, VoiceStore};
@@ -50,6 +50,19 @@ pub struct StudioState {
     /// Which input mode Reader shows: false = file/URL, true = paste text.
     pub source_paste_mode: bool,
     pub rule_test: TextEdit,
+    /// Inline editor inputs for adding pronunciation and app rules.
+    pub rule_pattern: TextEdit,
+    pub rule_replacement: TextEdit,
+    pub rule_app_id: TextEdit,
+    pub rule_model: TextEdit,
+    pub rule_voice: TextEdit,
+    /// Inline form for registering a cloned voice profile.
+    pub new_voice_name: TextEdit,
+    pub new_voice_ref: TextEdit,
+    pub new_voice_transcript: TextEdit,
+    pub new_voice_engine: EngineKind,
+    pub confirm_remove_voice: Option<String>,
+    pub voices_show_all: bool,
     pub show_all_models: bool,
     pub active_chunk_override: Option<usize>,
     pub rules: RulesConfig,
@@ -57,6 +70,8 @@ pub struct StudioState {
     /// True when config.toml exists but could not be parsed: the file is
     /// preserved and Studio refuses to overwrite it until the user fixes it.
     pub config_corrupt: bool,
+    /// True when rules.toml exists but could not be parsed: preserved until fixed.
+    pub rules_corrupt: bool,
     pub cloned_voices: Vec<VoiceProfile>,
     /// True while a file drag is hovering over Studio (drop affordance).
     pub drop_hover: bool,
@@ -111,7 +126,9 @@ impl StudioState {
         config_corrupt: bool,
         mut load_warnings: Vec<String>,
     ) -> Self {
+        let mut rules_corrupt = false;
         let rules = RulesConfig::load_or_default().unwrap_or_else(|error| {
+            rules_corrupt = true;
             load_warnings.push(format!("rules.toml could not be loaded ({error})"));
             RulesConfig::default()
         });
@@ -145,11 +162,23 @@ impl StudioState {
             paste_text: TextEdit::default(),
             source_paste_mode: false,
             rule_test: TextEdit::default(),
+            rule_pattern: TextEdit::default(),
+            rule_replacement: TextEdit::default(),
+            rule_app_id: TextEdit::default(),
+            rule_model: TextEdit::default(),
+            rule_voice: TextEdit::default(),
+            new_voice_name: TextEdit::default(),
+            new_voice_ref: TextEdit::default(),
+            new_voice_transcript: TextEdit::default(),
+            new_voice_engine: EngineKind::F5Tts,
+            confirm_remove_voice: None,
+            voices_show_all: false,
             show_all_models: false,
             active_chunk_override: None,
             rules,
             config: config_override,
             config_corrupt,
+            rules_corrupt,
             cloned_voices,
             drop_hover: false,
             message: if load_warnings.is_empty() {
@@ -586,7 +615,7 @@ mod tests {
         );
         let metadata = text_of(&rt, "selected-voice-metadata");
         assert!(
-            metadata.contains("Default Clone") && metadata.contains("engine F5Tts"),
+            metadata.contains("Default Clone") && metadata.contains("engine F5-TTS"),
             "metadata describes {metadata:?} instead of the selected clone"
         );
     }
