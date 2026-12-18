@@ -395,7 +395,13 @@ impl TrayMenu {
             .ok_or_else(|| fdo::Error::InvalidArgs(format!("no property {name} on item {id}")))
     }
 
-    fn event(&self, id: i32, event_id: String, _data: OwnedValue) -> fdo::Result<u32> {
+    fn event(
+        &self,
+        id: i32,
+        event_id: String,
+        _data: OwnedValue,
+        _timestamp: u32,
+    ) -> fdo::Result<u32> {
         if event_id != "clicked" {
             return Ok(0);
         }
@@ -752,6 +758,19 @@ mod tests {
                 "Activate never sent Pause"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let pauses_before = pauses.load(Ordering::SeqCst);
+        menu.call_method("Event", &(1i32, "clicked", own(""), 0u32))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while pauses.load(Ordering::SeqCst) == pauses_before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "menu Event never sent Pause"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
         tray_task.abort();
