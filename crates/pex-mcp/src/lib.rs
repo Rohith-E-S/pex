@@ -38,7 +38,7 @@ const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 /// they support in `initialize`; echo it back when supported so newer clients
 /// keep their framing conventions.
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 
 const TOOL_NAMES: &[&str] = &[
     "speak",
@@ -977,7 +977,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(value["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(value["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(value["result"]["serverInfo"]["name"], "pex-mcp");
         assert!(
             value["result"]["instructions"]
@@ -1058,7 +1058,7 @@ mod tests {
         })
         .to_string();
         let value: Value = serde_json::from_str(&server.handle_line(&line).await.unwrap()).unwrap();
-        assert_eq!(value["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(value["result"]["protocolVersion"], "2025-06-18");
     }
 
     #[tokio::test]
