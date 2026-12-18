@@ -68,9 +68,16 @@ pub enum ExportPoll {
 
 impl ExportJob {
     /// Start `pex synth` for `text` and return a handle that can be polled and cancelled.
-    pub fn start(title: &str, text: &str, format: &str) -> Result<Self, String> {
+    /// `destination` is the exact file the user chose; `None` picks a fresh, non-overwriting
+    /// path in the music directory.
+    pub fn start(
+        title: &str,
+        text: &str,
+        format: &str,
+        destination: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let pex = find_pex_binary().ok_or_else(|| "pex executable not found".to_string())?;
-        let (input, temp_output, output) = output_paths(title, text, format)?;
+        let (input, temp_output, output) = output_paths(title, text, format, destination)?;
         let mut command = std::process::Command::new(pex);
         command
             .arg("synth")
@@ -295,6 +302,7 @@ fn output_paths(
     title: &str,
     text: &str,
     format: &str,
+    destination: Option<PathBuf>,
 ) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -303,16 +311,64 @@ fn output_paths(
     let pid = std::process::id();
     let input = std::env::temp_dir().join(format!("pex-export-{pid}-{nonce}.md"));
     std::fs::write(&input, text).map_err(|error| error.to_string())?;
-    let dir = music_dir();
-    let slug = slug(title);
-    Ok((
-        input,
-        dir.join(format!("pex-{slug}.tmp-{pid}-{nonce}.{format}")),
-        dir.join(format!("pex-{slug}.{format}")),
-    ))
+    let output = destination
+        .map(|path| ensure_extension(path, format))
+        .unwrap_or_else(|| unique_output_path(title, format));
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        let _ = std::fs::remove_file(&input);
+        return Err(format!("creating {}: {error}", parent.display()));
+    }
+    let stem = output
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("pex-{}", slug(title)));
+    let temp_output = output.with_file_name(format!(".{stem}.tmp-{pid}-{nonce}.{format}"));
+    Ok((input, temp_output, output))
 }
 
-fn music_dir() -> PathBuf {
+/// Ensure a chosen export path carries the `.{format}` extension so the
+/// renamed file matches what `pex synth` actually encoded.
+pub fn ensure_extension(path: PathBuf, format: &str) -> PathBuf {
+    let matches = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(format));
+    if matches {
+        return path;
+    }
+    let mut name = path.into_os_string();
+    name.push(".");
+    name.push(format);
+    PathBuf::from(name)
+}
+
+/// The default destination shown in the Save dialog for an export titled `title`.
+pub fn suggested_output_path(title: &str, format: &str) -> PathBuf {
+    music_dir().join(format!("pex-{}.{format}", slug(title)))
+}
+
+/// A destination in the music directory that does not exist yet, so an export
+/// never silently replaces an earlier file with the same title.
+pub fn unique_output_path(title: &str, format: &str) -> PathBuf {
+    let dir = music_dir();
+    let base = format!("pex-{}", slug(title));
+    let first = dir.join(format!("{base}.{format}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..10_000 {
+        let candidate = dir.join(format!("{base}-{n}.{format}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{base}-{}.{format}", std::process::id()))
+}
+
+pub fn music_dir() -> PathBuf {
     // Without HOME there is no user Music dir; use the temp dir rather than
     // "./Music" in whatever cwd the UI happened to start from.
     let Some(home) = std::env::var_os("HOME") else {
@@ -326,7 +382,7 @@ fn music_dir() -> PathBuf {
     }
 }
 
-fn slug(title: &str) -> String {
+pub fn slug(title: &str) -> String {
     let slug = title
         .to_lowercase()
         .chars()

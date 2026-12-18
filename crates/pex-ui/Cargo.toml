@@ -13,7 +13,7 @@ path = "src/main.rs"
 pex-core = { path = "../pex-core" }
 pex-platform = { path = "../pex-platform" }
 pex-text = { path = "../pex-text" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00", features = ["native-file-dialog"] }
 serde_json.workspace = true
 tokio.workspace = true
 
