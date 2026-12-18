@@ -57,6 +57,18 @@ impl ModelSpec {
     }
 }
 
+impl std::fmt::Display for EngineKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Kokoro => "Kokoro",
+            Self::Piper => "Piper",
+            Self::F5Tts => "F5-TTS",
+            Self::Chatterbox => "Chatterbox",
+            Self::Qwen3Tts => "Qwen3-TTS",
+        })
+    }
+}
+
 pub fn curated_catalog() -> Vec<ModelSpec> {
     vec![
         ModelSpec {

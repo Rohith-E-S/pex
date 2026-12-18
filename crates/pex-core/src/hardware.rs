@@ -35,6 +35,20 @@ pub enum GpuBackend {
     DirectMl,
 }
 
+impl std::fmt::Display for GpuBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::Cuda => "CUDA",
+            Self::Rocm => "ROCm",
+            Self::Vulkan => "Vulkan",
+            Self::AppleSiliconLinux => "Apple Silicon",
+            Self::Metal => "Metal",
+            Self::DirectMl => "DirectML",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareProfile {
     pub cpu_cores: usize,

@@ -1,0 +1,95 @@
+//! Desktop launcher (`pex.desktop`) install shared by `pex setup` and Studio.
+//!
+//! One implementation so both surfaces write the same entry: the resolved
+//! executable is used for both `Exec=` and `TryExec=`, so a `pex` binary that
+//! is not on `PATH` still yields a launcher the desktop environment shows and
+//! can run.
+
+use crate::{Result, config::PexConfig};
+
+/// Quote an `Exec=` token per the desktop-entry spec when the path needs it
+/// (whitespace or shell-reserved characters).
+pub fn desktop_exec_token(exe: &str) -> String {
+    if !exe
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '$' | '`'))
+    {
+        return exe.to_string();
+    }
+    let mut quoted = String::with_capacity(exe.len() + 2);
+    quoted.push('"');
+    for c in exe.chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// The desktop entry contents for a resolved `pex` executable path.
+pub fn desktop_entry(pex_exe: &std::path::Path) -> String {
+    let exe = pex_exe.display().to_string();
+    let token = desktop_exec_token(&exe);
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Name=Pex Studio\n\
+GenericName=Text to Speech\n\
+Comment=Local-first text-to-speech reader\n\
+Exec={token} ui --studio\n\
+TryExec={token}\n\
+Icon=pex\n\
+Terminal=false\n\
+Categories=AudioVideo;\n\
+Keywords=tts;speech;read;aloud;voice;\n\
+Actions=ReadSelection;OpenStudio;StopPlayback;\n\
+\n\
+[Desktop Action ReadSelection]\n\
+Name=Read Selection\n\
+Exec={token} trigger read-selection\n\
+\n\
+[Desktop Action OpenStudio]\n\
+Name=Open Studio\n\
+Exec={token} ui --studio\n\
+\n\
+[Desktop Action StopPlayback]\n\
+Name=Stop Playback\n\
+Exec={token} stop\n"
+    )
+}
+
+/// Install the launcher into `$XDG_DATA_HOME/applications` and return its path.
+///
+/// Never falls back to `.`: writing `./applications` into the cwd would
+/// silently install the launcher wherever the caller happened to run.
+pub fn install_desktop_launcher(pex_exe: &std::path::Path) -> Result<std::path::PathBuf> {
+    let apps_dir = PexConfig::desktop_applications_dir()?;
+    std::fs::create_dir_all(&apps_dir)?;
+    let desktop_path = apps_dir.join("pex.desktop");
+    let entry = desktop_entry(pex_exe);
+    crate::config::atomic_write(&desktop_path, entry.as_bytes())?;
+    Ok(desktop_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_exec_token_quotes_only_when_needed() {
+        assert_eq!(desktop_exec_token("/usr/bin/pex"), "/usr/bin/pex");
+        assert_eq!(desktop_exec_token("/home/a b/pex"), "\"/home/a b/pex\"");
+        assert_eq!(desktop_exec_token("/home/$x/pex"), "\"/home/\\$x/pex\"");
+    }
+
+    #[test]
+    fn desktop_entry_uses_the_resolved_binary_for_exec_and_try_exec() {
+        let entry = desktop_entry(std::path::Path::new("/opt/my pex/pex"));
+        assert!(entry.contains("Exec=\"/opt/my pex/pex\" ui --studio"));
+        assert!(entry.contains("TryExec=\"/opt/my pex/pex\""));
+        assert!(entry.contains("Exec=\"/opt/my pex/pex\" trigger read-selection"));
+        assert!(!entry.contains("TryExec=pex\n"));
+    }
+}
