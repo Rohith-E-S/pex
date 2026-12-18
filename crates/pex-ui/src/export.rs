@@ -160,6 +160,10 @@ impl ExportJob {
             Ok(None) => return ExportPoll::Running(self.progress()),
             Err(error) => {
                 self.finished = true;
+                // Join the stderr reader here too: leaving it detached would
+                // leak a thread per failed try_wait, and cancel() early-
+                // returns once finished.
+                self.join_stderr();
                 self.cleanup_input();
                 self.cleanup_temp_output();
                 ExportPoll::Failed(error.to_string())
@@ -281,25 +285,12 @@ impl Drop for ExportJob {
     }
 }
 
-/// Export one chapter, waiting for it to finish. Blocks the calling thread; the Studio worker
-/// uses [`ExportJob`] directly so it can report progress and cancel, and this stays as the
-/// blocking convenience wrapper for anything else that wants a file and nothing else.
-#[allow(dead_code)]
-pub fn export_chapter(title: &str, text: &str, format: &str) -> Result<PathBuf, String> {
-    let mut job = ExportJob::start(title, text, format)?;
-    loop {
-        match job.poll() {
-            ExportPoll::Running(_) => std::thread::sleep(Duration::from_millis(250)),
-            ExportPoll::Done(path) => return Ok(path),
-            ExportPoll::Failed(error) => return Err(error),
-        }
-    }
-}
-
 /// Write the chapter text to a temp file and pick the output files next to the user's music:
 /// the temp path the child writes to, and the final path it is renamed onto on success.
 /// The temp name keeps the final extension (the synthesizer picks its format from it)
 /// and carries a pid+nanos suffix so concurrent exports cannot collide.
+/// The final name is deterministic per title: re-exporting the same chapter
+/// intentionally replaces its previous file.
 fn output_paths(
     title: &str,
     text: &str,
@@ -322,10 +313,12 @@ fn output_paths(
 }
 
 fn music_dir() -> PathBuf {
-    let dir = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Music");
+    // Without HOME there is no user Music dir; use the temp dir rather than
+    // "./Music" in whatever cwd the UI happened to start from.
+    let Some(home) = std::env::var_os("HOME") else {
+        return std::env::temp_dir();
+    };
+    let dir = PathBuf::from(home).join("Music");
     if std::fs::create_dir_all(&dir).is_ok() {
         dir
     } else {
@@ -344,10 +337,31 @@ fn slug(title: &str) -> String {
         .collect::<Vec<_>>()
         .join("-");
     if slug.is_empty() {
-        "chapter".to_string()
-    } else {
-        slug
+        return "chapter".to_string();
     }
+    // Keep filenames well under the 255-byte limit even for book-long
+    // titles: truncate on a char boundary and disambiguate titles that
+    // share the kept prefix with a short stable hash of the full slug.
+    const MAX_SLUG_BYTES: usize = 80;
+    if slug.len() <= MAX_SLUG_BYTES {
+        return slug;
+    }
+    let mut end = MAX_SLUG_BYTES;
+    while end > 0 && !slug.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = slug[..end].trim_end_matches('-');
+    format!("{prefix}-{}", fnv1a_short_hex(&slug))
+}
+
+/// FNV-1a 32-bit hash as 8 hex chars (stable across runs/processes).
+fn fnv1a_short_hex(text: &str) -> String {
+    let mut hash: u32 = 0x811C_9DC5;
+    for byte in text.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
 }
 
 /// Seconds a `pex synth` run over `source_bytes` of text is expected to take.
@@ -382,6 +396,12 @@ mod tests {
         assert_eq!(slug("Chapter 1: A  Start!"), "chapter-1-a-start");
         assert_eq!(slug("???"), "chapter");
         assert_eq!(slug(""), "chapter");
+        // Long titles stay under filename limits and remain distinct.
+        let long_a = slug(&format!("{} Alpha", "word ".repeat(40)));
+        let long_b = slug(&format!("{} Beta", "word ".repeat(40)));
+        assert!(long_a.len() <= 89, "{long_a}");
+        assert!(long_b.len() <= 89, "{long_b}");
+        assert_ne!(long_a, long_b);
     }
 
     #[test]

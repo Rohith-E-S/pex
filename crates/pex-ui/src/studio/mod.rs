@@ -48,6 +48,10 @@ pub struct StudioState {
     pub message: String,
     /// Model id awaiting a second click before its files are deleted.
     pub confirm_remove: Option<String>,
+    /// Sequence stamps for async load/capture results: only the completion
+    /// of the most recently issued request may replace the document.
+    pub load_seq: u64,
+    pub capture_seq: u64,
     pub action_tx: Option<Sender<DaemonRequest>>,
     pub job_tx: Option<Sender<StudioJob>>,
 }
@@ -70,6 +74,20 @@ impl StudioState {
     /// Build the initial state from an already-loaded config, so tests can pass
     /// `PexConfig::default()` instead of reading the developer's on-disk config.
     pub fn with_config(config: PexConfig) -> Self {
+        // Surface (don't silently swallow) rules/voices load errors: Studio
+        // saves overwrite these files, so the user must know a corrupt file
+        // is being treated as empty before they hit Save.
+        let mut load_warnings: Vec<String> = Vec::new();
+        let rules = RulesConfig::load_or_default().unwrap_or_else(|error| {
+            load_warnings.push(format!("rules.toml could not be loaded ({error})"));
+            RulesConfig::default()
+        });
+        let cloned_voices = VoiceStore::load_or_default()
+            .map(|store| store.voices)
+            .unwrap_or_else(|error| {
+                load_warnings.push(format!("voices.json could not be loaded ({error})"));
+                Vec::new()
+            });
         let has_installed_model = curated_catalog()
             .iter()
             .any(|model| model.is_installed(&PexConfig::models_dir()));
@@ -90,13 +108,20 @@ impl StudioState {
             rule_test: TextEdit::default(),
             show_all_models: false,
             active_chunk_override: None,
-            rules: RulesConfig::load_or_default().unwrap_or_default(),
+            rules,
             config,
-            cloned_voices: VoiceStore::load_or_default()
-                .map(|store| store.voices)
-                .unwrap_or_default(),
-            message: "Ready".into(),
+            cloned_voices,
+            message: if load_warnings.is_empty() {
+                "Ready".into()
+            } else {
+                format!(
+                    "Warning: {}; fix the file before saving — it is preserved until then",
+                    load_warnings.join("; ")
+                )
+            },
             confirm_remove: None,
+            load_seq: 0,
+            capture_seq: 0,
             action_tx: None,
             job_tx: None,
         }
@@ -193,7 +218,7 @@ mod tests {
     /// Tests run in parallel on one machine with one real config file, so the whole
     /// read-modify-restore sequence holds [`CONFIG_LOCK`]: without it one test's restore can
     /// land in the middle of another test's write.
-    static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct ConfigGuard {
         path: std::path::PathBuf,
@@ -325,6 +350,9 @@ mod tests {
 
     #[test]
     fn studio_models_tab_changes_speed_and_offload() {
+        // Speed/offload pills persist immediately, so this click writes the
+        // real config file; hold the guard (which serializes config tests).
+        let _config = ConfigGuard::new();
         let env = Env {
             system_dark: true,
             scale: 1.0,
@@ -723,8 +751,11 @@ mod tests {
             ..Default::default()
         });
         let [px, py, pw, ph] = rt.presented("lifecycle-pill").expect("lifecycle-pill").0;
+        // Bound accounts for the pill's >=24px hit target (py(6)); the
+        // point of the test is that a long message truncates instead of
+        // pushing the pill out of the window width.
         assert!(
-            px + pw <= 840.0 && py + ph <= 34.6,
+            px + pw <= 840.0 && py + ph <= 41.0,
             "lifecycle pill {px}+{pw} x {py}+{ph} escaped the header"
         );
     }
@@ -825,6 +856,7 @@ mod tests {
 
     #[test]
     fn bottom_bar_speed_cycles_and_applies_live() {
+        let _config = ConfigGuard::new();
         let (mut rt, rx) = studio_runtime(StudioState::with_config(PexConfig::default()));
         let mut speeds = Vec::new();
         for _ in 0..5 {
@@ -835,7 +867,12 @@ mod tests {
                 other => panic!("expected SetSpeed, got {other:?}"),
             }
             let configured = Cell::new(0.0_f32);
-            rt.update(|s, _| configured.set(s.config.default_speed));
+            rt.update(|s, _| {
+                configured.set(s.config.default_speed);
+                // Simulate the daemon echoing the new speed in its next
+                // status poll (the cycle reads from status.speed now).
+                s.status.speed = sent.get();
+            });
             assert!(
                 (configured.get() - sent.get()).abs() < f32::EPSILON,
                 "config speed {} disagrees with the request {}",

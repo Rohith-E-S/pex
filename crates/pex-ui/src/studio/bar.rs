@@ -3,7 +3,7 @@
 //! Pinned to the bottom of the Studio window on every tab, so playback stays one click away
 //! while the user is in Rules, Voices, or Models & Setup.
 
-use pex_core::ipc::{DaemonPhase, DaemonRequest};
+use pex_core::ipc::DaemonRequest;
 use rune::{El, TextStyle, Tx, el, row, text};
 
 use crate::theme::StitchTheme;
@@ -11,18 +11,9 @@ use crate::theme::StitchTheme;
 use super::StudioState;
 use super::actions::speak_chapter;
 
-/// Speeds the pill cycles through, slowest first.
-const SPEEDS: [f32; 5] = [0.8, 1.0, 1.25, 1.5, 2.0];
-
 // ------------------------------------------------------------------ formatting
 
-pub(super) fn speed_label(speed: f32) -> String {
-    if (speed - speed.round()).abs() < 0.001 {
-        format!("{speed:.1}x")
-    } else {
-        format!("{speed}x")
-    }
-}
+pub(super) use crate::daemon::speed_label;
 
 pub(super) fn chunk_label(current_chunk: usize, total_chunks: usize) -> String {
     if total_chunks == 0 {
@@ -33,12 +24,11 @@ pub(super) fn chunk_label(current_chunk: usize, total_chunks: usize) -> String {
 }
 
 fn is_playing(s: &StudioState) -> bool {
-    s.status.phase == DaemonPhase::Playing
-        || s.status.playback_state.eq_ignore_ascii_case("playing")
+    pex_core::ipc::transport_action(&s.status) == pex_core::ipc::TransportAction::Pause
 }
 
 fn is_paused(s: &StudioState) -> bool {
-    s.status.phase == DaemonPhase::Paused || s.status.playback_state.eq_ignore_ascii_case("paused")
+    pex_core::ipc::transport_action(&s.status) == pex_core::ipc::TransportAction::Resume
 }
 
 // ------------------------------------------------------------------ callbacks
@@ -71,17 +61,20 @@ fn next_chunk(state: &mut StudioState, _: &mut Tx) {
     state.message = "Next chunk".into();
 }
 
-/// Cycle `0.8 -> 1.0 -> 1.25 -> 1.5 -> 2.0 -> 0.8`, applied live.
+/// Cycle `0.8 -> 1.0 -> 1.25 -> 1.5 -> 2.0 -> 0.8` from the daemon's actual
+/// speed, apply it live, keep the in-memory config in sync, and persist it
+/// so the choice survives restarts (shared with the overlay and Models tab).
 fn cycle_speed(state: &mut StudioState, _: &mut Tx) {
-    let current = state.config.default_speed;
-    let next = SPEEDS
-        .iter()
-        .copied()
-        .find(|speed| *speed > current + 0.001)
-        .unwrap_or(SPEEDS[0]);
+    let next = crate::daemon::next_speed(state.status.speed);
     state.config.default_speed = next;
     state.send(DaemonRequest::SetSpeed { speed: next });
     state.message = format!("Speed set to {}", speed_label(next));
+    if let Err(error) = crate::daemon::persist_default_speed(next) {
+        state.message = format!(
+            "Speed set to {} (could not save: {error})",
+            speed_label(next)
+        );
+    }
 }
 
 // -------------------------------------------------------------------- widgets
@@ -100,10 +93,11 @@ fn chip(
     };
     el().key(key)
         .role("button")
-        .label(label_txt)
+        // Screen readers get the bare action, not the decorative play glyph.
+        .label(label_txt.trim_start_matches(['\u{25B6}', ' ']))
         .hit()
         .px(10.0)
-        .py(4.0)
+        .py(6.0)
         .radius(9999.0)
         .fill(bg)
         .border(1.0, border_color)
@@ -130,7 +124,9 @@ pub(super) fn view(s: &StudioState, st: &StitchTheme) -> El {
         .child(chip(
             st,
             "bar-speed",
-            &speed_label(s.config.default_speed),
+            // Display the daemon's actual speed, not the stale in-memory
+            // config value (the overlay or a restart may have changed it).
+            &speed_label(s.status.speed),
             false,
             cycle_speed,
         ))

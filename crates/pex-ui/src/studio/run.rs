@@ -100,18 +100,41 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
 
         let poll_handle = app.handle();
         std::thread::spawn(move || {
+            // Consecutive poll failures: a dead daemon must not leave stale
+            // status on screen when no action happens to surface the error.
+            const UNREACHABLE_PREFIX: &str = "Daemon unavailable";
+            let mut failures = 0u32;
             loop {
-                if let Ok(DaemonResponse::Status(status)) =
-                    send_sync_request(&socket_for_poll, &DaemonRequest::Status)
-                {
-                    poll_handle.update_if(move |s, tx| {
-                        if s.status == *status {
-                            return false;
+                match send_sync_request(&socket_for_poll, &DaemonRequest::Status) {
+                    Ok(DaemonResponse::Status(status)) => {
+                        failures = 0;
+                        poll_handle.update_if(move |s, tx| {
+                            let recovered = s.message.starts_with(UNREACHABLE_PREFIX);
+                            if s.status == *status && !recovered {
+                                return false;
+                            }
+                            s.status = *status;
+                            if recovered {
+                                s.message = "Ready".into();
+                            }
+                            tx.animated();
+                            true
+                        });
+                    }
+                    _ => {
+                        failures += 1;
+                        if failures >= 3 {
+                            poll_handle.update_if(move |s, tx| {
+                                if s.message.starts_with(UNREACHABLE_PREFIX) {
+                                    return false;
+                                }
+                                s.message =
+                                    "Daemon unavailable \u{2014} is `pex daemon` running?".into();
+                                tx.animated();
+                                true
+                            });
                         }
-                        s.status = *status;
-                        tx.animated();
-                        true
-                    });
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
