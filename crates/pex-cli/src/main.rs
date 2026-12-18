@@ -17,7 +17,7 @@ use pex_core::{
     ipc::{DaemonRequest, DaemonResponse, DaemonStatus, read_json_frame, write_json_frame},
     voices::{VoiceProfile, VoiceStore},
 };
-use pex_daemon::{PexDaemon, http::serve_http};
+use pex_daemon::{PexDaemon, http::serve_http_on};
 use pex_mcp::McpServer;
 use pex_text::{
     Bookmark, BookmarkStore, Chapter, RulesConfig,
@@ -87,7 +87,7 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         voice: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_speed)]
         speed: Option<f32>,
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -108,7 +108,7 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         voice: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_speed)]
         speed: Option<f32>,
         #[arg(long)]
         test_synth: bool,
@@ -124,7 +124,7 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         voice: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_speed)]
         speed: Option<f32>,
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -262,6 +262,18 @@ enum RulesCommand {
     },
 }
 
+/// `--speed` must be finite and inside the daemon's accepted 0.5–3.0 range;
+/// clap would otherwise happily parse `inf`/`NaN`/negative values through.
+fn parse_speed(value: &str) -> Result<f32, String> {
+    let speed: f32 = value
+        .parse()
+        .map_err(|_| format!("invalid speed value: {value}"))?;
+    if !speed.is_finite() || !(0.5..=3.0).contains(&speed) {
+        return Err(format!("speed must be between 0.5 and 3.0, got {value}"));
+    }
+    Ok(speed)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -288,20 +300,40 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 headless_audio,
                 test_synth,
             );
-            if let Some(addr) = http {
-                let http_daemon = std::sync::Arc::clone(&daemon);
-                eprintln!("pex HTTP server listening on http://{addr}");
-                tokio::spawn(async move {
-                    if let Err(err) = serve_http(http_daemon, addr).await {
-                        eprintln!("http server error: {err}");
-                    }
-                });
-            }
+            // Bind the HTTP listener up front: a bind failure must abort
+            // startup visibly, not hide in a detached task behind a
+            // misleading "listening" line.
+            let http_listener = match http {
+                Some(addr) => {
+                    let listener = tokio::net::TcpListener::bind(addr)
+                        .await
+                        .with_context(|| format!("binding HTTP server on {addr}"))?;
+                    eprintln!("pex HTTP server listening on http://{addr}");
+                    Some(listener)
+                }
+                None => None,
+            };
             eprintln!("pex daemon listening on {}", socket.display());
+            let http_daemon = http_listener
+                .as_ref()
+                .map(|_| std::sync::Arc::clone(&daemon));
             let serving = daemon.serve_unix_socket(&socket);
-            tokio::select! {
-                result = serving => result.context("serving daemon socket")?,
-                result = tokio::signal::ctrl_c() => result.context("waiting for shutdown signal")?,
+            match http_listener {
+                Some(listener) => {
+                    let http_daemon = http_daemon.expect("cloned above when listener exists");
+                    let serving_http = async move { serve_http_on(http_daemon, listener).await };
+                    tokio::select! {
+                        result = serving => result.context("serving daemon socket")?,
+                        result = serving_http => result.context("serving HTTP API")?,
+                        result = tokio::signal::ctrl_c() => result.context("waiting for shutdown signal")?,
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        result = serving => result.context("serving daemon socket")?,
+                        result = tokio::signal::ctrl_c() => result.context("waiting for shutdown signal")?,
+                    }
+                }
             }
             Ok(())
         }
@@ -323,13 +355,16 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 headless_audio,
                 test_synth,
             );
-            let uds_daemon = std::sync::Arc::clone(&daemon);
-            tokio::spawn(async move {
-                let _ = uds_daemon.serve_unix_socket(&socket).await;
-            });
+            let listener = tokio::net::TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("binding HTTP speech API on {bind}"))?;
             eprintln!("pex OpenAI speech API listening on http://{bind}/v1/audio/speech");
+            eprintln!("pex daemon listening on {}", socket.display());
+            let serving_uds = std::sync::Arc::clone(&daemon).serve_unix_socket(&socket);
+            let serving_http = serve_http_on(daemon, listener);
             tokio::select! {
-                result = serve_http(daemon, bind) => result.context("serving HTTP speech API")?,
+                result = serving_http => result.context("serving HTTP speech API")?,
+                result = serving_uds => result.context("serving daemon socket")?,
                 result = tokio::signal::ctrl_c() => result.context("waiting for shutdown signal")?,
             }
             Ok(())
@@ -349,16 +384,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 bail!("provide text as arguments or use --stdin");
             }
             let socket = socket.unwrap_or_else(PexConfig::socket_path);
-            if UnixStream::connect(&socket).await.is_err() {
-                if no_autostart {
-                    bail!(
-                        "cannot connect to daemon socket {}; start `pex daemon` first",
-                        socket.display()
-                    );
-                }
-                start_daemon(&socket)?;
-                wait_for_socket(&socket).await?;
-            }
+            ensure_daemon(&socket, !no_autostart).await?;
             print_response(
                 send_request(
                     &socket,
@@ -391,8 +417,17 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 .synthesize_chapters(&chapters, title.as_deref(), model, voice, speed, &output)
                 .await;
             let unload = daemon.handle_request(DaemonRequest::UnloadModel).await;
+            let unload_error = match unload {
+                DaemonResponse::Error { message } => Some(message),
+                _ => None,
+            };
+            // The output file is already complete when unload runs, so an
+            // unload failure is a warning, never a failed command; a synth
+            // failure still dominates the exit status.
             result.context("synthesizing audio")?;
-            ensure_ok(unload)?;
+            if let Some(message) = unload_error {
+                eprintln!("warning: model unload after synth failed: {message}");
+            }
             println!("Wrote {} ({} chapters)", output.display(), chapters.len());
             Ok(())
         }
@@ -410,7 +445,17 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             if doc.chapters.is_empty() {
                 bail!("document '{target}' produced no readable chapters");
             }
-            let mut bookmarks = BookmarkStore::load_or_default().unwrap_or_default();
+            // A corrupt bookmarks file must never be clobbered with a fresh
+            // one-entry store: warn, keep playing, and skip saving.
+            let (mut bookmarks, bookmarks_saveable) = match BookmarkStore::load_or_default() {
+                Ok(store) => (store, true),
+                Err(error) => {
+                    eprintln!(
+                        "warning: bookmarks unavailable ({error}); playback position will not be saved"
+                    );
+                    (BookmarkStore::default(), false)
+                }
+            };
             let chapter_idx = if let Some(idx) = chapter {
                 idx
             } else if resume {
@@ -428,16 +473,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 )
             })?;
             let socket = socket.unwrap_or_else(PexConfig::socket_path);
-            if UnixStream::connect(&socket).await.is_err() {
-                if no_autostart {
-                    bail!(
-                        "cannot connect to daemon socket {}; start `pex daemon` first",
-                        socket.display()
-                    );
-                }
-                start_daemon(&socket)?;
-                wait_for_socket(&socket).await?;
-            }
+            ensure_daemon(&socket, !no_autostart).await?;
             println!(
                 "Reading '{}' chapter {}/{}: {}",
                 doc.title,
@@ -470,7 +506,11 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 sentence_index: 0,
                 updated_unix_secs: now,
             });
-            let _ = bookmarks.save_to(&BookmarkStore::path());
+            if bookmarks_saveable {
+                bookmarks
+                    .save_to(&BookmarkStore::path())
+                    .context("saving playback bookmark")?;
+            }
             Ok(())
         }
         Commands::Rules { command } => handle_rules(command),
@@ -513,10 +553,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             loading,
         } => {
             let socket = socket.unwrap_or_else(PexConfig::socket_path);
-            if UnixStream::connect(&socket).await.is_err() {
-                start_daemon(&socket)?;
-                wait_for_socket(&socket).await?;
-            }
+            ensure_daemon(&socket, true).await?;
             spawn_ui(&socket, loading.as_deref(), studio)
         }
         Commands::Models {
@@ -604,14 +641,6 @@ fn print_response(response: DaemonResponse) -> anyhow::Result<()> {
     }
 }
 
-fn ensure_ok(response: DaemonResponse) -> anyhow::Result<()> {
-    match response {
-        DaemonResponse::Ok { .. } => Ok(()),
-        DaemonResponse::Error { message } => bail!("{message}"),
-        DaemonResponse::Status(_) => bail!("expected model unload response"),
-    }
-}
-
 fn print_status(status: &DaemonStatus) {
     println!("Daemon:       running (pid {})", status.pid);
     println!("Phase:        {}", status.phase);
@@ -640,7 +669,7 @@ fn print_status(status: &DaemonStatus) {
         if status.total_sentences == 0 {
             0
         } else {
-            (status.current_sentence + 1).min(status.total_sentences)
+            (status.current_sentence.saturating_add(1)).min(status.total_sentences)
         },
         status.total_sentences
     );
@@ -655,6 +684,7 @@ fn print_status(status: &DaemonStatus) {
     if let Some(seconds) = status.unload_in_secs.or(status.idle_remaining_secs) {
         println!("Unload in:    {seconds}s");
     }
+    println!("Speed:        {}x", status.speed);
     println!("Memory:       {} MB RSS", status.rss_mb);
     if let Some(mb) = status.worker_rss_mb {
         println!("Worker:       {mb} MB RSS");
@@ -669,15 +699,12 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
             .ok_or_else(|| {
                 anyhow!("no selected text found via AT-SPI2, primary selection, or clipboard")
             })?;
-        let config = PexConfig::load_or_default().unwrap_or_default();
+        let config = PexConfig::load_or_default().context("loading Pex configuration")?;
         let chosen_model = config.default_model.clone();
         if show_ui {
             let _ = spawn_ui(&socket, Some(&chosen_model), false);
         }
-        if UnixStream::connect(&socket).await.is_err() {
-            start_daemon(&socket)?;
-            wait_for_socket(&socket).await?;
-        }
+        ensure_daemon(&socket, true).await?;
         return print_response(
             send_request(
                 &socket,
@@ -696,18 +723,16 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
 
     let request = match action {
         TriggerAction::Toggle => match send_request(&socket, DaemonRequest::Status).await? {
-            DaemonResponse::Status(status) if status.playback_state == "playing" => {
-                DaemonRequest::Pause
-            }
-            DaemonResponse::Status(status) if status.playback_state == "paused" => {
-                DaemonRequest::Resume
-            }
-            DaemonResponse::Status(status) => {
-                bail!(
-                    "cannot toggle playback while it is {}",
-                    status.playback_state
-                )
-            }
+            DaemonResponse::Status(status) => match pex_core::ipc::transport_action(&status) {
+                pex_core::ipc::TransportAction::Pause => DaemonRequest::Pause,
+                pex_core::ipc::TransportAction::Resume => DaemonRequest::Resume,
+                pex_core::ipc::TransportAction::Idle => {
+                    bail!(
+                        "cannot toggle playback while it is {}",
+                        status.playback_state
+                    )
+                }
+            },
             other => return print_response(other),
         },
         TriggerAction::Duck => DaemonRequest::Duck,
@@ -715,7 +740,11 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
         TriggerAction::Next => DaemonRequest::NextSentence,
         TriggerAction::Prev => DaemonRequest::PrevSentence,
         TriggerAction::Unload => DaemonRequest::UnloadModel,
-        TriggerAction::ReadSelection => unreachable!(),
+        // Handled by the early return above; bail instead of unreachable!
+        // so a future refactor cannot turn this into a panic.
+        TriggerAction::ReadSelection => {
+            bail!("read-selection is handled before transport actions")
+        }
     };
     print_response(send_request(&socket, request).await?)
 }
@@ -733,16 +762,21 @@ fn cmdline_is_mini_player(args: &[&str], socket: &Path) -> bool {
         return false;
     }
     let target = socket.to_string_lossy();
+    // pex-ui's parser applies every --socket occurrence (last wins), so
+    // mirror that here instead of returning on the first one.
+    let mut chosen: Option<&str> = None;
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
         if *arg == "--socket" {
-            return iter.next().is_some_and(|s| *s == target);
-        }
-        if let Some(rest) = arg.strip_prefix("--socket=") {
-            return rest == target;
+            chosen = iter.next().copied();
+        } else if let Some(rest) = arg.strip_prefix("--socket=") {
+            chosen = Some(rest);
         }
     }
-    socket == PexConfig::socket_path()
+    match chosen {
+        Some(value) => value == target,
+        None => socket == PexConfig::socket_path(),
+    }
 }
 
 fn is_mini_player_running(socket: &Path) -> bool {
@@ -784,11 +818,16 @@ fn spawn_ui(socket: &Path, loading: Option<&str>, studio: bool) -> anyhow::Resul
         .or_else(|| find_in_path("pex-ui"))
         .ok_or_else(|| anyhow!("pex-ui binary not found beside pex or on PATH"))?;
     let mut cmd = ProcessCommand::new(ui_bin);
-    cmd.arg("--socket")
-        .arg(socket)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.arg("--socket").arg(socket).stdin(Stdio::null());
+    match open_log_file(&PexConfig::data_dir().join("logs/pex-ui.log")) {
+        Some(log) => {
+            let _ = log.try_clone().map(|err| cmd.stderr(err));
+            cmd.stdout(log);
+        }
+        None => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
     if studio {
         cmd.arg("--studio");
     }
@@ -833,6 +872,21 @@ fn handle_voices(command: VoicesCommand) -> anyhow::Result<()> {
             if !reference_audio.is_file() {
                 bail!("reference audio not found: {}", reference_audio.display());
             }
+            let ext_ok = reference_audio
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    ["wav", "mp3", "flac", "ogg", "m4a"].contains(&e.to_ascii_lowercase().as_str())
+                });
+            if !ext_ok {
+                bail!(
+                    "reference audio must be a .wav, .mp3, .flac, .ogg, or .m4a file: {}",
+                    reference_audio.display()
+                );
+            }
+            if std::fs::metadata(&reference_audio).is_ok_and(|m| m.len() == 0) {
+                bail!("reference audio is empty: {}", reference_audio.display());
+            }
             let engine_kind = match engine.to_ascii_lowercase().as_str() {
                 "f5-tts" | "f5" => EngineKind::F5Tts,
                 "chatterbox" => EngineKind::Chatterbox,
@@ -845,7 +899,19 @@ fn handle_voices(command: VoicesCommand) -> anyhow::Result<()> {
                 .to_ascii_lowercase()
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect::<String>();
+                .collect::<String>()
+                .trim_matches('-')
+                .to_string();
+            if slug.is_empty() {
+                bail!("voice name must contain at least one letter or digit: {name:?}");
+            }
+            if let Some(existing) = store.get(&slug).or_else(|| store.get(&name)) {
+                bail!(
+                    "a voice named '{}' already exists; remove it first (`pex voices remove {}`)",
+                    existing.name,
+                    existing.id
+                );
+            }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -886,17 +952,20 @@ fn python_worker_spec(engine: &str) -> anyhow::Result<PythonWorkerSpec> {
     Ok(match engine.to_ascii_lowercase().as_str() {
         "f5-tts" | "f5" => PythonWorkerSpec {
             venv_name: "f5-tts".into(),
-            packages: vec!["f5-tts", "soundfile"],
+            // Version ranges mirror workers/pex-py-worker/pyproject.toml,
+            // which documents the earliest releases exposing the APIs
+            // worker.py uses; keep the two in sync.
+            packages: vec!["f5-tts>=1.1.0,<2.0.0", "soundfile>=0.12,<1.0.0"],
             model_id: Some("f5-tts-fp16"),
         },
         "chatterbox" => PythonWorkerSpec {
             venv_name: "chatterbox".into(),
-            packages: vec!["chatterbox-tts", "soundfile"],
+            packages: vec!["chatterbox-tts>=0.1.5,<0.2.0", "soundfile>=0.12,<1.0.0"],
             model_id: Some("chatterbox-turbo"),
         },
         "qwen3" | "qwen3-tts" => PythonWorkerSpec {
             venv_name: "qwen3".into(),
-            packages: vec!["qwen-tts", "soundfile"],
+            packages: vec!["qwen-tts>=0.1.0,<0.2.0", "soundfile>=0.12,<1.0.0"],
             model_id: Some("qwen3-tts-0.6b"),
         },
         "g2p" => PythonWorkerSpec {
@@ -950,7 +1019,10 @@ fn setup_python_worker(engine: &str) -> anyhow::Result<()> {
 
 async fn print_quickstart() -> anyhow::Result<()> {
     let hardware = HardwareProfile::detect();
-    let config = PexConfig::load_or_default().unwrap_or_default();
+    let config = PexConfig::load_or_default().unwrap_or_else(|error| {
+        eprintln!("warning: could not load config ({error}); showing built-in defaults");
+        PexConfig::default()
+    });
     let installed: Vec<_> = curated_catalog()
         .into_iter()
         .filter(|m| m.is_installed(&PexConfig::models_dir()))
@@ -1016,7 +1088,10 @@ async fn run_setup(requested_model: Option<String>, install_launcher: bool) -> a
         println!("Installed {}.", spec.id);
     }
 
-    let mut config = PexConfig::load_or_default().unwrap_or_default();
+    // Propagate: falling back to defaults here would silently overwrite a
+    // corrupt-but-recoverable config.toml with factory settings.
+    let mut config = PexConfig::load_or_default()
+        .context("loading existing config (fix or remove it; refusing to overwrite it)")?;
     config.default_model = spec.id.clone();
     if let Some(first_voice) = spec.voices.first() {
         config.default_voice = first_voice.clone();
@@ -1034,20 +1109,7 @@ async fn run_setup(requested_model: Option<String>, install_launcher: bool) -> a
     }
 
     if install_launcher {
-        let apps_dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("applications");
-        std::fs::create_dir_all(&apps_dir)?;
-        let exe = std::env::current_exe()
-            .ok()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "pex".to_string());
-        let desktop_path = apps_dir.join("pex.desktop");
-        let desktop_entry = format!(
-            "[Desktop Entry]\nType=Application\nName=Pex Studio\nComment=Local-first Text-to-Speech\nExec={exe} ui --studio\nTerminal=false\nCategories=AudioVideo;Utility;\n"
-        );
-        std::fs::write(&desktop_path, desktop_entry)?;
-        println!("Installed desktop launcher: {}", desktop_path.display());
+        install_desktop_launcher()?;
     }
 
     println!();
@@ -1058,6 +1120,51 @@ async fn run_setup(requested_model: Option<String>, install_launcher: bool) -> a
         "  Omarchy keybind (~/.config/hypr/bindings.lua): o.bind(\"SUPER + ALT + R\", \"Read selection with Pex\", \"pex trigger read-selection\")"
     );
     Ok(())
+}
+
+/// Install the `pex.desktop` launcher into the local applications dir.
+/// Shared shape with the Studio installer; keep the two in sync.
+fn install_desktop_launcher() -> anyhow::Result<()> {
+    // Never fall back to ".": writing ./applications into the cwd would
+    // silently install the launcher wherever setup happened to run.
+    let apps_dir = dirs::data_local_dir()
+        .context("cannot determine the local data dir (set XDG_DATA_HOME or HOME)")?
+        .join("applications");
+    std::fs::create_dir_all(&apps_dir)?;
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "pex".to_string());
+    let desktop_path = apps_dir.join("pex.desktop");
+    let desktop_entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Pex Studio\nComment=Local-first Text-to-Speech\nExec={} ui --studio\nTryExec=pex\nTerminal=false\nCategories=AudioVideo;\n",
+        desktop_exec_token(&exe)
+    );
+    pex_core::config::atomic_write(&desktop_path, desktop_entry.as_bytes())
+        .context("writing desktop launcher")?;
+    println!("Installed desktop launcher: {}", desktop_path.display());
+    Ok(())
+}
+
+/// Quote an `Exec=` token per the desktop-entry spec when the path needs it
+/// (whitespace or shell-reserved characters).
+fn desktop_exec_token(exe: &str) -> String {
+    if !exe
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '$' | '`'))
+    {
+        return exe.to_string();
+    }
+    let mut quoted = String::with_capacity(exe.len() + 2);
+    quoted.push('"');
+    for c in exe.chars() {
+        if matches!(c, '"' | '\\' | '$' | '`') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
 }
 
 fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
@@ -1094,8 +1201,8 @@ fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
             Ok(())
         }
         RulesCommand::Test { text, app } => {
-            let config = PexConfig::load_or_default().unwrap_or_default();
-            let rules = RulesConfig::load_or_default().unwrap_or_default();
+            let config = PexConfig::load_or_default().context("loading Pex configuration")?;
+            let rules = RulesConfig::load_or_default().context("loading rules.toml")?;
             for warning in rules.validate() {
                 eprintln!("Warning: {warning}");
             }
@@ -1132,7 +1239,10 @@ fn print_models() {
         "{:<22} {:<13} {:>8} {:>8}  {:<9} {:<8} NAME",
         "ID", "TIER", "RAM MB", "VRAM MB", "INSTALLED", "DEFAULT"
     );
-    let config = PexConfig::load_or_default().unwrap_or_default();
+    let config = PexConfig::load_or_default().unwrap_or_else(|error| {
+        eprintln!("warning: could not load config ({error}); showing built-in defaults");
+        PexConfig::default()
+    });
     for model in curated_catalog() {
         let vram = model
             .estimated_vram_mb
@@ -1244,6 +1354,38 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Where an auto-started daemon's stdout/stderr go (was: discarded, making
+/// a crashing daemon indistinguishable from a slow one).
+fn daemon_log_path() -> PathBuf {
+    PexConfig::data_dir().join("logs/daemon.log")
+}
+
+fn open_log_file(path: &Path) -> Option<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
+/// Connect to the daemon, starting it when allowed and it is not running.
+async fn ensure_daemon(socket: &Path, allow_autostart: bool) -> anyhow::Result<()> {
+    if UnixStream::connect(socket).await.is_ok() {
+        return Ok(());
+    }
+    if !allow_autostart {
+        bail!(
+            "cannot connect to daemon socket {}; start `pex daemon` first",
+            socket.display()
+        );
+    }
+    start_daemon(socket)?;
+    wait_for_socket(socket).await
+}
+
 fn start_daemon(socket: &Path) -> anyhow::Result<()> {
     let exe = std::env::current_exe().context("locating pex executable")?;
     let mut command = ProcessCommand::new(exe);
@@ -1251,9 +1393,16 @@ fn start_daemon(socket: &Path) -> anyhow::Result<()> {
         .arg("daemon")
         .arg("--socket")
         .arg(socket)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdin(Stdio::null());
+    match open_log_file(&daemon_log_path()) {
+        Some(log) => {
+            let _ = log.try_clone().map(|err| command.stderr(err));
+            command.stdout(log);
+        }
+        None => {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1271,8 +1420,9 @@ async fn wait_for_socket(socket: &Path) -> anyhow::Result<()> {
         }
         if tokio::time::Instant::now() >= deadline {
             bail!(
-                "daemon socket {} did not become available within 2 seconds",
-                socket.display()
+                "daemon socket {} did not become available within 2 seconds;                  check {} or run `pex daemon` in the foreground",
+                socket.display(),
+                daemon_log_path().display()
             );
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1430,6 +1580,56 @@ mod tests {
         assert!(matches!(response, DaemonResponse::Ok { message } if message == "round trip"));
         server.await.unwrap();
         std::fs::remove_file(socket).unwrap();
+    }
+
+    #[test]
+    fn speed_values_are_validated_at_parse_time() {
+        assert!(Cli::try_parse_from(["pex", "speak", "hi", "--speed", "1.5"]).is_ok());
+        assert!(Cli::try_parse_from(["pex", "speak", "hi", "--speed", "0.5"]).is_ok());
+        assert!(Cli::try_parse_from(["pex", "speak", "hi", "--speed", "3.0"]).is_ok());
+        for bad in ["0", "-1", "inf", "NaN", "3.1", "0.49", "fast"] {
+            assert!(
+                Cli::try_parse_from(["pex", "speak", "hi", "--speed", bad]).is_err(),
+                "--speed {bad} must be rejected"
+            );
+            assert!(
+                Cli::try_parse_from(["pex", "synth", "hi", "--output", "o.wav", "--speed", bad])
+                    .is_err(),
+                "synth --speed {bad} must be rejected"
+            );
+        }
+        assert_eq!(parse_speed("2").unwrap(), 2.0);
+        assert!(parse_speed("nan").is_err());
+    }
+
+    #[test]
+    fn desktop_exec_token_quotes_only_when_needed() {
+        assert_eq!(desktop_exec_token("/usr/bin/pex"), "/usr/bin/pex");
+        assert_eq!(desktop_exec_token("/home/a b/pex"), "\"/home/a b/pex\"");
+        assert_eq!(desktop_exec_token("/home/$x/pex"), "\"/home/\\$x/pex\"");
+    }
+
+    #[test]
+    fn mini_player_cmdline_last_socket_wins() {
+        let sock = Path::new("/run/user/1000/pex/pex.sock");
+        assert!(cmdline_is_mini_player(
+            &[
+                "pex-ui",
+                "--socket",
+                "/tmp/other.sock",
+                "--socket=/run/user/1000/pex/pex.sock"
+            ],
+            sock
+        ));
+        assert!(!cmdline_is_mini_player(
+            &[
+                "pex-ui",
+                "--socket=/run/user/1000/pex/pex.sock",
+                "--socket",
+                "/tmp/other.sock"
+            ],
+            sock
+        ));
     }
 
     #[test]

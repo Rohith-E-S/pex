@@ -12,7 +12,7 @@ use std::{
 
 use pex_audio::{
     AudioPlayer, AudioSegment, AudioSnapshot, PlaybackState, SpilledChapter,
-    export_spilled_chapters, write_wav_to,
+    export_spilled_chapters, write_wav_to, wsola_time_stretch,
 };
 use pex_core::{
     PexError, Result,
@@ -44,6 +44,10 @@ struct WorkerHandle {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// Whether the loaded engine applies playback speed itself. When false
+    /// (Chatterbox/Qwen3 in the Python worker), speed is applied here by
+    /// time-stretching instead of being silently ignored.
+    supports_native_speed: bool,
 }
 
 const WORKER_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -72,6 +76,22 @@ fn fallback_unsupported_voice(model_id: &str, voice: String, has_cloned_profile:
         return fallback;
     }
     voice
+}
+
+/// Regular file with any execute bit (Unix); on other platforms, any file.
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn resolve_supported_voice(model_id: &str, voice: String) -> String {
@@ -206,7 +226,7 @@ impl WorkerProcessBackend {
             for _ in 0..6 {
                 let Some(current) = dir else { break };
                 let candidate = current.join("pex-worker-native");
-                if candidate.is_file() {
+                if is_executable_file(&candidate) {
                     return candidate;
                 }
                 dir = current.parent();
@@ -252,6 +272,13 @@ impl WorkerProcessBackend {
             None => (None, None),
         };
         let mut worker_guard = self.worker.lock().await;
+        let supports_native_speed = worker_guard
+            .as_ref()
+            .is_none_or(|worker| worker.supports_native_speed);
+        // Engines without native speed (Chatterbox/Qwen3) are asked for
+        // speed 1.0 and their audio is time-stretched below, instead of the
+        // requested speed being silently ignored.
+        let request_speed = if supports_native_speed { speed } else { 1.0 };
         // A well-framed worker `Error` reply leaves the stream in sync, so
         // the worker stays usable; only IO errors, timeouts, and frame
         // mismatches poison it.
@@ -265,7 +292,7 @@ impl WorkerProcessBackend {
                 &WorkerRequest::Synthesize {
                     text: text.to_owned(),
                     voice: voice.to_owned(),
-                    speed,
+                    speed: request_speed,
                     reference_audio,
                     reference_text,
                 },
@@ -321,7 +348,14 @@ impl WorkerProcessBackend {
         }
         .await;
         match result {
-            Ok(audio) => Ok(audio),
+            Ok((sample_rate, samples)) => Ok((
+                sample_rate,
+                if supports_native_speed {
+                    samples
+                } else {
+                    wsola_time_stretch(&samples, sample_rate, speed)
+                },
+            )),
             Err(error) => {
                 if !framed_error.load(std::sync::atomic::Ordering::Relaxed) {
                     // Never leave a half-consumed frame stream as the live worker.
@@ -367,7 +401,10 @@ fn signal_process_group(pid: Option<u32>, signal: i32) {
     if let Some(pid) = pid {
         // Workers are spawned as process group leaders (pgid == pid).
         unsafe {
-            libc::kill(-(pid as libc::pid_t), signal);
+            // SAFETY: kill(2) with a negative pid targets the process group
+            // whose leader is our direct child; the cast cannot wrap for
+            // realistic pids (heavily below PID_MAX) on supported platforms.
+            let _ = libc::kill(-(pid as libc::pid_t), signal);
         }
     }
 }
@@ -465,7 +502,10 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                // Worker diagnostics (engine load failures, tracing) go to
+                // this daemon's stderr (journal/terminal/log file) rather
+                // than being discarded; stdout stays the protocol channel.
+                .stderr(Stdio::inherit())
                 .kill_on_drop(true);
             #[cfg(unix)]
             {
@@ -490,6 +530,7 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
                 child,
                 stdin,
                 stdout: BufReader::new(stdout),
+                supports_native_speed: spec.supports_native_speed,
             };
             if let Err(error) = write_json_frame(
                 &mut handle.stdin,
@@ -755,6 +796,7 @@ impl PexDaemon {
     fn page_size_bytes() -> u64 {
         #[cfg(target_os = "linux")]
         {
+            // SAFETY: sysconf with a valid constant name has no preconditions.
             let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             if size > 0 { size as u64 } else { 0 }
         }
@@ -786,7 +828,10 @@ impl PexDaemon {
         if self.worker.test_synth || std::env::var("PEX_WORKER_TEST_SYNTH").as_deref() == Ok("1") {
             self.config.clone()
         } else {
-            PexConfig::load_or_default().unwrap_or_else(|_| self.config.clone())
+            PexConfig::load_or_default().unwrap_or_else(|error| {
+                tracing::warn!("loading config.toml failed ({error}); keeping startup config");
+                self.config.clone()
+            })
         }
     }
 
@@ -841,7 +886,12 @@ impl PexDaemon {
             tracker.reset();
             tracker.explicit = Some(DaemonPhase::Capturing);
         }
-        let rules = RulesConfig::load_or_default().unwrap_or_default();
+        let rules = RulesConfig::load_or_default().unwrap_or_else(|error| {
+            tracing::warn!(
+                "loading rules.toml failed ({error}); speaking without pronunciation rules"
+            );
+            RulesConfig::default()
+        });
         let prepared = prepare_speech(&text, app_id.as_deref(), &config.hygiene, &rules);
         let base_model = self
             .choose_model(&config, model_id.or(prepared.model_id))
@@ -1161,7 +1211,7 @@ impl PexDaemon {
                 };
                 let worker_rss_mb = lifecycle.worker_pid.and_then(Self::process_rss_mb);
                 let unload_in_secs = lifecycle.unload_in_secs();
-                DaemonResponse::Status(DaemonStatus {
+                DaemonResponse::Status(Box::new(DaemonStatus {
                     pid: std::process::id(),
                     loaded_model: lifecycle.loaded_model,
                     worker_pid: lifecycle.worker_pid,
@@ -1178,7 +1228,8 @@ impl PexDaemon {
                     total_chunks,
                     unload_in_secs,
                     worker_rss_mb,
-                })
+                    speed: *self.active_speed.lock().await,
+                }))
             }
             DaemonRequest::ShutdownDaemon => {
                 self.cancel_speech().await;
@@ -1215,7 +1266,12 @@ impl PexDaemon {
         speed: Option<f32>,
     ) -> Result<(u32, Vec<f32>)> {
         let config = self.refresh_runtime_config().await;
-        let rules = RulesConfig::load_or_default().unwrap_or_default();
+        let rules = RulesConfig::load_or_default().unwrap_or_else(|error| {
+            tracing::warn!(
+                "loading rules.toml failed ({error}); speaking without pronunciation rules"
+            );
+            RulesConfig::default()
+        });
         let prepared = prepare_speech(text, None, &config.hygiene, &rules);
         let chosen_model = self
             .choose_model(&config, model_id.or(prepared.model_id))
@@ -1434,7 +1490,7 @@ mod tests {
 
     async fn status_of(daemon: &Arc<PexDaemon>) -> DaemonStatus {
         match daemon.handle_request(DaemonRequest::Status).await {
-            DaemonResponse::Status(status) => status,
+            DaemonResponse::Status(status) => *status,
             other => panic!("expected status, got {other:?}"),
         }
     }
@@ -1682,6 +1738,39 @@ mod tests {
         let preview = preview_of(&long).unwrap();
         assert_eq!(preview.chars().count(), PREVIEW_CHARS + 1);
         assert!(preview.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_applied_speed() {
+        let daemon = daemon();
+        let status = status_of(&daemon).await;
+        assert!(
+            (status.speed - 1.0).abs() < f32::EPSILON,
+            "starts at the configured 1.0x"
+        );
+
+        let response = daemon
+            .handle_request(DaemonRequest::SetSpeed { speed: 1.5 })
+            .await;
+        assert!(matches!(response, DaemonResponse::Ok { .. }));
+        let status = status_of(&daemon).await;
+        assert!(
+            (status.speed - 1.5).abs() < f32::EPSILON,
+            "status echoes the applied speed"
+        );
+
+        // Out-of-range and non-finite speeds clamp into the accepted band.
+        for (given, want) in [(99.0, 3.0), (0.1, 0.5), (f32::NAN, 1.0)] {
+            daemon
+                .handle_request(DaemonRequest::SetSpeed { speed: given })
+                .await;
+            let status = status_of(&daemon).await;
+            assert!(
+                (status.speed - want).abs() < f32::EPSILON,
+                "{given} -> {}, want {want}",
+                status.speed
+            );
+        }
     }
 
     #[tokio::test]

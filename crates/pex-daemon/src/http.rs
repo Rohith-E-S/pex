@@ -33,7 +33,19 @@ pub fn router(daemon: Arc<PexDaemon>) -> Router {
 }
 
 pub async fn serve_http(daemon: Arc<PexDaemon>, addr: SocketAddr) -> pex_core::Result<()> {
-    if !addr.ip().is_loopback() {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_http_on(daemon, listener).await
+}
+
+/// Serve the HTTP API on an already-bound listener, so callers can surface
+/// bind failures during startup instead of after printing "listening".
+pub async fn serve_http_on(
+    daemon: Arc<PexDaemon>,
+    listener: tokio::net::TcpListener,
+) -> pex_core::Result<()> {
+    if let Ok(addr) = listener.local_addr()
+        && !addr.ip().is_loopback()
+    {
         tracing::warn!(
             "binding pex HTTP server to non-loopback address {addr}; the speech API is unauthenticated"
         );
@@ -41,7 +53,6 @@ pub async fn serve_http(daemon: Arc<PexDaemon>, addr: SocketAddr) -> pex_core::R
             "warning: pex HTTP server binding non-loopback address {addr}; the speech API is unauthenticated"
         );
     }
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     let shutdown_daemon = Arc::clone(&daemon);
     axum::serve(listener, router(daemon))
         .with_graceful_shutdown(async move { shutdown_daemon.wait_for_shutdown().await })
