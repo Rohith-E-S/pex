@@ -53,6 +53,9 @@ enum Commands {
         socket: Option<PathBuf>,
         #[arg(long)]
         http: Option<std::net::SocketAddr>,
+        /// Do not show a system tray icon for this daemon.
+        #[arg(long)]
+        no_tray: bool,
     },
     /// Run the stdio MCP server for AI coding agents.
     Mcp {
@@ -74,6 +77,9 @@ enum Commands {
         test_synth: bool,
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Do not show a system tray icon for this daemon.
+        #[arg(long)]
+        no_tray: bool,
     },
     /// Manage saved voice cloning profiles.
     Voices {
@@ -294,6 +300,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             test_synth,
             socket,
             http,
+            no_tray,
         } => {
             let config = PexConfig::load_or_default().context("loading Pex configuration")?;
             let socket = socket.unwrap_or_else(PexConfig::socket_path);
@@ -303,6 +310,9 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 headless_audio,
                 test_synth,
             );
+            if !no_tray {
+                spawn_tray(&socket);
+            }
             // Bind the HTTP listener up front: a bind failure must abort
             // startup visibly, not hide in a detached task behind a
             // misleading "listening" line.
@@ -359,6 +369,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             headless_audio,
             test_synth,
             socket,
+            no_tray,
         } => {
             let config = PexConfig::load_or_default().context("loading Pex configuration")?;
             let socket = socket.unwrap_or_else(PexConfig::socket_path);
@@ -368,6 +379,9 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 headless_audio,
                 test_synth,
             );
+            if !no_tray {
+                spawn_tray(&socket);
+            }
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
                 .with_context(|| format!("binding HTTP speech API on {bind}"))?;
@@ -1350,6 +1364,14 @@ fn doctor(json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Best-effort session tray icon; headless/no-D-Bus sessions simply skip it.
+fn spawn_tray(socket: &Path) {
+    let socket = socket.to_path_buf();
+    tokio::spawn(async move {
+        let _ = pex_platform::tray::serve_tray_at(socket).await;
+    });
+}
+
 fn tier_short(tier: HardwareTier) -> &'static str {
     match tier {
         HardwareTier::Tier0Cpu => "Tier 0",
@@ -1506,6 +1528,8 @@ mod tests {
                 "--no-launcher",
             ],
             vec!["pex", "daemon", "--headless-audio", "--test-synth"],
+            vec!["pex", "daemon", "--no-tray"],
+            vec!["pex", "serve", "--no-tray"],
             vec!["pex", "speak", "hello", "world"],
             vec!["pex", "synth", "hello", "--output", "out.wav"],
             vec!["pex", "status", "--json"],
