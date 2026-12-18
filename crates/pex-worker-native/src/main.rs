@@ -360,7 +360,7 @@ fn synthesize_onnx(
 ) -> Result<Vec<f32>, String> {
     use ort::{inputs, value::Tensor};
     let Backend::Onnx(backend) = &mut model.backend else {
-        unreachable!()
+        return Err("ONNX backend is not loaded".to_string());
     };
     let speed = if speed.is_finite() && speed > 0.0 {
         speed.clamp(0.25, 4.0)
@@ -420,7 +420,10 @@ fn synthesize_onnx(
                     Tensor::from_array(([1], vec![speed])).map_err(|e| e.to_string())?;
                 let outputs = backend.session.run(inputs!["input_ids" => token_tensor, "style" => voice_tensor, "speed" => speed_tensor]).map_err(|e| format!("Kokoro inference failed: {e}"))?;
                 samples.extend(
-                    outputs[0]
+                    outputs
+                        .values()
+                        .next()
+                        .ok_or("model produced no outputs")?
                         .try_extract_tensor::<f32>()
                         .map_err(|e| e.to_string())?
                         .1
@@ -467,7 +470,10 @@ fn synthesize_onnx(
                         .map_err(|e| e.to_string())?;
                 let outputs = backend.session.run(inputs!["input" => ids_tensor, "input_lengths" => length, "scales" => scales_tensor]).map_err(|e| format!("Piper inference failed: {e}"))?;
                 samples.extend(
-                    outputs[0]
+                    outputs
+                        .values()
+                        .next()
+                        .ok_or("model produced no outputs")?
                         .try_extract_tensor::<f32>()
                         .map_err(|e| e.to_string())?
                         .1
@@ -516,22 +522,31 @@ async fn handle_request<W: AsyncWrite + Unpin>(
             model_dir,
             use_gpu,
             threads,
-        } => match load_model(model_id, model_dir, use_gpu, threads) {
-            Ok(model) => {
-                let response = WorkerResponse::Loaded {
-                    model_id: model.id.clone(),
-                    sample_rate: model.sample_rate,
-                    backend: match &model.backend {
-                        Backend::Test => "test".into(),
-                        #[cfg(feature = "onnx")]
-                        Backend::Onnx(backend) => backend.backend_label.clone(),
-                    },
-                };
-                *loaded = Some(model);
-                write_json_frame(writer, &response).await?;
+        } => {
+            // A failed load must leave nothing loaded (mirrors the Python
+            // worker): otherwise a later synthesize silently uses the
+            // previous model. Dropping first also frees GPU memory before
+            // a replacement model loads.
+            *loaded = None;
+            match load_model(model_id, model_dir, use_gpu, threads) {
+                Ok(model) => {
+                    let response = WorkerResponse::Loaded {
+                        model_id: model.id.clone(),
+                        sample_rate: model.sample_rate,
+                        backend: match &model.backend {
+                            Backend::Test => "test".into(),
+                            #[cfg(feature = "onnx")]
+                            Backend::Onnx(backend) => backend.backend_label.clone(),
+                        },
+                    };
+                    *loaded = Some(model);
+                    write_json_frame(writer, &response).await?;
+                }
+                Err(message) => {
+                    write_json_frame(writer, &WorkerResponse::Error { message }).await?
+                }
             }
-            Err(message) => write_json_frame(writer, &WorkerResponse::Error { message }).await?,
-        },
+        }
         WorkerRequest::Synthesize {
             text,
             voice,

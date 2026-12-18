@@ -25,3 +25,14 @@ qwen3 = [
     "qwen-tts>=0.1.0,<0.2.0",
     "soundfile>=0.12,<1.0.0",
 ]
+
+# Lint with `ruff check workers/pex-py-worker` (CI runs it pinned).
+# BLE (blind except) is enforced for new code; the `# noqa: BLE001` sites
+# in worker.py are deliberate protocol/engine boundaries that must survive
+# any third-party engine failure and report instead of dying.
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "EXE", "BLE"]

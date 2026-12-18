@@ -1,5 +1,10 @@
 use serde_json::Value;
-use tokio::process::Command;
+use std::time::Duration;
+use tokio::{process::Command, time::timeout};
+
+/// A hung compositor helper must not wedge selection capture (this runs
+/// first on the hotkey path), so detection commands are tightly timed out.
+const DETECT_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveAppInfo {
@@ -8,25 +13,29 @@ pub struct ActiveAppInfo {
     pub is_terminal: bool,
 }
 
+const TERMINAL_NAMES: &[&str] = &[
+    "kitty",
+    "alacritty",
+    "foot",
+    "ghostty",
+    "wezterm",
+    "gnome-terminal",
+    "terminal",
+    "konsole",
+    "ptyxis",
+    "kgx",
+    "contour",
+    "xterm",
+    "urxvt",
+    "st",
+];
+
 pub fn is_terminal_app_id(app_id: &str) -> bool {
     let id = app_id.to_ascii_lowercase();
-    [
-        "kitty",
-        "alacritty",
-        "foot",
-        "com.mitchellh.ghostty",
-        "ghostty",
-        "org.wezfurlong.wezterm",
-        "wezterm",
-        "gnome-terminal",
-        "org.gnome.terminal",
-        "org.kde.konsole",
-        "konsole",
-        "xterm",
-        "urxvt",
-        "st",
-    ]
-    .contains(&id.as_str())
+    // Compositors report either bare names (`kitty`) or reverse-DNS ids
+    // (`net.kovidgoyal.kitty`, `org.gnome.Ptyxis`); match both shapes.
+    let last_component = id.rsplit('.').next().unwrap_or(&id);
+    TERMINAL_NAMES.contains(&id.as_str()) || TERMINAL_NAMES.contains(&last_component)
 }
 
 pub(crate) fn parse_hyprland(json: &str) -> Option<ActiveAppInfo> {
@@ -82,7 +91,12 @@ fn app_info(app_id: &str, title: &str) -> Option<ActiveAppInfo> {
 }
 
 async fn output(program: &str, args: &[&str]) -> Option<String> {
-    let result = Command::new(program).args(args).output().await.ok()?;
+    let mut command = Command::new(program);
+    command.args(args).kill_on_drop(true);
+    let result = timeout(DETECT_COMMAND_TIMEOUT, command.output())
+        .await
+        .ok()?
+        .ok()?;
     if !result.status.success() {
         return None;
     }
@@ -155,6 +169,9 @@ mod tests {
             assert!(is_terminal_app_id(&id.to_uppercase()), "{id}");
         }
         assert!(!is_terminal_app_id("firefox"));
+        assert!(is_terminal_app_id("net.kovidgoyal.kitty"));
+        assert!(is_terminal_app_id("org.gnome.Ptyxis"));
+        assert!(is_terminal_app_id("org.wezfurlong.wezterm"));
     }
 
     #[test]

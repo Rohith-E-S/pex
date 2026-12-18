@@ -51,7 +51,7 @@ impl JobRegistry {
         let token = CancelToken::new();
         self.jobs
             .lock()
-            .expect("job registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(job_id.clone(), token.clone());
         JobHandle {
             job_id,
@@ -62,7 +62,10 @@ impl JobRegistry {
 
     /// Cancel one job. Returns `false` when no job with that id is registered.
     pub fn cancel(&self, job_id: &str) -> bool {
-        let jobs = self.jobs.lock().expect("job registry poisoned");
+        let jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match jobs.get(job_id) {
             Some(token) => {
                 token.cancel();
@@ -74,7 +77,10 @@ impl JobRegistry {
 
     /// Cancel every registered job and return their ids.
     pub fn cancel_all(&self) -> Vec<String> {
-        let jobs = self.jobs.lock().expect("job registry poisoned");
+        let jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut cancelled = Vec::with_capacity(jobs.len());
         for (job_id, token) in jobs.iter() {
             token.cancel();
@@ -84,12 +90,18 @@ impl JobRegistry {
     }
 
     pub fn active_jobs(&self) -> Vec<String> {
-        let jobs = self.jobs.lock().expect("job registry poisoned");
+        let jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         jobs.keys().cloned().collect()
     }
 
     fn finish(&self, job_id: &str, token: &CancelToken) {
-        let mut jobs = self.jobs.lock().expect("job registry poisoned");
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if jobs
             .get(job_id)
             .is_some_and(|registered| registered.shares_flag_with(token))
@@ -305,6 +317,12 @@ pub async fn remove_partial_files(dir: &Path) -> Result<()> {
 /// Delete a downloaded model's files. Missing directories are a no-op.
 pub fn uninstall_model(spec: &ModelSpec, models_root: &Path) -> Result<()> {
     let dir = spec.model_dir(models_root);
+    // A planted symlink at the model dir must not redirect deletion to an
+    // unrelated tree: remove the link itself, not its target.
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::remove_file(&dir)?;
+        return Ok(());
+    }
     if !dir.exists() {
         return Ok(());
     }

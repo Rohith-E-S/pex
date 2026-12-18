@@ -168,6 +168,13 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
 
     pub async fn acquire_lease(self: &Arc<Self>, model_id: &str) -> Result<SynthesisLease<B>> {
         loop {
+            // Register wakeup interest BEFORE taking the lock: a
+            // `notify_waiters` fired between dropping the lock and creating
+            // the `notified()` future would otherwise be lost and this
+            // waiter could sleep until some unrelated future event.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
             enum Action {
                 Ready { generation: u64 },
                 NeedLoad { unload_first: bool, generation: u64 },
@@ -222,7 +229,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
                     });
                 }
                 Action::Wait => {
-                    self.notify.notified().await;
+                    notified.await;
                 }
                 Action::NeedLoad {
                     unload_first,
@@ -431,6 +438,8 @@ impl<B: ModelBackendLifecycle> Drop for SynthesisLease<B> {
 pub fn trim_linux_heap() {
     // Encourage glibc ptmalloc2 to return freed pages to the OS after model unload.
     unsafe {
+        // SAFETY: malloc_trim(0) is a plain glibc call with no pointer
+        // arguments; it only asks the allocator to return free pages.
         libc::malloc_trim(0);
     }
 }

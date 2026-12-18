@@ -5,6 +5,7 @@ use rquickjs::{CatchResultExt, Context, Runtime};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -45,43 +46,76 @@ pub fn config_ts_path() -> PathBuf {
     PexConfig::config_dir().join("pex.config.ts")
 }
 
+struct TranspileRes {
+    import_line: regex::Regex,
+    interface: regex::Regex,
+    type_alias: regex::Regex,
+    export_named: regex::Regex,
+    export_decl: regex::Regex,
+    export_default: regex::Regex,
+    param: regex::Regex,
+    arrow_ret: regex::Regex,
+    ret: regex::Regex,
+}
+
+fn transpile_res() -> &'static TranspileRes {
+    static RES: OnceLock<TranspileRes> = OnceLock::new();
+    RES.get_or_init(|| {
+        let build =
+            |pattern: &str| regex::Regex::new(pattern).expect("static transpile regex is valid");
+        TranspileRes {
+            // Any import declaration: QuickJS here has no module loader, so
+            // imports can only fail the whole hook; drop the line instead.
+            import_line: build(r"(?m)^\s*import\s+[^;\n]+;?\s*"),
+            interface: build(
+                r"(?s)\binterface\s+[A-Za-z_$][\w$]*(?:\s+extends\s+[^\{]+)?\s*\{.*?\}\s*",
+            ),
+            type_alias: build(r"(?m)^\s*type\s+[A-Za-z_$][\w$]*(?:\s*<[^>]*>)?\s*=\s*[^;\n]+;?\s*"),
+            export_named: build(r"(?m)^\s*export\s+\{[^}]*\};?\s*"),
+            export_decl: build(r"\bexport\s+((?:const|let|var|function|class)\b)"),
+            export_default: build(r"\bexport\s+default\s+"),
+            param: build(
+                r"([,(]\s*[A-Za-z_$][\w$]*\s*):\s*[A-Za-z_$][\w$<>\[\]\s|]*(?P<end>[,)=])",
+            ),
+            arrow_ret: build(r"(\))\s*:\s*[A-Za-z_$][\w$<>\[\]\s|]*(\s*=>)"),
+            ret: build(r"(\))\s*:\s*[A-Za-z_$][\w$<>\[\]\s|]*(\{)"),
+        }
+    })
+}
+
 /// Remove the TypeScript syntax commonly used in a small user config file.
 /// This intentionally handles only declarations and annotations, not arbitrary TS.
+///
+/// The rewriting is regex-based: TS-like text inside string literals or
+/// comments may be rewritten too, so keep hooks to plain declarations and
+/// annotations. A hook that fails to parse after transpilation is reported
+/// by [`run_before_speak_hook`] and passed through by [`maybe_run_from`].
 pub fn transpile_ts_config(source: &str) -> String {
+    let res = transpile_res();
     let mut js = source.to_owned();
     for (pattern, replacement) in [
-        (r"(?m)^\s*import\s+type\s+[^;\n]+;?\s*", ""),
-        (
-            r"(?s)\binterface\s+[A-Za-z_$][\w$]*(?:\s+extends\s+[^\{]+)?\s*\{.*?\}\s*",
-            "",
-        ),
-        (
-            r"(?m)^\s*type\s+[A-Za-z_$][\w$]*(?:\s*<[^>]*>)?\s*=\s*[^;\n]+;?\s*",
-            "",
-        ),
-        (r"(?m)^\s*export\s+\{[^}]*\};?\s*", ""),
-        (r"\bexport\s+default\s+", "globalThis.__pex_config = "),
+        (&res.import_line, ""),
+        (&res.interface, ""),
+        (&res.type_alias, ""),
+        (&res.export_named, ""),
+        (&res.export_decl, "$1"),
+        (&res.export_default, "globalThis.__pex_config = "),
     ] {
-        if let Ok(re) = regex::Regex::new(pattern) {
-            js = re.replace_all(&js, replacement).into_owned();
-        }
+        js = pattern.replace_all(&js, replacement).into_owned();
     }
 
-    // Parameter annotations and return annotations with TypeScript types (no lookahead in `regex`).
-    let param_re = regex::Regex::new(
-        r"([,(]\s*[A-Za-z_$][\w$]*\s*):\s*[A-Za-z_$][\w$<>\[\]\s|]*(?P<end>[,)=])",
-    )
-    .expect("valid param regex");
+    // Parameter annotations (loop: nested/comma-separated lists need repeats).
     loop {
-        let next = param_re.replace_all(&js, "$1$end").into_owned();
+        let next = res.param.replace_all(&js, "$1$end").into_owned();
         if next == js {
             break;
         }
         js = next;
     }
-    let ret_re =
-        regex::Regex::new(r"(\))\s*:\s*[A-Za-z_$][\w$<>\[\]\s|]*(\{)").expect("valid return regex");
-    js = ret_re.replace_all(&js, "$1 $2").into_owned();
+    // Arrow-function return annotations must go before the `{`-terminated
+    // return-annotation pattern gets a chance to mis-handle them.
+    js = res.arrow_ret.replace_all(&js, "$1$2").into_owned();
+    js = res.ret.replace_all(&js, "$1 $2").into_owned();
     js
 }
 
@@ -128,28 +162,38 @@ pub fn run_before_speak_hook(
 
 /// Load and run the user hook if a config file exists, otherwise pass text through.
 ///
-/// Fail-soft: an unreadable, throwing, or timed-out hook must not fail speech,
-/// so any hook error is logged and the original text passes through unchanged.
-/// [`run_before_speak_hook`] remains strict for callers/tests that want the error.
-pub fn maybe_run_before_speak(text: &str, ctx: &SpeakHookContext) -> pex_core::Result<HookOutcome> {
+/// Fail-soft like [`maybe_run_from`]: never fails, so it returns the outcome
+/// directly instead of a `Result` that is always `Ok`.
+pub fn maybe_run_before_speak(text: &str, ctx: &SpeakHookContext) -> HookOutcome {
     let ts_path = config_ts_path();
     let path = if ts_path.exists() {
         ts_path
     } else {
         ts_path.with_extension("js")
     };
-    Ok(maybe_run_from(&path, text, ctx))
+    maybe_run_from(&path, text, ctx)
 }
 
 /// Run the hook at `path` if present; on any failure, log and pass text through.
+///
+/// Runs synchronously with a 1-second deadline inside QuickJS; callers on an
+/// async runtime should use `spawn_blocking` if that latency matters.
 pub fn maybe_run_from(path: &Path, text: &str, ctx: &SpeakHookContext) -> HookOutcome {
-    if !path.exists() {
-        return HookOutcome::passthrough(text);
-    }
-    let result = std::fs::read_to_string(path)
-        .map_err(|e| PexError::Config(e.to_string()))
-        .and_then(|source| run_before_speak_hook(&source, text, ctx));
-    match result {
+    let source = match crate::ingest::read_capped_file(path, crate::ingest::MAX_CONFIG_BYTES) {
+        Ok(source) => source,
+        Err(PexError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return HookOutcome::passthrough(text);
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "before-speak hook failed; speaking the original text"
+            );
+            return HookOutcome::passthrough(text);
+        }
+    };
+    match run_before_speak_hook(&source, text, ctx) {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(
@@ -163,7 +207,7 @@ pub fn maybe_run_from(path: &Path, text: &str, ctx: &SpeakHookContext) -> HookOu
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HookObject {
     text: Option<String>,
     voice: Option<String>,
@@ -267,6 +311,13 @@ mod tests {
         let missing = dir.join(format!("pex-hook-missing-{}.ts", std::process::id()));
         let got = maybe_run_from(&missing, "hello", &test_context());
         assert_eq!(got.text, "hello");
+    }
+
+    #[test]
+    fn transpiles_arrow_return_annotations_and_strips_imports() {
+        let source = "import { x } from './nope.js';\nexport default { onBeforeSpeak: (text: string): string => text + '!' };";
+        let got = run_before_speak_hook(source, "hello", &test_context()).unwrap();
+        assert_eq!(got.text, "hello!");
     }
 
     #[test]

@@ -1,13 +1,23 @@
 //! MPRIS2 player endpoint forwarding desktop media keys to the Pex daemon.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use pex_core::{
     config::PexConfig,
     ipc::{DaemonRequest, DaemonResponse, read_json_frame, write_json_frame},
 };
-use tokio::net::UnixStream;
+use tokio::{net::UnixStream, sync::Mutex, time::timeout};
 use zbus::{Connection, fdo};
+
+/// Media-key calls must not hang on a stalled daemon for the D-Bus
+/// caller's full timeout.
+const DAEMON_CALL_TIMEOUT: Duration = Duration::from_secs(1);
+/// Panels poll PlaybackStatus constantly; cache briefly instead of opening
+/// a fresh daemon connection for every property Get.
+const STATUS_CACHE_TTL: Duration = Duration::from_millis(500);
 
 /// Map a daemon `playback_state` string to an MPRIS `PlaybackStatus` value.
 fn map_playback_status(playback_state: &str) -> &'static str {
@@ -22,22 +32,33 @@ fn map_playback_status(playback_state: &str) -> &'static str {
 
 struct Player {
     socket: std::path::PathBuf,
+    status_cache: Mutex<Option<(Instant, &'static str)>>,
 }
 
 impl Player {
+    /// One connect/write/read round trip to the daemon, bounded by
+    /// [`DAEMON_CALL_TIMEOUT`]. Returns `None` only on a clean EOF before
+    /// any response frame.
+    async fn call_daemon(
+        &self,
+        request: DaemonRequest,
+    ) -> Result<Option<DaemonResponse>, fdo::Error> {
+        let exchange = async {
+            let mut stream = UnixStream::connect(&self.socket).await?;
+            write_json_frame(&mut stream, &request).await?;
+            read_json_frame(&mut stream).await
+        };
+        match timeout(DAEMON_CALL_TIMEOUT, exchange).await {
+            Ok(result) => result.map_err(|e| fdo::Error::IOError(e.to_string())),
+            Err(_) => Err(fdo::Error::Failed("daemon timed out".into())),
+        }
+    }
+
     async fn forward(&self, request: DaemonRequest) -> fdo::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket)
-            .await
-            .map_err(|e| fdo::Error::IOError(e.to_string()))?;
-        write_json_frame(&mut stream, &request)
-            .await
-            .map_err(|e| fdo::Error::IOError(e.to_string()))?;
-        let response: Option<DaemonResponse> = read_json_frame(&mut stream)
-            .await
-            .map_err(|e| fdo::Error::IOError(e.to_string()))?;
-        match response {
+        match self.call_daemon(request).await? {
+            Some(DaemonResponse::Ok { .. }) => Ok(()),
             Some(DaemonResponse::Error { message }) => Err(fdo::Error::Failed(message)),
-            Some(_) => Ok(()),
+            Some(_) => Err(fdo::Error::Failed("unexpected daemon response".into())),
             None => Err(fdo::Error::Failed(
                 "daemon closed the media-key request".into(),
             )),
@@ -54,16 +75,11 @@ impl Player {
         self.forward(DaemonRequest::Pause).await
     }
     async fn play_pause(&self) -> fdo::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket)
-            .await
-            .map_err(|e| fdo::Error::IOError(e.to_string()))?;
-        write_json_frame(&mut stream, &DaemonRequest::Status)
-            .await
-            .map_err(|e| fdo::Error::IOError(e.to_string()))?;
-        let response: Option<DaemonResponse> = read_json_frame(&mut stream)
-            .await
-            .map_err(|e| fdo::Error::IOError(e.to_string()))?;
-        let request = match response {
+        // Two round trips (status, then pause/resume): another client could
+        // change state in between and invert the toggle. Acceptable for a
+        // media key, but noted here; a daemon-side atomic toggle would be
+        // preferable if a third seems likely on this path.
+        let request = match self.call_daemon(DaemonRequest::Status).await? {
             Some(DaemonResponse::Status(status))
                 if status.playback_state.eq_ignore_ascii_case("playing") =>
             {
@@ -87,20 +103,18 @@ impl Player {
 
     #[zbus(property)]
     async fn playback_status(&self) -> &'static str {
+        if let Some((at, cached)) = *self.status_cache.lock().await
+            && at.elapsed() < STATUS_CACHE_TTL
+        {
+            return cached;
+        }
         // Any failure to reach or parse the daemon reports Stopped rather than erroring.
-        let response = async {
-            let mut stream = UnixStream::connect(&self.socket).await.ok()?;
-            write_json_frame(&mut stream, &DaemonRequest::Status)
-                .await
-                .ok()?;
-            let response: Option<DaemonResponse> = read_json_frame(&mut stream).await.ok()?;
-            response
-        }
-        .await;
-        match response {
-            Some(DaemonResponse::Status(status)) => map_playback_status(&status.playback_state),
+        let mapped = match self.call_daemon(DaemonRequest::Status).await {
+            Ok(Some(DaemonResponse::Status(status))) => map_playback_status(&status.playback_state),
             _ => "Stopped",
-        }
+        };
+        *self.status_cache.lock().await = Some((Instant::now(), mapped));
+        mapped
     }
 
     #[zbus(property)]
@@ -141,11 +155,11 @@ impl MprisRoot {
         false
     }
     #[zbus(property)]
-    fn identity(&self) -> &str {
+    fn identity(&self) -> &'static str {
         "Pex"
     }
     #[zbus(property)]
-    fn desktop_entry(&self) -> &str {
+    fn desktop_entry(&self) -> &'static str {
         "pex"
     }
     #[zbus(property)]
@@ -166,15 +180,16 @@ pub async fn serve_mpris() -> zbus::Result<()> {
 /// Variant that accepts an explicit daemon socket path, useful for embedding and tests.
 pub async fn serve_mpris_at(socket: impl AsRef<Path>) -> zbus::Result<()> {
     let connection = Connection::session().await?;
-    connection
-        .request_name("org.mpris.MediaPlayer2.pex")
-        .await?;
+    // Register objects BEFORE requesting the bus name: once the name is
+    // owned, method calls can arrive immediately, and zbus warns that
+    // calls landing before registration are lost.
     connection
         .object_server()
         .at(
             "/org/mpris/MediaPlayer2",
             Player {
                 socket: socket.as_ref().to_owned(),
+                status_cache: Mutex::new(None),
             },
         )
         .await?;
@@ -182,8 +197,10 @@ pub async fn serve_mpris_at(socket: impl AsRef<Path>) -> zbus::Result<()> {
         .object_server()
         .at("/org/mpris/MediaPlayer2", MprisRoot)
         .await?;
+    connection
+        .request_name("org.mpris.MediaPlayer2.pex")
+        .await?;
     std::future::pending::<()>().await;
-    #[allow(unreachable_code)]
     Ok(())
 }
 

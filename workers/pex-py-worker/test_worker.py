@@ -1,12 +1,17 @@
 import json
 import os
-from pathlib import Path
+import select
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 WORKER = Path(__file__).with_name("worker.py")
+# Must match MAX_FRAME_BYTES in worker.py.
+MAX_FRAME_BYTES = 64 * 1024 * 1024
+READ_TIMEOUT_SECS = 10
 
 
 def frame(payload: bytes) -> bytes:
@@ -17,15 +22,24 @@ def request(kind: str, **fields: object) -> bytes:
     return frame(json.dumps({"type": kind, **fields}).encode("utf-8"))
 
 
+def _read_exact(stream: object, size: int) -> bytes:
+    fd = stream.fileno()  # type: ignore[attr-defined]
+    data = bytearray()
+    while len(data) < size:
+        ready, _, _ = select.select([fd], [], [], READ_TIMEOUT_SECS)
+        if not ready:
+            raise AssertionError(f"timed out reading frame ({len(data)}/{size} bytes)")
+        part = os.read(fd, size - len(data))
+        if not part:
+            raise AssertionError(f"worker closed stdout mid-frame ({len(data)}/{size} bytes)")
+        data.extend(part)
+    return bytes(data)
+
+
 def read_frame(stream: object) -> bytes:
-    header = stream.read(4)  # type: ignore[attr-defined]
-    if len(header) != 4:
-        raise AssertionError(f"expected a frame header, got {len(header)} bytes")
+    header = _read_exact(stream, 4)
     length = struct.unpack("<I", header)[0]
-    payload = stream.read(length)  # type: ignore[attr-defined]
-    if len(payload) != length:
-        raise AssertionError(f"expected {length} bytes, got {len(payload)}")
-    return payload
+    return _read_exact(stream, length)
 
 
 class WorkerTests(unittest.TestCase):
@@ -33,7 +47,11 @@ class WorkerTests(unittest.TestCase):
         env = os.environ.copy()
         env["PEX_WORKER_TEST_SYNTH"] = "1"
         self.process = subprocess.Popen(
-            [sys.executable, str(WORKER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+            [sys.executable, str(WORKER)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
         )
         assert self.process.stdin is not None
         assert self.process.stdout is not None
@@ -51,16 +69,36 @@ class WorkerTests(unittest.TestCase):
             if stream is not None:
                 stream.close()
 
-    def synthesize(self, text: str, speed: float = 1.0, reference_audio: str | None = None) -> tuple[dict[str, object], bytes]:
+    def synthesize(
+        self, text: str, speed: float = 1.0, reference_audio: str | None = None
+    ) -> tuple[dict[str, object], bytes]:
         assert self.process.stdin is not None
-        self.stdin.write(request("synthesize", text=text, voice="reference", speed=speed, reference_audio=reference_audio, reference_text=None))
+        self.stdin.write(
+            request(
+                "synthesize",
+                text=text,
+                voice="reference",
+                speed=speed,
+                reference_audio=reference_audio,
+                reference_text=None,
+            )
+        )
         self.stdin.flush()
         response = json.loads(read_frame(self.stdout))
+        if response.get("type") != "audio_chunk":
+            return response, b""
         pcm = read_frame(self.stdout)
         return response, pcm
 
+    def send_raw(self, payload: bytes) -> dict[str, object]:
+        self.stdin.write(frame(payload))
+        self.stdin.flush()
+        return json.loads(read_frame(self.stdout))  # type: ignore[no-any-return]
+
     def test_load_model(self) -> None:
-        self.assertEqual(self.loaded, {"type": "loaded", "model_id": "f5-tts-test", "sample_rate": 24000, "backend": "test"})
+        self.assertEqual(
+            self.loaded, {"type": "loaded", "model_id": "f5-tts-test", "sample_rate": 24000, "backend": "test"}
+        )
 
     def test_synthesize_pcm_frame_and_reference_seed(self) -> None:
         response, pcm = self.synthesize("hello there", reference_audio="reference-A")
@@ -78,7 +116,16 @@ class WorkerTests(unittest.TestCase):
         self.assertAlmostEqual(len(normal) / len(fast), 2.0, delta=0.02)
 
     def test_invalid_speed_is_rejected_and_worker_recovers(self) -> None:
-        self.stdin.write(request("synthesize", text="hello", voice="reference", speed=float("nan"), reference_audio=None, reference_text=None))
+        self.stdin.write(
+            request(
+                "synthesize",
+                text="hello",
+                voice="reference",
+                speed=float("nan"),
+                reference_audio=None,
+                reference_text=None,
+            )
+        )
         self.stdin.flush()
         response = json.loads(read_frame(self.stdout))
         self.assertEqual(response["type"], "error")
@@ -89,14 +136,25 @@ class WorkerTests(unittest.TestCase):
         self.assertGreater(len(pcm), 0)
 
     def test_failed_engine_load_errors_and_worker_still_shuts_down(self) -> None:
+        # Force the qwen import to fail deterministically with a stub module
+        # shadowing any installed qwen_tts (hermetic on developer machines).
+        stub_dir = tempfile.mkdtemp(prefix="pex-qwen-stub-")
+        Path(stub_dir, "qwen_tts.py").write_text('raise ImportError("stub: engine unavailable")\n', encoding="utf-8")
         env = os.environ.copy()
         env.pop("PEX_WORKER_TEST_SYNTH", None)
+        env["PYTHONPATH"] = stub_dir + os.pathsep + env.get("PYTHONPATH", "")
         process = subprocess.Popen(
-            [sys.executable, str(WORKER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+            [sys.executable, str(WORKER)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
         )
         try:
             assert process.stdin is not None and process.stdout is not None
-            process.stdin.write(request("load_model", model_id="qwen3-tts-bogus", model_dir="/unused", use_gpu=False, threads=1))
+            process.stdin.write(
+                request("load_model", model_id="qwen3-tts-bogus", model_dir="/unused", use_gpu=False, threads=1)
+            )
             process.stdin.flush()
             response = json.loads(read_frame(process.stdout))
             self.assertEqual(response["type"], "error")
@@ -112,6 +170,74 @@ class WorkerTests(unittest.TestCase):
             for stream in (process.stdin, process.stdout, process.stderr):
                 if stream is not None:
                     stream.close()
+
+    def test_invalid_speed_variants_are_rejected_in_test_mode(self) -> None:
+        for bad_speed in ("fast", None, True, 0, -1.0):
+            response = self.send_raw(
+                json.dumps({"type": "synthesize", "text": "hi", "voice": "reference", "speed": bad_speed}).encode()
+            )
+            self.assertEqual(response["type"], "error", f"speed={bad_speed!r}")
+            self.assertIn("speed", response["message"])  # type: ignore[arg-type]
+        ok, pcm = self.synthesize("hello again")
+        self.assertEqual(ok["type"], "audio_chunk")
+        self.assertGreater(len(pcm), 0)
+
+    def test_non_object_and_malformed_requests_error_and_recover(self) -> None:
+        response = self.send_raw(b"[1, 2, 3]")
+        self.assertEqual(response["type"], "error")
+        self.assertIn("JSON object", response["message"])  # type: ignore[arg-type]
+        response = self.send_raw(b"{not json")
+        self.assertEqual(response["type"], "error")
+        ok, _ = self.synthesize("still alive")
+        self.assertEqual(ok["type"], "audio_chunk")
+
+    def test_unsupported_model_load_clears_previous_model(self) -> None:
+        response = self.send_raw(json.dumps({"type": "load_model", "model_id": "bogus-1"}).encode())
+        self.assertEqual(response["type"], "error")
+        self.assertIn("Unsupported", response["message"])  # type: ignore[arg-type]
+        response, _ = self.synthesize("hello")
+        self.assertEqual(response["type"], "error")
+        self.assertIn("No model is loaded", response["message"])  # type: ignore[arg-type]
+
+    def test_synthesize_before_load_errors(self) -> None:
+        env = os.environ.copy()
+        env["PEX_WORKER_TEST_SYNTH"] = "1"
+        process = subprocess.Popen(
+            [sys.executable, str(WORKER)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            assert process.stdin is not None and process.stdout is not None
+            process.stdin.write(request("synthesize", text="hi", speed=1.0))
+            process.stdin.flush()
+            response = json.loads(read_frame(process.stdout))
+            self.assertEqual(response["type"], "error")
+            self.assertIn("No model is loaded", response["message"])
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+
+    def test_oversized_frame_header_is_fatal(self) -> None:
+        self.stdin.write(struct.pack("<I", MAX_FRAME_BYTES + 1))
+        self.stdin.flush()
+        self.assertEqual(self.process.wait(timeout=5), 1)
+
+    def test_truncated_frame_is_fatal(self) -> None:
+        self.stdin.write(struct.pack("<I", 100) + b"0123456789")
+        self.stdin.flush()
+        self.stdin.close()
+        self.assertEqual(self.process.wait(timeout=5), 1)
+
+    def test_clean_eof_shuts_down(self) -> None:
+        self.stdin.close()
+        self.assertEqual(self.process.wait(timeout=5), 0)
 
     def test_shutdown_is_clean(self) -> None:
         self.stdin.write(request("shutdown"))

@@ -95,7 +95,9 @@ impl G2pBridge {
             .arg(MISAKI_HELPER_SCRIPT)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            // Helper import failures must be diagnosable, not silently
+            // swallowed: inherit goes worker stderr -> daemon stderr/log.
+            .stderr(Stdio::inherit());
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
@@ -217,11 +219,21 @@ fn query_system_espeak(kokoro_mode: bool, voice: &str, text: &str) -> Option<Str
     } else {
         "en-us"
     };
-    let out = Command::new("espeak-ng")
-        .args(["-q", "-v", lang, "--ipa", text])
+    // Text goes on stdin, never argv: chunk text starting with `-` would
+    // otherwise be parsed as a flag by espeak-ng.
+    let mut child = Command::new("espeak-ng")
+        .args(["-q", "-v", lang, "--ipa"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take()?;
+        stdin.write_all(text.as_bytes()).ok()?;
+    }
+    let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         return None;
     }

@@ -133,6 +133,21 @@ jobs:
           test -x "$PEX_WORKER_BIN"
           cargo test --workspace --locked --no-fail-fast
 
+  python-lint:
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Ruff
+        run: pipx run ruff==0.17.6 check workers/pex-py-worker
+
+      - name: ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+          shellcheck scripts/build-appimage.sh scripts/next-version.sh packaging/AppRun
+
   python-worker:
     timeout-minutes: 15
     strategy:
