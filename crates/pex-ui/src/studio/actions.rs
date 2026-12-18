@@ -4,12 +4,13 @@
 
 use std::path::{Path, PathBuf};
 
+use pex_core::catalog::EngineKind;
 use pex_core::config::{CodeBlockMode, PexConfig};
 use pex_core::ipc::DaemonRequest;
-use pex_core::voices::VoiceStore;
+use pex_core::voices::{VoiceProfile, VoiceStore};
 use pex_text::bookmarks::{Bookmark, BookmarkStore};
 use pex_text::ingest;
-use pex_text::rules::RulesConfig;
+use pex_text::rules::{AppRule, PronunciationRule, RulesConfig};
 use rune::{FileDialogOptions, Tx};
 
 use crate::capture::capture_selected_text;
@@ -674,6 +675,230 @@ pub fn save_configs(state: &mut StudioState, _: &mut rune::Tx) {
         (Err(e), Ok(())) => format!("Saved rules.toml; config not saved: {e}"),
         (Err(a), Err(b)) => format!("Save failed: config: {a}; rules: {b}"),
     };
+}
+
+// --------------------------------------------------------------- rule edits
+
+pub fn add_pronunciation(state: &mut StudioState, _: &mut rune::Tx) {
+    let pattern = state.rule_pattern.text.trim().to_string();
+    let replacement = state.rule_replacement.text.trim().to_string();
+    if pattern.is_empty() {
+        state.message = "Enter a word or phrase to pronounce".into();
+        return;
+    }
+    if replacement.is_empty() {
+        state.message = "Enter how it should be spoken".into();
+        return;
+    }
+    state.rules.pronunciations.push(PronunciationRule {
+        pattern: pattern.clone(),
+        replacement,
+        is_regex: false,
+        case_sensitive: false,
+    });
+    state.rule_pattern.text.clear();
+    state.rule_replacement.text.clear();
+    state.message = format!("Added '{pattern}' — Save Config to persist it");
+}
+
+pub fn remove_pronunciation(state: &mut StudioState, index: usize) {
+    if index < state.rules.pronunciations.len() {
+        let removed = state.rules.pronunciations.remove(index);
+        state.message = format!("Removed '{}' — Save Config to persist it", removed.pattern);
+    }
+}
+
+pub fn add_app_rule(state: &mut StudioState, _: &mut rune::Tx) {
+    let app_id = state.rule_app_id.text.trim().to_string();
+    if app_id.is_empty() {
+        state.message = "Enter an app name or app id fragment".into();
+        return;
+    }
+    let optional = |text: &str| {
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    let model_id = optional(&state.rule_model.text);
+    let voice = optional(&state.rule_voice.text);
+    state.rules.app_rules.push(AppRule {
+        app_id_contains: app_id.clone(),
+        model_id,
+        voice,
+        speed: None,
+        code_block_mode: None,
+        strip_markdown: None,
+    });
+    state.rule_app_id.text.clear();
+    state.rule_model.text.clear();
+    state.rule_voice.text.clear();
+    state.message = format!("Added app rule for '{app_id}' — Save Config to persist it");
+}
+
+pub fn remove_app_rule(state: &mut StudioState, index: usize) {
+    if index < state.rules.app_rules.len() {
+        let removed = state.rules.app_rules.remove(index);
+        state.message = format!(
+            "Removed app rule for '{}' — Save Config to persist it",
+            removed.app_id_contains
+        );
+    }
+}
+
+// ------------------------------------------------------------- clone edits
+
+pub fn browse_voice_sample(_state: &mut StudioState, tx: &mut rune::Tx) {
+    let options = FileDialogOptions {
+        title: "Choose reference audio".into(),
+        ..Default::default()
+    }
+    .filter("Audio", &["wav", "mp3", "flac", "ogg", "m4a"]);
+    tx.open_file(options, |s: &mut StudioState, result, _| match result {
+        Ok(Some(path)) => s.new_voice_ref.text = path.display().to_string(),
+        Ok(None) => {}
+        Err(error) => s.message = format!("File dialog unavailable: {error}"),
+    });
+}
+
+pub fn cycle_new_voice_engine(state: &mut StudioState, _: &mut rune::Tx) {
+    state.new_voice_engine = match state.new_voice_engine {
+        EngineKind::F5Tts => EngineKind::Chatterbox,
+        EngineKind::Chatterbox => EngineKind::Qwen3Tts,
+        _ => EngineKind::F5Tts,
+    };
+}
+
+fn voice_slug(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+pub fn add_cloned_voice(state: &mut StudioState, _: &mut rune::Tx) {
+    let name = state.new_voice_name.text.trim().to_string();
+    let reference_audio = expand_home(state.new_voice_ref.text.trim());
+    let transcript = {
+        let text = state.new_voice_transcript.text.trim().to_string();
+        (!text.is_empty()).then_some(text)
+    };
+    if name.is_empty() {
+        state.message = "Give the cloned voice a name".into();
+        return;
+    }
+    let reference_path = PathBuf::from(&reference_audio);
+    if reference_audio.is_empty() || !reference_path.is_file() {
+        state.message = format!("Reference audio not found: {reference_audio}");
+        return;
+    }
+    let ext_ok = reference_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["wav", "mp3", "flac", "ogg", "m4a"].contains(&ext.to_ascii_lowercase().as_str())
+        });
+    if !ext_ok {
+        state.message = "Reference audio must be a .wav, .mp3, .flac, .ogg, or .m4a file".into();
+        return;
+    }
+    if std::fs::metadata(&reference_path).is_ok_and(|m| m.len() == 0) {
+        state.message = "Reference audio is empty".into();
+        return;
+    }
+    let slug = voice_slug(&name);
+    if slug.is_empty() {
+        state.message = "Voice name must contain at least one letter or digit".into();
+        return;
+    }
+    let mut store = match VoiceStore::load_or_default() {
+        Ok(store) => store,
+        Err(error) => {
+            state.message =
+                format!("voices.json could not be loaded ({error}); refusing to overwrite it");
+            return;
+        }
+    };
+    if let Some(existing) = store.get(&slug).or_else(|| store.get(&name)) {
+        state.message = format!(
+            "A voice named '{}' already exists; remove it first",
+            existing.name
+        );
+        return;
+    }
+    store.upsert(VoiceProfile {
+        id: slug,
+        name: name.clone(),
+        engine: state.new_voice_engine,
+        reference_audio: reference_path.canonicalize().unwrap_or(reference_path),
+        reference_text: transcript,
+        created_unix_secs: unix_now(),
+    });
+    match store.save_to(&VoiceStore::path()) {
+        Ok(()) => {
+            state.cloned_voices = store.voices;
+            state.new_voice_name.text.clear();
+            state.new_voice_ref.text.clear();
+            state.new_voice_transcript.text.clear();
+            let venv = match state.new_voice_engine {
+                EngineKind::F5Tts => Some("f5-tts"),
+                EngineKind::Chatterbox => Some("chatterbox"),
+                EngineKind::Qwen3Tts => Some("qwen3"),
+                _ => None,
+            };
+            state.message = match venv {
+                Some(venv) if !PexConfig::venvs_dir().join(venv).exists() => format!(
+                    "Saved cloned voice '{name}' — run `pex models setup-worker {}` before speaking",
+                    venv
+                ),
+                _ => format!("Saved cloned voice '{name}'"),
+            };
+        }
+        Err(error) => state.message = format!("Could not save voices.json: {error}"),
+    }
+}
+
+pub fn confirm_remove_voice(state: &mut StudioState, id: &str) {
+    state.confirm_remove_voice = Some(id.to_string());
+    state.message = format!("Remove cloned voice '{id}'? Click Confirm remove.");
+}
+
+pub fn cancel_remove_voice(state: &mut StudioState, _: &mut rune::Tx) {
+    state.confirm_remove_voice = None;
+    state.message = "Remove cancelled".into();
+}
+
+pub fn remove_cloned_voice(state: &mut StudioState, id: &str) {
+    state.confirm_remove_voice = None;
+    let mut store = match VoiceStore::load_or_default() {
+        Ok(store) => store,
+        Err(error) => {
+            state.message =
+                format!("voices.json could not be loaded ({error}); refusing to overwrite it");
+            return;
+        }
+    };
+    if !store.remove(id) {
+        state.message = format!("Cloned voice '{id}' was not found");
+        return;
+    }
+    match store.save_to(&VoiceStore::path()) {
+        Ok(()) => {
+            state.cloned_voices = store.voices;
+            if state.config.default_voice == id
+                && !state.config_corrupt
+                && let Some(model) = cached_catalog()
+                    .iter()
+                    .find(|model| model.id == state.config.default_model)
+                && let Some(first) = model.voices.first()
+            {
+                state.config.default_voice = first.clone();
+                let _ = state.config.save_to(&PexConfig::config_path());
+            }
+            state.message = format!("Removed cloned voice '{id}'");
+        }
+        Err(error) => state.message = format!("Could not save voices.json: {error}"),
+    }
 }
 
 #[cfg(test)]
