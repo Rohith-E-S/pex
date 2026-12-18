@@ -4,14 +4,34 @@ use std::{io::Read, path::Path, sync::OnceLock, time::Duration};
 
 /// Hard cap for a fetched HTTP body; larger responses are rejected, not read whole.
 pub const MAX_HTTP_BYTES: usize = 20 * 1024 * 1024;
-/// Hard cap for local text/HTML files read by ingest (EPUB/PDF go through their libraries unchanged).
+/// Hard cap for local text/HTML files read by ingest.
 pub const MAX_LOCAL_BYTES: usize = 100 * 1024 * 1024;
+/// Cumulative cap on text extracted from an EPUB or PDF archive. The
+/// compressed file can be far smaller than its decompression (zip/PDF
+/// bombs), so the extracted total is capped separately from file size.
+pub const MAX_EXTRACTED_BYTES: usize = 100 * 1024 * 1024;
+/// Cap on chapters produced from a single EPUB/PDF.
+pub const MAX_CHAPTERS: usize = 10_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chapter {
     pub title: String,
     pub text: String,
+    /// Whitespace-separated word count, computed once at construction so
+    /// readers never recount the whole document on every frame.
+    pub word_count: usize,
+}
+
+impl Chapter {
+    pub fn new(title: String, text: String) -> Self {
+        let word_count = text.split_whitespace().count();
+        Self {
+            title,
+            text,
+            word_count,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,26 +41,58 @@ pub struct Document {
     pub chapters: Vec<Chapter>,
 }
 
-fn regex(pattern: &'static str) -> &'static Regex {
-    static CACHE: OnceLock<std::collections::HashMap<&'static str, Regex>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        [r"(?is)<(?:script|style|nav|footer|noscript|title)\b[^>]*>.*?</(?:script|style|nav|footer|noscript|title)\s*>", r"(?is)<title\b[^>]*>(.*?)</title\s*>", r"(?i)<br\s*/?>|</?(?:h[1-6]|p|li|div|section|article|tr|blockquote)\b[^>]*>", r"(?s)<[^>]+>"]
-            .into_iter().map(|p| (p, Regex::new(p).expect("static regex is valid"))).collect()
-    }).get(pattern).expect("known regex")
+fn noise_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?is)<(?:script|style|nav|footer|noscript|iframe|svg|form|title)\b[^>]*>.*?</(?:script|style|nav|footer|noscript|iframe|svg|form|title)\s*>")
+            .expect("static noise regex is valid")
+    })
+}
+
+fn comment_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").expect("static comment regex is valid"))
+}
+
+fn title_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?is)<title\b[^>]*>(.*?)</title\s*>").expect("static title regex is valid")
+    })
+}
+
+fn block_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)<br\s*/?>|</?(?:h[1-6]|p|li|div|section|article|tr|blockquote)\b[^>]*>")
+            .expect("static block regex is valid")
+    })
+}
+
+fn any_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)<[^>]+>").expect("static tag regex is valid"))
+}
+
+fn noise_open_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)<(script|style|nav|footer|noscript|iframe|svg|form)\b[^>]*>")
+            .expect("static noise-open regex is valid")
+    })
 }
 
 /// Extracts a readable title and text from a modest HTML document.
 pub fn extract_html_text(html: &str) -> (Option<String>, String) {
-    let title = regex(r"(?is)<title\b[^>]*>(.*?)</title\s*>")
+    let title = title_regex()
         .captures(html)
-        .map(|c| decode_entities(&regex(r"(?s)<[^>]+>").replace_all(&c[1], " ")))
+        .map(|c| decode_entities(&any_tag_regex().replace_all(&c[1], " ")))
         .map(|s| collapse_whitespace(&s))
         .filter(|s| !s.is_empty());
-    let without_noise = regex(r"(?is)<(?:script|style|nav|footer|noscript|title)\b[^>]*>.*?</(?:script|style|nav|footer|noscript|title)\s*>").replace_all(html, " ");
-    let blocks =
-        regex(r"(?i)<br\s*/?>|</?(?:h[1-6]|p|li|div|section|article|tr|blockquote)\b[^>]*>")
-            .replace_all(&without_noise, "\n");
-    let no_tags = regex(r"(?s)<[^>]+>").replace_all(&blocks, " ");
+    let without_comments = comment_regex().replace_all(html, " ");
+    let without_noise = noise_regex().replace_all(drop_unclosed_noise(&without_comments), " ");
+    let blocks = block_regex().replace_all(&without_noise, "\n");
+    let no_tags = any_tag_regex().replace_all(&blocks, " ");
     let decoded = decode_entities(&no_tags);
     let text = decoded
         .lines()
@@ -51,8 +103,30 @@ pub fn extract_html_text(html: &str) -> (Option<String>, String) {
     (title, text)
 }
 
+/// Truncate at the first noise element (`<script>`, `<nav>`, ...) that is
+/// never closed: per HTML parsing, everything after it is inside that
+/// element, so keeping it would leak script/markup boilerplate as speech.
+fn drop_unclosed_noise(html: &str) -> &str {
+    let lower = html.to_ascii_lowercase();
+    for caps in noise_open_regex().captures_iter(html) {
+        let m = caps.get(0).expect("full match");
+        let tag = caps[1].to_ascii_lowercase();
+        let close = format!("</{tag}");
+        if !lower[m.end()..].contains(&close) {
+            return &html[..m.start()];
+        }
+    }
+    html
+}
+
 fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Numeric character references to C0 controls (e.g. `&#0;`) would inject
+/// unpronounceable bytes into speech; speak them as a space instead.
+fn speakable_char(c: char) -> char {
+    if c.is_control() { ' ' } else { c }
 }
 
 fn decode_entities(input: &str) -> String {
@@ -61,7 +135,14 @@ fn decode_entities(input: &str) -> String {
     while let Some(start) = tail.find('&') {
         result.push_str(&tail[..start]);
         let after = &tail[start + 1..];
-        if let Some(end) = after.find(';') {
+        // Only look for `;` within a bounded window: the longest legitimate
+        // entity is a few dozen bytes, and scanning to a distant `;` for
+        // every `&` makes adversarial input quadratic.
+        let semi = after
+            .char_indices()
+            .take(33)
+            .find_map(|(i, c)| (c == ';').then_some(i));
+        if let Some(end) = semi {
             let entity = &after[..end];
             let decoded = match entity {
                 "amp" => Some('&'),
@@ -70,14 +151,38 @@ fn decode_entities(input: &str) -> String {
                 "quot" => Some('"'),
                 "apos" | "#39" => Some('\''),
                 "nbsp" => Some(' '),
+                "mdash" => Some('\u{2014}'),
+                "ndash" => Some('\u{2013}'),
+                "hellip" => Some('\u{2026}'),
+                "copy" => Some('\u{00A9}'),
+                "reg" => Some('\u{00AE}'),
+                "trade" => Some('\u{2122}'),
+                "deg" => Some('\u{00B0}'),
+                "middot" => Some('\u{00B7}'),
+                "bull" => Some('\u{2022}'),
+                "laquo" => Some('\u{00AB}'),
+                "raquo" => Some('\u{00BB}'),
+                "lsaquo" => Some('\u{2039}'),
+                "rsaquo" => Some('\u{203A}'),
+                "ldquo" => Some('\u{201C}'),
+                "rdquo" => Some('\u{201D}'),
+                "lsquo" => Some('\u{2018}'),
+                "rsquo" => Some('\u{2019}'),
+                "euro" => Some('\u{20AC}'),
+                "pound" => Some('\u{00A3}'),
+                "yen" => Some('\u{00A5}'),
+                "cent" => Some('\u{00A2}'),
                 _ if entity.starts_with("#x") || entity.starts_with("#X") => {
                     u32::from_str_radix(&entity[2..], 16)
                         .ok()
                         .and_then(char::from_u32)
+                        .map(speakable_char)
                 }
-                _ if entity.starts_with('#') => {
-                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(speakable_char),
                 _ => None,
             };
             if let Some(ch) = decoded {
@@ -109,16 +214,38 @@ pub fn ingest_markdown(title: &str, source: &str, markdown: &str) -> Document {
             } else {
                 title.trim().to_string()
             };
-            chapters.push(Chapter {
-                title: chapter_title,
-                text,
-            });
+            chapters.push(Chapter::new(chapter_title, text));
         }
         title.clear();
         lines.clear();
     };
+    let mut fence: Option<char> = None;
     for line in markdown.lines() {
-        if let Some(heading) = line.strip_prefix("# ").or_else(|| line.strip_prefix("## ")) {
+        let trimmed = line.trim_start();
+        let marker = if trimmed.starts_with("```") {
+            Some('`')
+        } else if trimmed.starts_with("~~~") {
+            Some('~')
+        } else {
+            None
+        };
+        if let Some(marker) = marker {
+            // Fence lines are content; only a fence of the same character
+            // closes an open block, so `#` lines inside code never split.
+            current.push(line.to_string());
+            match fence {
+                None => fence = Some(marker),
+                Some(open) if open == marker => fence = None,
+                Some(_) => {}
+            }
+            continue;
+        }
+        let heading = if fence.is_none() {
+            markdown_heading(line)
+        } else {
+            None
+        };
+        if let Some(heading) = heading {
             if has_heading || current.iter().any(|line| !line.trim().is_empty()) {
                 flush(&mut current_title, &mut current, &mut chapters);
             }
@@ -132,15 +259,22 @@ pub fn ingest_markdown(title: &str, source: &str, markdown: &str) -> Document {
         flush(&mut current_title, &mut current, &mut chapters);
     }
     if chapters.is_empty() && !markdown.trim().is_empty() {
-        chapters.push(Chapter {
-            title: title.to_string(),
-            text: markdown.trim().to_string(),
-        });
+        chapters.push(Chapter::new(title.to_string(), markdown.trim().to_string()));
     }
     Document {
         title: title.to_string(),
         source: source.to_string(),
         chapters,
+    }
+}
+
+/// ATX heading text for `# Title` .. `###### Title` at column 0, else None.
+fn markdown_heading(line: &str) -> Option<&str> {
+    let hashes = line.bytes().take_while(|b| *b == b'#').count();
+    if (1..=6).contains(&hashes) && line[hashes..].starts_with(char::is_whitespace) {
+        Some(line[hashes..].trim())
+    } else {
+        None
     }
 }
 
@@ -157,26 +291,94 @@ fn read_capped<R: Read>(mut reader: R, cap: usize, label: &str) -> Result<String
             "file too large: {label} exceeds the {cap} byte limit"
         )));
     }
+    if bytes.contains(&0) {
+        // Text formats never contain NUL; this stops binary files from
+        // being lossy-decoded into garbage chapters via the text path.
+        return Err(PexError::Config(format!(
+            "{label} looks like binary data, not text"
+        )));
+    }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn read_capped_text(path: &Path) -> Result<String> {
-    // Reject oversized files from metadata alone when possible; the capped
-    // reader still guards against a file growing after this check.
+fn check_local_size(path: &Path) -> Result<()> {
+    // Reject oversized files from metadata alone when possible; capped
+    // readers/extraction caps still guard against growth during reading.
     if std::fs::metadata(path)?.len() > MAX_LOCAL_BYTES as u64 {
         return Err(PexError::Config(format!(
             "file too large: {} exceeds the {MAX_LOCAL_BYTES} byte limit",
             path.display()
         )));
     }
+    Ok(())
+}
+
+/// Cap for user config/hook files read whole (rules, bookmarks, hooks).
+pub(crate) const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+/// Read a whole file with the same oversize/binary guards as text ingest.
+pub(crate) fn read_capped_file(path: &Path, cap: usize) -> Result<String> {
     let file = std::fs::File::open(path)?;
-    read_capped(file, MAX_LOCAL_BYTES, &path.display().to_string())
+    read_capped(file, cap, &path.display().to_string())
+}
+
+fn read_capped_text(path: &Path) -> Result<String> {
+    check_local_size(path)?;
+    read_capped_file(path, MAX_LOCAL_BYTES)
+}
+
+/// Reject literal-IP targets in loopback/private/link-local ranges and
+/// `localhost` hostnames. This covers the initial URL and every redirect;
+/// a public hostname that *resolves* to a private address (DNS rebinding)
+/// is a residual risk reqwest's sync redirect policy cannot fully close.
+fn validate_http_url(url: &reqwest::Url) -> Result<()> {
+    let host = url.host_str().unwrap_or_default();
+    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+        return Err(PexError::Config(format!(
+            "refusing to fetch local address: {url}"
+        )));
+    }
+    if let Ok(ip) = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+    {
+        let local = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local()
+                    || v6.is_unspecified()
+            }
+        };
+        if local || ip.is_multicast() {
+            return Err(PexError::Config(format!(
+                "refusing to fetch local address: {url}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn fetch_http_text(target: &str) -> Result<String> {
+    let initial = reqwest::Url::parse(target)
+        .map_err(|e| PexError::Config(format!("invalid URL {target}: {e}")))?;
+    validate_http_url(&initial)?;
     let client = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
         .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if validate_http_url(attempt.url()).is_err() {
+                attempt.error("refusing redirect to a local address")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(|e| PexError::Config(format!("building HTTP client failed: {e}")))?;
     let mut response = client
@@ -187,6 +389,17 @@ async fn fetch_http_text(target: &str) -> Result<String> {
     let status = response.status();
     if !status.is_success() {
         return Err(PexError::Config(format!("fetch failed with HTTP {status}")));
+    }
+    if let Some(content_type) = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        && !content_type.to_ascii_lowercase().contains("html")
+        && !content_type.to_ascii_lowercase().starts_with("text/")
+    {
+        return Err(PexError::Config(format!(
+            "refusing non-text response (Content-Type: {content_type})"
+        )));
     }
     if let Some(len) = response.content_length()
         && len > MAX_HTTP_BYTES as u64
@@ -216,14 +429,15 @@ pub async fn ingest_target(target: &str) -> Result<Document> {
         let html = fetch_http_text(target).await?;
         let (found_title, text) = extract_html_text(&html);
         let title = found_title.unwrap_or_else(|| target.to_string());
+        if text.is_empty() {
+            return Err(PexError::Config(format!(
+                "no readable text found at {target}"
+            )));
+        }
         return Ok(Document {
             title: title.clone(),
             source: target.to_string(),
-            chapters: if text.is_empty() {
-                vec![]
-            } else {
-                vec![Chapter { title, text }]
-            },
+            chapters: vec![Chapter::new(title, text)],
         });
     }
     let path = Path::new(target);
@@ -244,18 +458,26 @@ pub async fn ingest_target(target: &str) -> Result<Document> {
                     .unwrap_or(target)
                     .to_string()
             });
+            if text.is_empty() {
+                return Err(PexError::Config(format!(
+                    "no readable text found in {}",
+                    path.display()
+                )));
+            }
             Ok(Document {
                 title: title.clone(),
                 source: target.to_string(),
-                chapters: if text.is_empty() {
-                    vec![]
-                } else {
-                    vec![Chapter { title, text }]
-                },
+                chapters: vec![Chapter::new(title, text)],
             })
         }
         _ => {
             let text = read_capped_text(path)?;
+            if text.trim().is_empty() {
+                return Err(PexError::Config(format!(
+                    "no readable text found in {}",
+                    path.display()
+                )));
+            }
             let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or(target);
             Ok(ingest_markdown(title, target, &text))
         }
@@ -263,8 +485,31 @@ pub async fn ingest_target(target: &str) -> Result<Document> {
 }
 
 fn ingest_pdf(path: &Path, source: &str) -> Result<Document> {
-    let text = pdf_extract::extract_text(path)
+    check_local_size(path)?;
+    let pages = pdf_extract::extract_text_by_pages(path)
         .map_err(|e| PexError::Config(format!("PDF extraction failed: {e}")))?;
+    if pages.len() > MAX_CHAPTERS {
+        return Err(PexError::Config(format!(
+            "PDF too large: {} pages exceeds the {MAX_CHAPTERS} page limit",
+            pages.len()
+        )));
+    }
+    let mut total = 0usize;
+    for page in &pages {
+        total += page.len();
+        if total > MAX_EXTRACTED_BYTES {
+            return Err(PexError::Config(format!(
+                "PDF extraction too large: exceeds the {MAX_EXTRACTED_BYTES} byte limit"
+            )));
+        }
+    }
+    let text = pages.join("\n\n");
+    if text.trim().is_empty() {
+        return Err(PexError::Config(format!(
+            "no readable text found in {}",
+            path.display()
+        )));
+    }
     let title = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -273,17 +518,19 @@ fn ingest_pdf(path: &Path, source: &str) -> Result<Document> {
     let chapters = split_paragraphs(&text, 6000)
         .into_iter()
         .enumerate()
-        .map(|(i, text)| Chapter {
-            title: format!(
-                "{}{}",
-                title,
-                if i == 0 {
-                    String::new()
-                } else {
-                    format!(" ({})", i + 1)
-                }
-            ),
-            text,
+        .map(|(i, text)| {
+            Chapter::new(
+                format!(
+                    "{}{}",
+                    title,
+                    if i == 0 {
+                        String::new()
+                    } else {
+                        format!(" ({})", i + 1)
+                    }
+                ),
+                text,
+            )
         })
         .collect();
     Ok(Document {
@@ -297,15 +544,19 @@ fn split_paragraphs(text: &str, limit: usize) -> Vec<String> {
     let mut result = Vec::new();
     let mut current = String::new();
     for paragraph in text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
-        if !current.is_empty() && current.len() + paragraph.len() + 2 > limit {
-            result.push(std::mem::take(&mut current));
-        }
-        if !current.is_empty() {
-            current.push_str("\n\n");
-        }
-        current.push_str(paragraph);
-        if current.len() >= limit {
-            result.push(std::mem::take(&mut current));
+        // A single paragraph larger than the limit must be chunked, not
+        // emitted whole (which defeats the limit for downstream sizing).
+        for piece in split_oversized(paragraph, limit) {
+            if !current.is_empty() && current.len() + piece.len() + 2 > limit {
+                result.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() {
+                current.push_str("\n\n");
+            }
+            current.push_str(piece);
+            if current.len() >= limit {
+                result.push(std::mem::take(&mut current));
+            }
         }
     }
     if !current.is_empty() {
@@ -314,7 +565,36 @@ fn split_paragraphs(text: &str, limit: usize) -> Vec<String> {
     result
 }
 
+/// Split `text` into pieces of at most `limit` bytes, preferring the last
+/// whitespace boundary inside the limit and falling back to a char boundary.
+fn split_oversized(text: &str, limit: usize) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while rest.len() > limit {
+        let mut end = limit;
+        while end > 0 && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let window = &rest[..end];
+        let boundary = window
+            .rfind(char::is_whitespace)
+            .filter(|&i| i > 0)
+            .unwrap_or(end);
+        let (piece, tail) = rest.split_at(boundary);
+        let piece = piece.trim();
+        if !piece.is_empty() {
+            pieces.push(piece);
+        }
+        rest = tail.trim_start();
+    }
+    if !rest.is_empty() {
+        pieces.push(rest);
+    }
+    pieces
+}
+
 fn ingest_epub(path: &Path, source: &str) -> Result<Document> {
+    check_local_size(path)?;
     let mut book = epub::doc::EpubDoc::new(path)
         .map_err(|e| PexError::Config(format!("EPUB open failed: {e}")))?;
     let title = book
@@ -328,6 +608,7 @@ fn ingest_epub(path: &Path, source: &str) -> Result<Document> {
                 .to_string()
         });
     let mut chapters = Vec::new();
+    let mut extracted_bytes = 0usize;
     // The spine is ordered by reading sequence; each resource is XHTML and is passed through HTML cleanup.
     let spine_ids = book
         .spine
@@ -336,14 +617,31 @@ fn ingest_epub(path: &Path, source: &str) -> Result<Document> {
         .collect::<Vec<_>>();
     for (idx, idref) in spine_ids.iter().enumerate() {
         if let Some((content, _mime)) = book.get_resource_str(idref) {
+            extracted_bytes += content.len();
+            if extracted_bytes > MAX_EXTRACTED_BYTES {
+                return Err(PexError::Config(format!(
+                    "EPUB extraction too large: exceeds the {MAX_EXTRACTED_BYTES} byte limit"
+                )));
+            }
             let (chapter_title, text) = extract_html_text(&content);
             if !text.is_empty() {
-                chapters.push(Chapter {
-                    title: chapter_title.unwrap_or_else(|| format!("Chapter {}", idx + 1)),
+                if chapters.len() >= MAX_CHAPTERS {
+                    return Err(PexError::Config(format!(
+                        "EPUB too large: exceeds the {MAX_CHAPTERS} chapter limit"
+                    )));
+                }
+                chapters.push(Chapter::new(
+                    chapter_title.unwrap_or_else(|| format!("Chapter {}", idx + 1)),
                     text,
-                });
+                ));
             }
         }
+    }
+    if chapters.is_empty() {
+        return Err(PexError::Config(format!(
+            "no readable text found in {}",
+            path.display()
+        )));
     }
     Ok(Document {
         title,
@@ -381,5 +679,71 @@ mod tests {
         assert_eq!(title.as_deref(), Some("A & B"));
         assert_eq!(text, "Hello <world> & friends.");
         assert!(!text.contains("bad"));
+    }
+
+    #[test]
+    fn html_drops_unclosed_noise_and_decodes_named_entities() {
+        let (_, text) =
+            extract_html_text("<p>keep &mdash; this</p><script>never closed boilerplate");
+        assert_eq!(text, "keep \u{2014} this");
+        let (_, text) = extract_html_text("<p>a&#0;b</p><!-- hidden --><p>c</p>");
+        assert_eq!(text, "a b\n\nc");
+    }
+
+    #[test]
+    fn decode_entities_is_bounded_and_safe_on_adversarial_input() {
+        let hostile = format!("{}{}", "&".repeat(10_000), ";");
+        let decoded = decode_entities(&hostile);
+        assert!(decoded.starts_with('&'));
+        assert!(decoded.len() < hostile.len() || decoded == hostile);
+    }
+
+    #[test]
+    fn capped_reader_rejects_binary_input() {
+        use std::io::Cursor;
+        let err = read_capped(Cursor::new(b"a\0b"), 3, "test").unwrap_err();
+        assert!(err.to_string().contains("binary"), "{err}");
+    }
+
+    #[test]
+    fn markdown_headings_inside_fences_do_not_split_chapters() {
+        let doc = ingest_markdown(
+            "book",
+            "x.md",
+            "# Real\n```\n# not a heading\n```\nbody\n### Sub\nmore",
+        );
+        let titles: Vec<&str> = doc.chapters.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["Real", "Sub"]);
+        assert!(doc.chapters[0].text.contains("# not a heading"));
+    }
+
+    #[test]
+    fn oversized_paragraphs_are_chunked_to_the_limit() {
+        let paragraph = "word ".repeat(100);
+        let chunks = split_paragraphs(&paragraph, 60);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|c| c.len() <= 60), "{chunks:?}");
+        assert_eq!(chunks.join(" ").split_whitespace().count(), 100);
+    }
+
+    #[test]
+    fn http_url_validation_rejects_local_targets() {
+        for target in [
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/",
+            "http://192.168.1.1/",
+            "http://localhost:8765/",
+            "http://foo.localhost/",
+        ] {
+            let url = reqwest::Url::parse(target).unwrap();
+            assert!(
+                validate_http_url(&url).is_err(),
+                "{target} must be rejected"
+            );
+        }
+        let public = reqwest::Url::parse("https://example.com/post").unwrap();
+        assert!(validate_http_url(&public).is_ok());
     }
 }

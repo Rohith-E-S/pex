@@ -26,7 +26,9 @@ pub struct BurstPlan {
 /// Zero-config text hygiene before custom rules: strips Markdown, collapses URLs, handles code fences.
 pub fn apply_default_hygiene(input: &str, cfg: &HygieneConfig) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut in_code_fence = false;
+    // The fence character that opened the current block (` or ~), if any:
+    // only a fence of the same character closes it.
+    let mut fence_char: Option<char> = None;
     let mut fence_lang = String::new();
 
     for line in input.lines() {
@@ -37,12 +39,22 @@ pub fn apply_default_hygiene(input: &str, cfg: &HygieneConfig) -> String {
             }
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            if !in_code_fence {
-                in_code_fence = true;
+        let fence_marker = trimmed
+            .strip_prefix("```")
+            .map(|rest| ('`', rest.to_string()))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("~~~")
+                    .map(|rest| ('~', rest.to_string()))
+            });
+        if let Some((marker, rest)) = fence_marker
+            && fence_char.is_none_or(|open| open == marker)
+        {
+            if fence_char.is_none() {
+                fence_char = Some(marker);
                 fence_lang = rest.trim().to_string();
             } else {
-                in_code_fence = false;
+                fence_char = None;
                 match cfg.code_block_mode {
                     CodeBlockMode::Skip => {}
                     CodeBlockMode::Summarize => {
@@ -59,7 +71,7 @@ pub fn apply_default_hygiene(input: &str, cfg: &HygieneConfig) -> String {
             continue;
         }
 
-        if in_code_fence && cfg.code_block_mode != CodeBlockMode::Read {
+        if fence_char.is_some() && cfg.code_block_mode != CodeBlockMode::Read {
             continue;
         }
 
@@ -114,7 +126,13 @@ fn strip_markdown_inline(line: &str) -> String {
                 continue;
             }
         }
-        if chars[i] != '`' && chars[i] != '*' && chars[i] != '_' {
+        // Strip emphasis markers, but keep `_` inside identifiers
+        // (snake_case) where it separates words the TTS should hear.
+        let underscore_in_word = chars[i] == '_'
+            && i > 0
+            && chars[i - 1].is_alphanumeric()
+            && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric());
+        if chars[i] != '`' && chars[i] != '*' && (chars[i] != '_' || underscore_in_word) {
             result.push(chars[i]);
         }
         i += 1;

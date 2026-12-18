@@ -1,5 +1,5 @@
 use crate::catalog::EngineKind;
-use crate::config::{PexConfig, atomic_write};
+use crate::config::{MAX_CONFIG_BYTES, PexConfig, atomic_write, read_capped_string};
 use crate::{PexError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -26,20 +26,21 @@ impl VoiceStore {
     }
 
     pub fn load_or_default() -> Result<Self> {
-        Self::load_from(&Self::path())
+        match Self::load_from(&Self::path()) {
+            Ok(store) => Ok(store),
+            Err(PexError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = std::fs::read_to_string(path)?;
+        let raw = read_capped_string(path, MAX_CONFIG_BYTES)?;
         serde_json::from_str(&raw).map_err(|e| PexError::Config(e.to_string()))
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
         let raw = serde_json::to_string_pretty(self)?;
-        atomic_write(path, &raw)
+        atomic_write(path, raw.as_bytes())
     }
 
     pub fn get(&self, name_or_id: &str) -> Option<&VoiceProfile> {

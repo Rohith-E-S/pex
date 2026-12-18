@@ -1,9 +1,9 @@
-use pex_core::{Result, config::PexConfig};
-use serde::{Deserialize, Serialize};
-use std::{
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+use pex_core::{
+    PexError, Result,
+    config::{PexConfig, atomic_write},
 };
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
@@ -24,19 +24,35 @@ impl BookmarkStore {
         PexConfig::data_dir().join("bookmarks.json")
     }
     pub fn load_from(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        let raw = crate::ingest::read_capped_file(path, crate::ingest::MAX_CONFIG_BYTES)?;
+        let mut store: Self = serde_json::from_str(&raw)?;
+        store.dedup_keep_last();
+        Ok(store)
     }
     pub fn load_or_default() -> Result<Self> {
         let path = Self::path();
-        if path.exists() {
-            Self::load_from(&path)
-        } else {
-            Ok(Self::default())
+        match Self::load_from(&path) {
+            Ok(store) => Ok(store),
+            Err(PexError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
         }
     }
+    /// Hand-edited or older files may contain duplicate sources; keep only
+    /// the last entry per source so `get`/`upsert` first-match semantics
+    /// cannot resurrect a stale duplicate forever.
+    fn dedup_keep_last(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut kept: Vec<Bookmark> = Vec::new();
+        for b in self.bookmarks.drain(..).rev() {
+            if seen.insert(b.source.clone()) {
+                kept.push(b);
+            }
+        }
+        kept.reverse();
+        self.bookmarks = kept;
+    }
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        write_atomic(path, &serde_json::to_vec_pretty(self)?)
+        atomic_write(path, &serde_json::to_vec_pretty(self)?)
     }
     pub fn get(&self, source: &str) -> Option<&Bookmark> {
         self.bookmarks.iter().find(|b| b.source == source)
@@ -54,31 +70,20 @@ impl BookmarkStore {
     }
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Write via a temp file in the same directory, then rename over `path`,
-/// so a crash mid-write cannot leave a truncated bookmarks file behind.
-fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{counter}", std::process::id()));
-    std::fs::write(&tmp, contents)?;
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn bookmark_store_persists_and_upserts_by_source() {
-        let path = std::env::temp_dir().join(format!("pex-bookmarks-{}.json", std::process::id()));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "pex-bookmarks-{}-{unique}.json",
+            std::process::id()
+        ));
         let mut store = BookmarkStore::default();
         store.upsert(Bookmark {
             source: "book.epub".into(),

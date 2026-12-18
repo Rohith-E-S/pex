@@ -25,25 +25,38 @@ pub struct CapturedText {
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const ATSPI_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cap on selection/clipboard payloads read into memory.
+const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+/// Budget for the AT-SPI tree walk (browser AX trees can reach 10^5 nodes).
+const ATSPI_MAX_NODES: usize = 5_000;
 
 fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
+async fn command_output_bytes(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let mut command = Command::new(program);
+    // kill_on_drop: dropping the timed-out future must kill the child,
+    // not orphan a hung helper (tokio defaults kill_on_drop to false).
+    command.args(args).kill_on_drop(true);
+    let output = timeout(COMMAND_TIMEOUT, command.output()).await.ok()?;
+    let output = output.ok()?;
+    if !output.status.success() || output.stdout.len() > MAX_CAPTURE_BYTES {
+        return None;
+    }
+    Some(output.stdout)
+}
+
 async fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let output = timeout(COMMAND_TIMEOUT, Command::new(program).args(args).output())
-        .await
-        .ok()?
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    let bytes = command_output_bytes(program, args).await?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn command_succeeds(program: &str, args: &[&str]) -> bool {
+    let mut command = Command::new(program);
+    command.args(args).kill_on_drop(true);
     matches!(
-        timeout(COMMAND_TIMEOUT, Command::new(program).args(args).status()).await,
+        timeout(COMMAND_TIMEOUT, command.status()).await,
         Ok(Ok(status)) if status.success()
     )
 }
@@ -62,43 +75,45 @@ async fn primary_selection() -> Option<String> {
     }
 }
 
-async fn clipboard_read() -> Option<String> {
+/// Raw clipboard bytes: the fallback restores exactly these bytes after
+/// Ctrl+C, so non-UTF-8 clipboard content (images, files) is never mangled
+/// by a lossy decode-then-encode round trip.
+async fn clipboard_read_bytes() -> Option<Vec<u8>> {
     if is_wayland() {
-        command_output("wl-paste", &["--no-newline"]).await
+        command_output_bytes("wl-paste", &["--no-newline"]).await
     } else if std::env::var_os("DISPLAY").is_some() {
-        if let Some(value) = command_output("xclip", &["-o", "-selection", "clipboard"]).await {
+        if let Some(value) = command_output_bytes("xclip", &["-o", "-selection", "clipboard"]).await
+        {
             Some(value)
         } else {
-            command_output("xsel", &["-ob"]).await
+            command_output_bytes("xsel", &["-ob"]).await
         }
     } else {
         None
     }
 }
 
-async fn clipboard_write(text: &str) -> bool {
-    let mut child = if is_wayland() {
-        match Command::new("wl-copy").stdin(Stdio::piped()).spawn() {
-            Ok(child) => child,
-            Err(_) => return false,
-        }
+async fn clipboard_write_bytes(bytes: &[u8]) -> bool {
+    let mut command = Command::new(if is_wayland() {
+        "wl-copy"
     } else if std::env::var_os("DISPLAY").is_some() {
-        match Command::new("xclip")
-            .args(["-selection", "clipboard", "-i"])
-            .stdin(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(_) => return false,
-        }
+        "xclip"
     } else {
         return false;
+    });
+    if !is_wayland() {
+        command.args(["-selection", "clipboard", "-i"]);
+    }
+    command.stdin(Stdio::piped()).kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => return false,
     };
     let Some(mut stdin) = child.stdin.take() else {
         return false;
     };
     use tokio::io::AsyncWriteExt;
-    let written = timeout(COMMAND_TIMEOUT, stdin.write_all(text.as_bytes())).await;
+    let written = timeout(COMMAND_TIMEOUT, stdin.write_all(bytes)).await;
     if !matches!(written, Ok(Ok(()))) {
         return false;
     }
@@ -136,7 +151,12 @@ async fn atspi_selected_text() -> Option<String> {
         "/org/a11y/atspi/accessible/root".to_owned(),
         0usize,
     )];
+    let mut visited = 0usize;
     while let Some((bus, path, depth)) = queue.pop() {
+        visited += 1;
+        if visited > ATSPI_MAX_NODES {
+            break;
+        }
         if depth > 12 {
             continue;
         }
@@ -199,11 +219,16 @@ pub async fn capture_selected_text() -> Result<Option<CapturedText>> {
         }));
     }
 
-    // Ctrl+C in a terminal sends SIGINT to the foreground process. Never do that.
-    if app.as_ref().is_some_and(|a| a.is_terminal) {
-        return Ok(None);
-    }
-    let original = clipboard_read().await;
+    // Ctrl+C in a terminal sends SIGINT to the foreground process. Focus
+    // may have moved during the probing above, so re-detect immediately
+    // before emulating the shortcut, and fail closed when the focused app
+    // is unknown or is a terminal.
+    let fresh_app = detect_active_app().await;
+    let app = match &fresh_app {
+        Some(app) if !app.is_terminal => fresh_app,
+        _ => return Ok(None),
+    };
+    let original = clipboard_read_bytes().await;
     if !send_copy_shortcut().await {
         return Ok(None);
     }
@@ -213,19 +238,22 @@ pub async fn capture_selected_text() -> Result<Option<CapturedText>> {
     let mut copied;
     loop {
         sleep(Duration::from_millis(40)).await;
-        let current = clipboard_read().await;
-        let changed = current.as_deref() != original.as_deref();
+        let current = clipboard_read_bytes().await;
+        let changed = current != original;
         copied = current;
         if changed || Instant::now() >= deadline {
             break;
         }
     }
+    // Restore the exact original bytes; when the clipboard was empty,
+    // clear it so the captured selection is not left behind for pasting.
     let restored = match &original {
-        Some(orig) => clipboard_write(orig).await,
-        None => true,
+        Some(orig) => clipboard_write_bytes(orig).await,
+        None => clipboard_write_bytes(b"").await,
     };
-    if let Some(text) =
-        copied.filter(|s| !s.trim().is_empty() && original.as_deref() != Some(s.as_str()))
+    if let Some(bytes) = copied.filter(|b| original.as_deref() != Some(b.as_slice()))
+        && let Ok(text) = String::from_utf8(bytes)
+        && !text.trim().is_empty()
     {
         // A failed restore makes returning the capture unsafe: the clipboard changed.
         if restored {

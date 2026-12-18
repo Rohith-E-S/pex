@@ -1,6 +1,6 @@
 use pex_core::{
     chunking::apply_default_hygiene,
-    config::{CodeBlockMode, HygieneConfig, PexConfig},
+    config::{CodeBlockMode, HygieneConfig, PexConfig, atomic_write},
 };
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -8,10 +8,10 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PronunciationRule {
     pub pattern: String,
     pub replacement: String,
@@ -20,6 +20,7 @@ pub struct PronunciationRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppRule {
     pub app_id_contains: String,
     pub model_id: Option<String>,
@@ -30,7 +31,7 @@ pub struct AppRule {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RulesConfig {
     pub pronunciations: Vec<PronunciationRule>,
     pub app_rules: Vec<AppRule>,
@@ -67,14 +68,52 @@ impl RulesConfig {
     pub fn validate(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         for rule in &self.pronunciations {
+            if rule.pattern.trim().is_empty() {
+                warnings.push("pronunciation rule has an empty pattern".into());
+                continue;
+            }
             if !rule.is_regex {
                 continue;
             }
-            if let Err(err) = RegexBuilder::new(&rule.pattern)
+            match RegexBuilder::new(&rule.pattern)
                 .case_insensitive(!rule.case_sensitive)
                 .build()
             {
-                warnings.push(format!("invalid regex pattern {:?}: {err}", rule.pattern));
+                Err(err) => {
+                    warnings.push(format!("invalid regex pattern {:?}: {err}", rule.pattern));
+                }
+                Ok(compiled) if compiled.shortest_match("") == Some(0) => {
+                    warnings.push(format!(
+                        "regex pattern {:?} matches empty text and would blow up output size; it is skipped",
+                        rule.pattern
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for rule in &self.app_rules {
+            if rule.app_id_contains.trim().is_empty() {
+                // "" is contained in every app id: blank would silently
+                // become a global override for all applications.
+                warnings
+                    .push("app rule has an empty app_id_contains and would match every app".into());
+            }
+            if rule
+                .model_id
+                .as_deref()
+                .is_some_and(|v| v.trim().is_empty())
+            {
+                warnings.push("app rule has an empty model_id; it will be ignored".into());
+            }
+            if rule.voice.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                warnings.push("app rule has an empty voice; it will be ignored".into());
+            }
+            if let Some(speed) = rule.speed
+                && (!speed.is_finite() || speed <= 0.0)
+            {
+                warnings.push(format!(
+                    "app rule has invalid speed {speed}; it must be positive"
+                ));
             }
         }
         warnings
@@ -86,41 +125,25 @@ impl RulesConfig {
 
     pub fn load_or_default() -> pex_core::Result<Self> {
         let path = Self::path();
-        if path.exists() {
-            Self::load_from(&path)
-        } else {
-            Ok(Self::default())
+        match Self::load_from(&path) {
+            Ok(config) => Ok(config),
+            Err(pex_core::PexError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Self::default())
+            }
+            Err(e) => Err(e),
         }
     }
 
     pub fn load_from(path: &Path) -> pex_core::Result<Self> {
-        let raw = std::fs::read_to_string(path)?;
+        let raw = crate::ingest::read_capped_file(path, crate::ingest::MAX_CONFIG_BYTES)?;
         toml::from_str(&raw).map_err(|e| pex_core::PexError::Config(e.to_string()))
     }
 
     pub fn save_to(&self, path: &Path) -> pex_core::Result<()> {
         let raw =
             toml::to_string_pretty(self).map_err(|e| pex_core::PexError::Config(e.to_string()))?;
-        write_atomic(path, raw.as_bytes())
+        atomic_write(path, raw.as_bytes())
     }
-}
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Write via a temp file in the same directory, then rename over `path`,
-/// so a crash mid-write cannot leave a truncated rules file behind.
-fn write_atomic(path: &Path, contents: &[u8]) -> pex_core::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{counter}", std::process::id()));
-    std::fs::write(&tmp, contents)?;
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,16 +205,17 @@ pub fn prepare_speech(
     base_hygiene: &HygieneConfig,
     rules: &RulesConfig,
 ) -> PreparedSpeech {
-    let matched = app_id
+    let matched: Vec<&AppRule> = app_id
         .map(|id| {
+            let id = id.to_lowercase();
             rules
                 .app_rules
                 .iter()
                 .filter(|r| {
-                    id.to_lowercase()
-                        .contains(&r.app_id_contains.to_lowercase())
+                    !r.app_id_contains.trim().is_empty()
+                        && id.contains(&r.app_id_contains.to_lowercase())
                 })
-                .collect::<Vec<_>>()
+                .collect()
         })
         .unwrap_or_default();
     let mut hygiene = base_hygiene.clone();
@@ -199,10 +223,16 @@ pub fn prepare_speech(
     let mut voice = None;
     let mut speed = None;
     for rule in matched {
-        if let Some(value) = &rule.model_id {
+        // Empty strings are treated as absent so a later blank rule cannot
+        // clobber a real value set by an earlier rule.
+        if let Some(value) = &rule.model_id
+            && !value.trim().is_empty()
+        {
             model_id = Some(value.clone());
         }
-        if let Some(value) = &rule.voice {
+        if let Some(value) = &rule.voice
+            && !value.trim().is_empty()
+        {
             voice = Some(value.clone());
         }
         if let Some(value) = rule.speed {
@@ -226,6 +256,11 @@ pub fn prepare_speech(
             literal_pattern(&rule.pattern)
         };
         if let Some(compiled) = compiled_regex(&pattern, rule.case_sensitive) {
+            // Patterns matching empty text (e.g. `(?:)`, `x*`) would emit the
+            // replacement at every position and blow up the output size.
+            if rule.is_regex && compiled.shortest_match("") == Some(0) {
+                continue;
+            }
             cleaned_text = if rule.is_regex {
                 compiled
                     .replace_all(&cleaned_text, rule.replacement.as_str())
@@ -354,5 +389,56 @@ mod tests {
         assert_eq!(result.model_id.as_deref(), Some("model-x"));
         assert_eq!(result.voice.as_deref(), Some("voice-x"));
         assert_eq!(result.speed, Some(1.2));
+    }
+
+    #[test]
+    fn empty_app_match_and_empty_values_never_apply() {
+        let rules = RulesConfig {
+            pronunciations: vec![PronunciationRule {
+                pattern: "x*".into(),
+                replacement: "BLOWUP".into(),
+                is_regex: true,
+                case_sensitive: true,
+            }],
+            app_rules: vec![
+                AppRule {
+                    app_id_contains: "editor".into(),
+                    model_id: Some("model-x".into()),
+                    voice: Some("voice-x".into()),
+                    speed: None,
+                    code_block_mode: None,
+                    strip_markdown: None,
+                },
+                AppRule {
+                    // Blank matcher must not become a global override, and
+                    // blank values must not clobber the earlier real ones.
+                    app_id_contains: "".into(),
+                    model_id: Some("".into()),
+                    voice: Some("  ".into()),
+                    speed: Some(2.0),
+                    code_block_mode: None,
+                    strip_markdown: None,
+                },
+            ],
+        };
+        let result = prepare_speech(
+            "hello",
+            Some("org.Editor.app"),
+            &HygieneConfig::default(),
+            &rules,
+        );
+        assert_eq!(result.cleaned_text, "hello");
+        assert_eq!(result.model_id.as_deref(), Some("model-x"));
+        assert_eq!(result.voice.as_deref(), Some("voice-x"));
+        assert_eq!(result.speed, None);
+        let warnings = rules.validate();
+        assert!(
+            warnings.iter().any(|w| w.contains("empty app_id_contains")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("matches empty")),
+            "{warnings:?}"
+        );
     }
 }

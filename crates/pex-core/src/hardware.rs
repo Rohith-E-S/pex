@@ -109,8 +109,9 @@ impl HardwareProfile {
     }
 
     /// Fit check against an explicit available-RAM figure. Split out so
-    /// tests are hermetic and do not depend on the host's live memory.
-    pub(crate) fn check_model_fit_with_available(
+    /// tests and UI reasoning are hermetic and do not depend on the host's
+    /// live memory (the plain [`Self::check_model_fit`] re-reads MemAvailable).
+    pub fn check_model_fit_with_available(
         &self,
         required_ram_mb: u64,
         required_vram_mb: Option<u64>,
@@ -214,25 +215,20 @@ fn detect_gpu_and_unified(
     cpuinfo: &str,
     total_ram_mb: u64,
 ) -> (GpuBackend, Option<u64>, Option<u64>, bool) {
-    // 1. Check NVIDIA via nvidia-smi
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=memory.total,memory.free",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        && out.status.success()
+    // 1. Check NVIDIA via nvidia-smi (bounded: a hung driver helper must
+    // not hang hardware detection/startup forever).
+    if let Some(txt) = nvidia_smi_query()
+        && let Some(line) = txt.lines().next()
     {
-        let txt = String::from_utf8_lossy(&out.stdout);
-        if let Some(line) = txt.lines().next() {
-            let parts: Vec<_> = line.split(',').map(|s| s.trim()).collect();
-            if parts.len() == 2
-                && let (Ok(total), Ok(free)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>())
-            {
-                return (GpuBackend::Cuda, Some(total), Some(free), false);
-            }
+        let parts: Vec<_> = line.split(',').map(|s| s.trim()).collect();
+        if parts.len() == 2
+            && let (Ok(total), Ok(free)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>())
+        {
+            return (GpuBackend::Cuda, Some(total), Some(free), false);
         }
     }
+
+    let apple_cpu = is_apple_cpu(cpuinfo);
 
     // 2. Check DRM sysfs for AMD / Intel / Apple Silicon Asahi
     if let Ok(entries) = fs::read_dir("/sys/class/drm") {
@@ -262,7 +258,7 @@ fn detect_gpu_and_unified(
                 let is_apu = total_mb <= 2048 && total_ram_mb <= 32768;
                 return (GpuBackend::Rocm, Some(total_mb), Some(free_mb), is_apu);
             }
-            if is_apple_drm(&dev_dir) || is_apple_cpu(cpuinfo) {
+            if is_apple_drm(&dev_dir) || apple_cpu {
                 return (
                     GpuBackend::AppleSiliconLinux,
                     Some(total_ram_mb),
@@ -273,7 +269,7 @@ fn detect_gpu_and_unified(
         }
     }
 
-    if is_apple_cpu(cpuinfo) {
+    if apple_cpu {
         return (
             GpuBackend::AppleSiliconLinux,
             Some(total_ram_mb),
@@ -288,6 +284,47 @@ fn detect_gpu_and_unified(
     }
 
     (GpuBackend::None, None, None, false)
+}
+
+/// `nvidia-smi` memory query with a hard deadline; `None` on any failure
+/// (missing binary, non-zero exit, timeout, unparsable output).
+fn nvidia_smi_query() -> Option<String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=memory.total,memory.free",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let bytes = reader.join().ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn is_apple_drm(dev_dir: &Path) -> bool {

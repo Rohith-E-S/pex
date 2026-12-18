@@ -122,6 +122,19 @@ pub fn export_chapters(
     chapters: &[ExportChapter],
     book_title: Option<&str>,
 ) -> Result<()> {
+    // Write to a sibling temp file and rename on success, so a failed or
+    // interrupted export never truncates a previous good file at `path`.
+    let temp = atomic_export_temp_path(path)?;
+    let result = write_export_chapters(&temp, sample_rate, chapters, book_title);
+    finish_atomic_export(temp, path, result)
+}
+
+fn write_export_chapters(
+    path: &Path,
+    sample_rate: u32,
+    chapters: &[ExportChapter],
+    book_title: Option<&str>,
+) -> Result<()> {
     let format = AudioExportFormat::from_path(path)?;
     match format {
         AudioExportFormat::Wav => {
@@ -181,6 +194,17 @@ pub fn export_spilled_chapters(
     book_title: Option<&str>,
 ) -> Result<()> {
     validate_spilled_chapters(sample_rate, chapters)?;
+    let temp = atomic_export_temp_path(path)?;
+    let result = write_export_spilled_chapters(&temp, sample_rate, chapters, book_title);
+    finish_atomic_export(temp, path, result)
+}
+
+fn write_export_spilled_chapters(
+    path: &Path,
+    sample_rate: u32,
+    chapters: &[SpilledChapter],
+    book_title: Option<&str>,
+) -> Result<()> {
     let format = AudioExportFormat::from_path(path)?;
     match format {
         AudioExportFormat::Wav => {
@@ -241,6 +265,38 @@ pub fn export_spilled_chapters(
             ),
             |stdin| write_spilled_to_ffmpeg(stdin, chapters),
         ),
+    }
+}
+
+/// Sibling temp path for an in-progress export, keeping the final
+/// extension (ffmpeg infers the muxer from it for MP3).
+fn atomic_export_temp_path(path: &Path) -> Result<PathBuf> {
+    let id = EXPORT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pex-export");
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let file_name = if extension.is_empty() {
+        format!(".{stem}.tmp-{}-{id}", std::process::id())
+    } else {
+        format!(".{stem}.tmp-{}-{id}.{extension}", std::process::id())
+    };
+    Ok(match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    })
+}
+
+fn finish_atomic_export(temp: PathBuf, path: &Path, result: Result<()>) -> Result<()> {
+    match result {
+        Ok(()) => std::fs::rename(&temp, path).map_err(|e| {
+            PexError::Audio(format!("failed to save export to {}: {e}", path.display()))
+        }),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error)
+        }
     }
 }
 
@@ -391,7 +447,14 @@ fn write_temp_metadata(contents: &str) -> Result<PathBuf> {
     for _ in 0..100 {
         let id = EXPORT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let path = directory.join(format!("pex-audio-{}-{id}.ffmetadata", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
             Ok(mut file) => {
                 if let Err(error) = file.write_all(contents.as_bytes()) {
                     let _ = std::fs::remove_file(&path);
@@ -723,7 +786,7 @@ impl AudioPlayer {
         let (stream_tx, stream_rx) = std::sync::mpsc::channel();
         if !headless {
             let worker_state = Arc::clone(&state);
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("pex-audio-output".into())
                 .spawn(move || {
                     let mut stream: Option<Stream> = None;
@@ -738,19 +801,28 @@ impl AudioPlayer {
                                         "No audio output device found; continuing with queued audio"
                                     );
                                 }
-                                worker_state.lock().unwrap().stream_active = active;
+                                worker_state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .stream_active = active;
                             }
                             StreamCommand::Drop => {
                                 stream.take();
-                                let mut s = worker_state.lock().unwrap();
+                                let mut s = worker_state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 s.stream_active = false;
                                 s.output_sample_rate = None;
                             }
                             _ => {}
                         }
                     }
-                })
-                .expect("failed to start audio output worker");
+                });
+            if let Err(error) = spawned {
+                // No output thread: queued audio simply never plays sound
+                // (the no-device path), instead of crashing the daemon.
+                tracing::error!("failed to start audio output worker: {error}");
+            }
         }
         Self {
             inner: Arc::new(PlayerInner {
@@ -780,7 +852,12 @@ impl AudioPlayer {
         mut segments: Vec<AudioSegment>,
         replace_queue: bool,
     ) -> Result<()> {
-        let mut prepared_rate = self.inner.state.lock().unwrap().output_sample_rate;
+        let mut prepared_rate = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .output_sample_rate;
         loop {
             if let Some(out_rate) = prepared_rate {
                 for seg in &mut segments {
@@ -790,7 +867,11 @@ impl AudioPlayer {
                     }
                 }
             }
-            let mut state = self.inner.state.lock().unwrap();
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.output_sample_rate != prepared_rate {
                 prepared_rate = state.output_sample_rate;
                 continue;
@@ -818,7 +899,11 @@ impl AudioPlayer {
     }
 
     pub async fn pause(&self) {
-        let mut s = self.inner.state.lock().unwrap();
+        let mut s = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if s.playback_state == PlaybackState::Playing {
             s.playback_state = PlaybackState::Paused;
         }
@@ -826,7 +911,11 @@ impl AudioPlayer {
         self.arm_drop_timer();
     }
     pub async fn resume(&self) -> Result<()> {
-        let mut s = self.inner.state.lock().unwrap();
+        let mut s = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !s.segments.is_empty() && s.position < s.segments.len() {
             s.playback_state = PlaybackState::Playing;
         }
@@ -838,7 +927,11 @@ impl AudioPlayer {
         Ok(())
     }
     pub async fn stop(&self) {
-        let mut s = self.inner.state.lock().unwrap();
+        let mut s = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.playback_state = PlaybackState::Idle;
         s.segments.clear();
         s.total_paragraphs = 0;
@@ -848,7 +941,11 @@ impl AudioPlayer {
         self.arm_drop_timer();
     }
     pub async fn next_paragraph(&self) {
-        let mut s = self.inner.state.lock().unwrap();
+        let mut s = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if s.position + 1 < s.segments.len() {
             s.position += 1;
             s.sample_offset = 0;
@@ -858,7 +955,11 @@ impl AudioPlayer {
         self.ensure_stream();
     }
     pub async fn prev_paragraph(&self) {
-        let mut s = self.inner.state.lock().unwrap();
+        let mut s = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if s.position > 0 {
             s.position -= 1;
             s.sample_offset = 0;
@@ -869,7 +970,11 @@ impl AudioPlayer {
     }
     /// Jump to a 1-based chunk (queued segment) index, clamped to the queue.
     pub async fn seek_chunk(&self, index: usize) {
-        let mut s = self.inner.state.lock().unwrap();
+        let mut s = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if s.segments.is_empty() {
             return;
         }
@@ -903,7 +1008,11 @@ impl AudioPlayer {
         const MAX_ATTEMPTS: usize = 3;
         for _attempt in 0..MAX_ATTEMPTS {
             let (old, position, sample_offset, segment_count, snapshot) = {
-                let mut s = self.inner.state.lock().unwrap();
+                let mut s = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let old = s.bridge_speed;
                 if (old - speed).abs() <= f32::EPSILON || s.position >= s.segments.len() {
                     s.bridge_speed = speed;
@@ -939,7 +1048,11 @@ impl AudioPlayer {
                 .iter()
                 .map(|segment| wsola_time_stretch(&segment.samples, segment.sample_rate, ratio))
                 .collect::<Vec<_>>();
-            let mut s = self.inner.state.lock().unwrap();
+            let mut s = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Tolerate playback having advanced `sample_offset` within the
             // same segment while we stretched: the already-played samples
             // are still the originals, and the stretched head corresponding
@@ -988,10 +1101,18 @@ impl AudioPlayer {
         // Best-effort after bounded retries: record the requested speed
         // without splicing possibly-stale stretched audio back over
         // segments that moved during stretching.
-        self.inner.state.lock().unwrap().bridge_speed = speed;
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bridge_speed = speed;
     }
     pub async fn snapshot(&self) -> AudioSnapshot {
-        let s = self.inner.state.lock().unwrap();
+        let s = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         AudioSnapshot {
             playback_state: s.playback_state,
             current_paragraph: if s.total_paragraphs == 0 {
@@ -1011,7 +1132,11 @@ impl AudioPlayer {
     }
 
     fn ensure_stream(&self) {
-        let mut s = self.inner.state.lock().unwrap();
+        let mut s = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if s.stream_active || s.playback_state != PlaybackState::Playing {
             return;
         }
@@ -1036,13 +1161,20 @@ impl AudioPlayer {
                     return;
                 }
                 let inactive = matches!(
-                    inner.state.lock().unwrap().playback_state,
+                    inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .playback_state,
                     PlaybackState::Idle | PlaybackState::Paused
                 );
                 if inactive {
                     let since = *inactive_since.get_or_insert_with(tokio::time::Instant::now);
                     if since.elapsed() >= timeout {
-                        let mut state = inner.state.lock().unwrap();
+                        let mut state = inner
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if inner.timer_generation.load(Ordering::Relaxed) == generation
                             && matches!(
                                 state.playback_state,
@@ -1224,7 +1356,9 @@ fn build_stream(shared: &Arc<Mutex<PlayerState>>) -> Option<Stream> {
                 config.channels,
                 sample_format
             );
-            let mut state = shared.lock().unwrap();
+            let mut state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             resample_queued_segments(&mut state, out_rate);
             return Some(stream);
         }
@@ -1239,7 +1373,9 @@ fn fill_output<T: Copy>(
     inner: &Arc<Mutex<PlayerState>>,
     convert: impl Fn(f32) -> T,
 ) {
-    let mut state = inner.lock().unwrap();
+    let mut state = inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for frame in out.chunks_mut(channels.max(1)) {
         let sample = if state.playback_state == PlaybackState::Playing {
             loop {
@@ -1614,7 +1750,14 @@ mod tests {
             .await
             .unwrap();
         player.set_bridge_speed(0.8).await;
-        let len_after_bridge = player.inner.state.lock().unwrap().segments[0].samples.len();
+        let len_after_bridge = player
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .segments[0]
+            .samples
+            .len();
         player
             .enqueue_segments(
                 vec![AudioSegment {
@@ -1626,7 +1769,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let state = player.inner.state.lock().unwrap();
+        let state = player
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(state.segments[0].samples.len(), len_after_bridge);
         assert_eq!(state.segments[1].samples.len(), 4_800);
     }
@@ -1688,9 +1835,18 @@ mod tests {
             )
             .await
             .unwrap();
-        player.inner.state.lock().unwrap().sample_offset = 100;
+        player
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sample_offset = 100;
         player.set_bridge_speed(0.5).await;
-        let state = player.inner.state.lock().unwrap();
+        let state = player
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // sample_offset and the already-played prefix are kept exactly;
         // only the remaining audio is stretched (roughly doubled here).
         assert_eq!(state.sample_offset, 100);

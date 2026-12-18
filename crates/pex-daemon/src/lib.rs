@@ -860,7 +860,7 @@ impl PexDaemon {
                 model_id: base_model.clone(),
                 speed: base_speed,
             },
-        )?;
+        );
         if hook.skip {
             self.reset_phase().await;
             return Ok(());
@@ -1202,10 +1202,7 @@ impl PexDaemon {
         speed: Option<f32>,
         out_path: &Path,
     ) -> Result<()> {
-        let chapters = vec![Chapter {
-            title: "Document".to_string(),
-            text: text.to_string(),
-        }];
+        let chapters = vec![Chapter::new("Document".to_string(), text.to_string())];
         self.synthesize_chapters(&chapters, None, model_id, voice, speed, out_path)
             .await
     }
@@ -1647,14 +1644,14 @@ mod tests {
             SPILL_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let chapters = vec![
-            Chapter {
-                title: "Opening".into(),
-                text: "A first chapter for the spill export test.".into(),
-            },
-            Chapter {
-                title: "Second".into(),
-                text: "A second chapter for the spill export test.".into(),
-            },
+            Chapter::new(
+                "Opening".into(),
+                "A first chapter for the spill export test.".into(),
+            ),
+            Chapter::new(
+                "Second".into(),
+                "A second chapter for the spill export test.".into(),
+            ),
         ];
         daemon
             .synthesize_chapters(

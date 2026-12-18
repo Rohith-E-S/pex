@@ -63,7 +63,7 @@ impl Default for PexConfig {
 impl PexConfig {
     pub fn config_dir() -> PathBuf {
         dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or_else(std::env::temp_dir)
             .join("pex")
     }
 
@@ -73,7 +73,7 @@ impl PexConfig {
 
     pub fn data_dir() -> PathBuf {
         dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or_else(std::env::temp_dir)
             .join("pex")
     }
 
@@ -105,18 +105,19 @@ impl PexConfig {
     }
 
     pub fn load_or_default() -> Result<Self> {
-        let path = Self::config_path();
-        if !path.exists() {
-            return Ok(Self::default());
+        match Self::load_from(&Self::config_path()) {
+            Ok(config) => Ok(config),
+            Err(PexError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
         }
-        Self::load_from(&path)
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)?;
+        let raw = read_capped_string(path, MAX_CONFIG_BYTES)?;
         let mut value: toml::Value =
             toml::from_str(&raw).map_err(|e| PexError::Config(e.to_string()))?;
         migrate_legacy_model_keys(&mut value);
+        reject_unknown_config_keys(&value)?;
         value
             .try_into()
             .map_err(|e: toml::de::Error| PexError::Config(e.to_string()))
@@ -124,14 +125,36 @@ impl PexConfig {
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
         let raw = toml::to_string_pretty(self).map_err(|e| PexError::Config(e.to_string()))?;
-        atomic_write(path, &raw)
+        atomic_write(path, raw.as_bytes())
     }
+}
+
+/// Cap for user config/store files read whole (config.toml, voices.json).
+pub(crate) const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read a whole text file with a hard size cap, refusing oversized input
+/// instead of slurping it into memory. Missing files surface as
+/// `PexError::Io(NotFound)` so callers can distinguish "absent" (defaults)
+/// from "present but unreadable" (error).
+pub(crate) fn read_capped_string(path: &Path, cap: u64) -> Result<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    (&mut file).take(cap + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(PexError::Config(format!(
+            "file too large: {} exceeds the {cap} byte limit",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| PexError::Config(format!("{} is not valid UTF-8: {e}", path.display())))
 }
 
 /// Write `contents` to `path` atomically: a unique temp file in the same
 /// directory (`create_new`, pid + counter suffix) renamed over the target,
 /// so a crash mid-write can never corrupt the existing file.
-pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<()> {
+pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -155,9 +178,7 @@ pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         };
-        let result = file
-            .write_all(contents.as_bytes())
-            .and_then(|()| file.sync_all());
+        let result = file.write_all(contents).and_then(|()| file.sync_all());
         drop(file);
         let result = result.and_then(|()| std::fs::rename(&tmp, path));
         if let Err(error) = result {
@@ -188,6 +209,52 @@ fn migrate_legacy_model_keys(value: &mut toml::Value) {
     }
     table.remove("default_short_model");
     table.remove("default_long_model");
+    // Dead keys from older versions: dropped silently so stale configs load.
+    table.remove("short_text_char_limit");
+}
+
+/// Fail loudly on keys this version does not know: a typo'd key (`defualt_model`)
+/// would otherwise be ignored and read as "my setting does nothing".
+/// Known-removed legacy keys are stripped by [`migrate_legacy_model_keys`]
+/// before this runs, so they never reach the rejection list.
+fn reject_unknown_config_keys(value: &toml::Value) -> Result<()> {
+    const TOP_LEVEL: &[&str] = &[
+        "default_model",
+        "default_voice",
+        "default_speed",
+        "idle_unload_secs",
+        "audio_drop_secs",
+        "unified_memory_floor_mb",
+        "burst_short_max_chars",
+        "burst_long_window_chars",
+        "max_cpu_threads",
+        "hygiene",
+    ];
+    const HYGIENE: &[&str] = &["strip_markdown", "collapse_urls", "code_block_mode"];
+    let Some(table) = value.as_table() else {
+        return Ok(());
+    };
+    let mut unknown: Vec<String> = table
+        .keys()
+        .filter(|key| !TOP_LEVEL.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    if let Some(hygiene) = table.get("hygiene").and_then(toml::Value::as_table) {
+        unknown.extend(
+            hygiene
+                .keys()
+                .filter(|key| !HYGIENE.contains(&key.as_str()))
+                .map(|key| format!("hygiene.{key}")),
+        );
+    }
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(PexError::Config(format!(
+            "unknown config key(s): {} (possible typo; remove or fix them)",
+            unknown.join(", ")
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -244,6 +311,20 @@ mod tests {
         config.save_to(&saved).unwrap();
         let raw = std::fs::read_to_string(&saved).unwrap();
         assert!(!raw.contains("short_text_char_limit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_config_keys_are_rejected_as_typos() {
+        let dir = std::env::temp_dir().join(format!("pex-config-typo-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let typo = toml::to_string_pretty(&PexConfig::default())
+            .unwrap()
+            .replace("default_model =", "defualt_model =");
+        std::fs::write(&path, typo).unwrap();
+        let err = PexConfig::load_from(&path).unwrap_err();
+        assert!(err.to_string().contains("defualt_model"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

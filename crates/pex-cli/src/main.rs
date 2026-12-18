@@ -1116,7 +1116,7 @@ fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
                         .unwrap_or_else(|| config.default_model.clone()),
                     speed: prepared.speed.unwrap_or(config.default_speed),
                 },
-            )?;
+            );
             println!("Cleaned: {}", hook.text);
             println!("Skip:    {}", hook.skip);
             println!("Model:   {:?}", hook.model_id.or(prepared.model_id));
@@ -1316,13 +1316,7 @@ async fn load_synth_chapters(
     if text.trim().is_empty() {
         bail!("provide text as arguments or use --input FILE_OR_URL");
     }
-    Ok((
-        None,
-        vec![Chapter {
-            title: "Speech".to_string(),
-            text,
-        }],
-    ))
+    Ok((None, vec![Chapter::new("Speech".to_string(), text)]))
 }
 
 #[cfg(test)]
