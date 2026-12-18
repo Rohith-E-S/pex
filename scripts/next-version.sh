@@ -18,8 +18,10 @@ set -euo pipefail
 current="${1:-}"
 if [ -z "$current" ]; then
     repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    current="$(git -C "$repo" tag --list 'v[0-9]*.[0-9]*.[0-9]*' \
-        | sed 's/^v//' | sort -V | tail -n1)"
+    # Only strict vMAJOR.MINOR.PATCH tags count; date/prerelease tags in the
+    # same namespace must not hijack or break versioning.
+    current="$(git -C "$repo" tag --list 'v*' \
+        | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -V | tail -n1 || true)"
 fi
 # No tag yet: 0.0.0 + 1 == 0.0.1.
 current="${current:-0.0.0}"
@@ -44,4 +46,5 @@ patch=$((10#$patch + 1))
 if [ "$patch" -gt 9 ]; then patch=0; minor=$((10#$minor + 1)); fi
 if [ "$minor" -gt 9 ]; then minor=0; major=$((10#$major + 1)); fi
 
-echo "$major.$minor.$patch"
+# 10# normalization also strips any leading zeros from the untouched parts.
+echo "$((10#$major)).$((10#$minor)).$((10#$patch))"

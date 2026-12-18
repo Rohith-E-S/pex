@@ -9,6 +9,11 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version="${1:-$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' "$root/Cargo.toml" | head -n1)}"
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "refusing version '$version': expected MAJOR.MINOR.PATCH" >&2
+    exit 1
+fi
+
 arch="$(uname -m)"
 case "$arch" in
     x86_64 | aarch64) ;;
@@ -32,10 +37,14 @@ tools="${XDG_CACHE_HOME:-$HOME/.cache}/pex-appimage"
 mkdir -p "$dist" "$tools"
 
 fetch() { # fetch <url> <dest>
+    # The tools only ship as rolling `continuous` builds upstream, so there
+    # is no release checksum to pin against; download to a temp file and
+    # rename so a partial download is never cached as if complete.
     if [ ! -x "$2" ]; then
         echo "downloading $(basename "$2")"
-        curl -fsSL --retry 3 "$1" -o "$2"
-        chmod +x "$2"
+        curl -fsSL --retry 3 "$1" -o "$2.tmp.$$"
+        chmod +x "$2.tmp.$$"
+        mv "$2.tmp.$$" "$2"
     fi
 }
 
@@ -52,6 +61,9 @@ install -Dm755 "$bin/pex-worker-native" "$appdir/usr/bin/pex-worker-native"
 install -Dm755 "$root/packaging/AppRun" "$appdir/AppRun"
 install -Dm644 "$root/packaging/pex.desktop" "$appdir/usr/share/applications/pex.desktop"
 install -Dm644 "$root/packaging/pex.png" "$appdir/pex.png"
+install -Dm644 "$root/packaging/pex.png" "$appdir/usr/share/icons/hicolor/256x256/apps/pex.png"
+install -Dm644 "$root/packaging/pex.svg" "$appdir/usr/share/icons/hicolor/scalable/apps/pex.svg"
+install -Dm644 "$root/packaging/pex.appdata.xml" "$appdir/usr/share/metainfo/pex.appdata.xml"
 cp "$root/packaging/pex.png" "$appdir/.DirIcon"
 
 # Bundle userland libraries but keep the graphics/audio stack system-provided:

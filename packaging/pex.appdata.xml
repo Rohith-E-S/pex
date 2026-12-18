@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metainfo for Pex. Shipped in the AppImage; appimagetool is run with
+     appstream validation disabled (see scripts/build-appimage.sh), so this file is
+     data for software centers rather than a build-time validation gate. -->
+<component type="desktop-application">
+  <id>pex.desktop</id>
+  <name>Pex Studio</name>
+  <summary>Local-first text-to-speech reader</summary>
+  <description>
+    <p>
+      Pex reads documents, web pages, and selections aloud entirely on your
+      own machine: a floating mini-player, a full Studio window, a CLI, an
+      MCP server, and an OpenAI-compatible speech API.
+    </p>
+  </description>
+  <developer>
+    <name>Rohith-E-S</name>
+  </developer>
+  <launchable type="desktop-id">pex.desktop</launchable>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <url type="homepage">https://github.com/Rohith-E-S/pex</url>
+  <provides>
+    <binary>pex</binary>
+    <binary>pex-ui</binary>
+    <binary>pex-worker-native</binary>
+  </provides>
+  <categories>
+    <category>AudioVideo</category>
+  </categories>
+</component>

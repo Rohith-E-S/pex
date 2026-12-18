@@ -36,14 +36,20 @@
 
 ## Quick start
 
-**Requirements:** Linux (Wayland or X11), Rust **1.85+**, and ALSA headers to build.
+**Requirements:** Linux (Wayland or X11), Rust **1.95+**, and ALSA headers to build.
 
 ```bash
 # Arch
-sudo pacman -S --needed base-devel pkg-config alsa-lib
+sudo pacman -S --needed base-devel pkg-config alsa-lib fontconfig \
+  freetype2 libxkbcommon wayland vulkan-icd-loader libx11 libxcursor \
+  libxi libxrandr libxfixes libglvnd systemd-libs zlib
 
 # Debian / Ubuntu
-sudo apt install build-essential pkg-config libasound2-dev
+sudo apt install build-essential pkg-config \
+  libasound2-dev libfontconfig1-dev libfreetype-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+  libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev \
+  libgl-dev libegl-dev libudev-dev zlib1g-dev
 ```
 
 ```bash

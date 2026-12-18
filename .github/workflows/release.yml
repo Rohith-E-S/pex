@@ -3,10 +3,15 @@ name: Release
 on:
   push:
     branches: [main]
+    # Docs-only pushes must not cut a release.
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
   workflow_dispatch:
 
+# No workflow-global write token: only the `release` job may publish.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -22,7 +27,7 @@ jobs:
     outputs:
       version: ${{ steps.next.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -46,7 +51,7 @@ jobs:
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install build dependencies
         run: |
@@ -61,24 +66,47 @@ jobs:
             libudev-dev zlib1g-dev \
             file patchelf
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: appimage-${{ matrix.arch }}
 
       - name: Stamp version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          sed -i -E 's/^version = "[0-9]+\.[0-9]+\.[0-9]+"$/version = "${{ needs.version.outputs.version }}"/' Cargo.toml
-          grep -n '^version = ' Cargo.toml
+          sed -i -E "s/^version = \"[0-9]+\.[0-9]+\.[0-9]+\"/version = \"$VERSION\"/" Cargo.toml
+          grep -qx "version = \"$VERSION\"" Cargo.toml
+          # Keep Cargo.lock in step with the stamped version so the build
+          # below can (and must) use --locked.
+          cargo update --workspace
+
+      # Gate the release on the test suite: a push that fails tests but
+      # compiles must not publish.
+      - name: Test
+        run: |
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export HOME="$RUNNER_TEMP/pex-home"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_STATE_HOME="$HOME/.local/state"
+          export XDG_RUNTIME_DIR="$HOME/runtime"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+          cargo build -p pex-worker-native --locked
+          export PEX_WORKER_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/pex-worker-native"
+          test -x "$PEX_WORKER_BIN"
+          cargo test --workspace --locked --no-fail-fast
 
       - name: Build
-        run: cargo build --release --workspace
+        run: cargo build --release --workspace --locked
 
       - name: Build AppImage
         run: bash scripts/build-appimage.sh "${{ needs.version.outputs.version }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: appimage-${{ matrix.arch }}
           path: dist/Pex-*.AppImage*
@@ -86,12 +114,14 @@ jobs:
 
   release:
     needs: [version, build]
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -100,8 +130,16 @@ jobs:
         run: cd dist && sha256sum *.AppImage >SHA256SUMS
 
       - name: Publish release
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          gh release create "v${{ needs.version.outputs.version }}" dist/Pex-*.AppImage dist/SHA256SUMS \
-            --target "$GITHUB_SHA" \
-            --title "Pex ${{ needs.version.outputs.version }}" \
-            --generate-notes
+          # Idempotent: a rerun after a partial failure uploads over the
+          # existing release instead of failing on the duplicate tag.
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" dist/Pex-*.AppImage dist/SHA256SUMS --clobber
+          else
+            gh release create "v$VERSION" dist/Pex-*.AppImage dist/SHA256SUMS \
+              --target "$GITHUB_SHA" \
+              --title "Pex $VERSION" \
+              --generate-notes
+          fi

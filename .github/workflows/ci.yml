@@ -13,21 +13,30 @@ env:
 
 jobs:
   fmt:
+    timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
       - name: Check formatting
         run: cargo fmt --all --check
 
+      # The [patch.crates-io] revs in the root manifest must all match the
+      # `rune` rev in crates/pex-ui/Cargo.toml (one fork graph, see Cargo.toml).
+      - name: Assert Rune patch revs stay in sync
+        run: |
+          revs="$(grep -rhoE 'rev = "[0-9a-f]{40}"' Cargo.toml crates/pex-ui/Cargo.toml | sort -u)"
+          test "$(printf '%s\n' "$revs" | wc -l)" -eq 1
+
   clippy:
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install build dependencies
         run: |
@@ -41,19 +50,22 @@ jobs:
             libgl-dev libegl-dev \
             libudev-dev zlib1g-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  test:
+  # The workspace declares rust-version = 1.95; keep that promise tested,
+  # not just documented.
+  msrv:
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install build dependencies
         run: |
@@ -67,11 +79,38 @@ jobs:
             libgl-dev libegl-dev \
             libudev-dev zlib1g-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.95"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check on MSRV
+        run: cargo check --workspace --all-targets --locked
+
+  test:
+    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libasound2-dev \
+            libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev \
+            libgl-dev libegl-dev \
+            libudev-dev zlib1g-dev
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # Hermetic HOME: tests must not read a developer's real ~/.config/pex.
       # RUSTUP_HOME/CARGO_HOME are pinned from the runner's real home first,
@@ -89,19 +128,24 @@ jobs:
           mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
           # cargo test does not build the plain pex-worker-native binary,
           # which daemon tests spawn; build it and point PEX_WORKER_BIN at it.
-          cargo build -p pex-worker-native
-          export PEX_WORKER_BIN="$(find "$PWD/target" -name 'pex-worker-native' -type f | head -n 1)"
+          cargo build -p pex-worker-native --locked
+          export PEX_WORKER_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/pex-worker-native"
           test -x "$PEX_WORKER_BIN"
-          cargo test --workspace --no-fail-fast
+          cargo test --workspace --locked --no-fail-fast
 
   python-worker:
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Python worker tests
         run: python3 -m unittest discover -s workers/pex-py-worker

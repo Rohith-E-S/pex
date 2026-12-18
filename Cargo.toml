@@ -18,6 +18,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# The whole Rune graphics stack is pinned to one fork revision so wgpu,
+# winit, naga, parley and accesskit resolve from a single compatible graph.
+# Every `rev` below MUST match the `rune` rev in crates/pex-ui/Cargo.toml
+# (CI asserts this). Drop this section once Rune's upstream dependencies are
+# published in compatible versions.
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
@@ -32,6 +37,7 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
+rust-version = "1.95"
 license = "MIT"
 
 [workspace.dependencies]
