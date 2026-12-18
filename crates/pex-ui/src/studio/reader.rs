@@ -6,7 +6,7 @@
 //! `DaemonStatus::current_chunk` / `DaemonRequest::SeekChunk` count.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pex_core::chunking::plan_chunks_and_bursts;
@@ -48,7 +48,7 @@ struct CachedChunks {
     /// `(false, UNIX_EPOCH, 0)` when it is missing. A changed stamp (the user
     /// edited, added, or removed their hook) must recompute the chunks.
     hook_stamp: (bool, SystemTime, u64),
-    chunks: Vec<String>,
+    chunks: Arc<Vec<String>>,
 }
 
 static CHUNK_CACHE: Mutex<Option<CachedChunks>> = Mutex::new(None);
@@ -78,31 +78,36 @@ fn hook_stamp(path: &Path) -> (bool, SystemTime, u64) {
 }
 
 /// The daemon's view of a chapter: cleaned text split into the chunks it will synthesize.
-pub fn chapter_chunks(s: &StudioState) -> Vec<String> {
+pub fn chapter_chunks(s: &StudioState) -> Arc<Vec<String>> {
     chapter_chunks_with_hook(s, &resolved_hook_path())
 }
 
 /// [`chapter_chunks`] with an explicit hook path, so tests can point at a
 /// temporary hook file instead of the user's real `pex.config.ts`/`.js`.
-fn chapter_chunks_with_hook(s: &StudioState, hook_path: &Path) -> Vec<String> {
+fn chapter_chunks_with_hook(s: &StudioState, hook_path: &Path) -> Arc<Vec<String>> {
     let Some(chapter) = s.document.chapters.get(s.selected_chapter) else {
-        return Vec::new();
+        return Arc::new(Vec::new());
     };
     let hygiene = &s.config.hygiene;
     // Computed before locking the cache, so a hook edit landing while another
     // thread holds the lock cannot be folded into this call's stamp.
     let hook_stamp = hook_stamp(hook_path);
-    let mut cache = CHUNK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(cached) = cache.as_ref()
-        && cached.chapter_index == s.selected_chapter
-        && cached.source_text == chapter.text
-        && cached.hygiene == *hygiene
-        && cached.rules == s.rules
-        && cached.burst_short_max_chars == s.config.burst_short_max_chars
-        && cached.burst_long_window_chars == s.config.burst_long_window_chars
-        && cached.hook_stamp == hook_stamp
+    // Fast path under the lock; the (potentially slow, hook-running) compute
+    // below happens OUTSIDE it so other cache callers are never blocked
+    // behind a hook execution.
     {
-        return cached.chunks.clone();
+        let cache = CHUNK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref()
+            && cached.chapter_index == s.selected_chapter
+            && cached.source_text == chapter.text
+            && cached.hygiene == *hygiene
+            && cached.rules == s.rules
+            && cached.burst_short_max_chars == s.config.burst_short_max_chars
+            && cached.burst_long_window_chars == s.config.burst_long_window_chars
+            && cached.hook_stamp == hook_stamp
+        {
+            return Arc::clone(&cached.chunks);
+        }
     }
     let prepared = prepare_speech(&chapter.text, Some("pex-studio"), hygiene, &s.rules);
     // Mirror the daemon exactly: the `onBeforeSpeak` hook rewrites (or skips)
@@ -134,6 +139,11 @@ fn chapter_chunks_with_hook(s: &StudioState, hook_path: &Path) -> Vec<String> {
             .map(|chunk| chunk.text)
             .collect::<Vec<String>>()
     };
+    let chunks = Arc::new(chunks);
+    // Double-checked insert: another caller may have computed and stored the
+    // same entry while we worked; overwriting with an identical-key entry is
+    // harmless, so a plain store under the lock suffices.
+    let mut cache = CHUNK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     *cache = Some(CachedChunks {
         chapter_index: s.selected_chapter,
         source_text: chapter.text.clone(),
@@ -142,7 +152,7 @@ fn chapter_chunks_with_hook(s: &StudioState, hook_path: &Path) -> Vec<String> {
         burst_short_max_chars: s.config.burst_short_max_chars,
         burst_long_window_chars: s.config.burst_long_window_chars,
         hook_stamp,
-        chunks: chunks.clone(),
+        chunks: Arc::clone(&chunks),
     });
     chunks
 }
@@ -266,16 +276,11 @@ fn chunk_row(st: &StitchTheme, one_based: usize, text_of_chunk: &str, is_active:
 
 pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     let mut chapters = col().w_full().gap(4.0);
-    let total_words: usize = s
-        .document
-        .chapters
-        .iter()
-        .map(|c| c.text.split_whitespace().count())
-        .sum();
+    let total_words: usize = s.document.chapters.iter().map(|c| c.word_count).sum();
     for (i, chapter) in s.document.chapters.iter().enumerate() {
         let selected = i == s.selected_chapter;
         let label = format!("{}{}", if selected { "● " } else { "  " }, chapter.title);
-        let words = chapter.text.split_whitespace().count();
+        let words = chapter.word_count;
         chapters = chapters.child(
             el().key(format!("chapter-{i}"))
                 .role("button")
@@ -407,7 +412,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         .document
         .chapters
         .get(s.selected_chapter)
-        .map(|c| c.text.split_whitespace().count())
+        .map(|c| c.word_count)
         .unwrap_or(0);
 
     let chapters_card = studio_card(st)
@@ -483,18 +488,18 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     let paragraph_progress = if s.status.total_sentences > 0 {
         format!(
             "Paragraph {} / {}",
-            (s.status.current_sentence + 1).min(s.status.total_sentences),
+            (s.status.current_sentence.saturating_add(1)).min(s.status.total_sentences),
             s.status.total_sentences
         )
     } else {
-        "00:00".to_string()
+        "\u{2014}".to_string()
     };
     // How far playback is through the chapter: the daemon's chunk counters when it has a plan,
     // else its sentence counters. `None` while nothing is playing, which keeps the track empty.
     let progress_frac = if s.status.total_chunks > 0 {
         Some(s.status.current_chunk as f32 / s.status.total_chunks as f32)
     } else if s.status.total_sentences > 0 {
-        Some((s.status.current_sentence + 1) as f32 / s.status.total_sentences as f32)
+        Some(s.status.current_sentence.saturating_add(1) as f32 / s.status.total_sentences as f32)
     } else {
         None
     };
@@ -785,7 +790,7 @@ mod tests {
         // No hook file yet: the single original chunk (also warms the cache
         // with the zero hook stamp).
         assert_eq!(
-            chapter_chunks_with_hook(&state, &hook_path),
+            *chapter_chunks_with_hook(&state, &hook_path),
             vec![format!("Hello {marker} stands here.")]
         );
 
@@ -801,7 +806,7 @@ mod tests {
         let hooked = chapter_chunks_with_hook(&state, &hook_path);
         let _ = std::fs::remove_file(&hook_path);
         assert_eq!(
-            hooked,
+            *hooked,
             vec![
                 "One. Two three.".to_string(),
                 format!("Four five six. {marker} stands here."),

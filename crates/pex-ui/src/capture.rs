@@ -22,15 +22,48 @@ pub fn capture_selected_text() -> Result<Option<(String, Option<String>)>, Strin
     {
         return Ok(Some((text, c.app.map(|a| a.app_id))));
     }
-    if let Ok(out) = std::process::Command::new("wl-paste")
-        .arg("--no-newline")
-        .output()
-        && out.status.success()
-        && let Some(txt) = usable_text(&String::from_utf8_lossy(&out.stdout))
-    {
-        return Ok(Some((txt, None)));
+    if let Some(text) = wl_paste_fallback() {
+        return Ok(Some((text, None)));
     }
     Ok(None)
+}
+
+/// `wl-paste` with a deadline: a hung clipboard helper must not hang the
+/// capture thread. Output is drained on a reader thread so a large
+/// selection cannot deadlock against a full pipe buffer.
+fn wl_paste_fallback() -> Option<String> {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new("wl-paste")
+        .arg("--no-newline")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                break None;
+            }
+        }
+    }?;
+    if !status.success() {
+        return None;
+    }
+    let bytes = reader.join().ok()?;
+    usable_text(&String::from_utf8_lossy(&bytes))
 }
 
 #[cfg(test)]

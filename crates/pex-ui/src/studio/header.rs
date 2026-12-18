@@ -78,6 +78,11 @@ pub(super) fn lifecycle_label(status: &DaemonStatus) -> String {
 
 /// Drop the worker immediately; the only way this pill changes daemon state.
 fn unload_now(state: &mut StudioState, _: &mut Tx) {
+    let live = state.status.worker_rss_mb.unwrap_or(0) > 0 || state.status.loaded_model.is_some();
+    if !live {
+        state.message = "Nothing loaded".into();
+        return;
+    }
     state.send(DaemonRequest::UnloadNow);
     state.message = "Unloading worker...".into();
 }
@@ -87,10 +92,14 @@ fn lifecycle_pill(s: &StudioState, st: &StitchTheme) -> El {
     let live = s.status.worker_rss_mb.unwrap_or(0) > 0 || s.status.loaded_model.is_some();
     el().key("lifecycle-pill")
         .role("button")
-        .label(format!("Worker lifecycle: {label}. Click to unload now."))
+        .label(if live {
+            format!("Worker lifecycle: {label}. Click to unload now.")
+        } else {
+            format!("Worker lifecycle: {label}.")
+        })
         .hit()
         .px(9.0)
-        .py(3.0)
+        .py(6.0)
         .radius(9999.0)
         .center_y()
         .gap(6.0)

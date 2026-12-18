@@ -70,10 +70,12 @@ fn test_phrase(s: &StudioState) -> &str {
 /// Speak exactly what the tester shows, so a rule can be heard without loading a document.
 fn speak_test_phrase(state: &mut StudioState, _: &mut Tx) {
     let text = test_phrase(state).to_string();
+    // model/voice stay None so the daemon's per-app rule resolution applies,
+    // exactly as the live preview implies; explicit defaults would bypass it.
     state.send(DaemonRequest::Speak {
         text,
-        model_id: Some(state.config.default_model.clone()),
-        voice: Some(state.config.default_voice.clone()),
+        model_id: None,
+        voice: None,
         speed: Some(state.config.default_speed),
         app_id: Some("pex-studio".into()),
         coalesce: false,
@@ -588,11 +590,10 @@ mod tests {
             }) => {
                 assert_eq!(text, "Read k8s aloud");
                 let state = &rt.state;
-                assert_eq!(
-                    model_id.as_deref(),
-                    Some(state.config.default_model.as_str())
-                );
-                assert_eq!(voice.as_deref(), Some(state.config.default_voice.as_str()));
+                // None model/voice: the daemon applies per-app rules/defaults,
+                // matching what the preview shows.
+                assert_eq!(model_id, None);
+                assert_eq!(voice, None);
                 assert_eq!(speed, Some(state.config.default_speed));
                 assert_eq!(app_id.as_deref(), Some("pex-studio"));
                 assert!(!coalesce, "an explicit Speak must not be coalesced");

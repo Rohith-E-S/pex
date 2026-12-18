@@ -28,7 +28,6 @@ pub struct UiState {
     pub read_sel_tx: Option<Sender<()>>,
     pub quit_tx: Option<Sender<()>>,
     pub socket: std::path::PathBuf,
-    pub speed_index: usize,
 }
 
 impl Default for UiState {
@@ -46,7 +45,6 @@ impl Default for UiState {
             read_sel_tx: None,
             quit_tx: None,
             socket: PexConfig::socket_path(),
-            speed_index: 0,
         }
     }
 }
@@ -150,7 +148,10 @@ fn chunk_fraction(s: &UiState) -> Option<f32> {
     let (done, total) = if s.status.total_chunks > 0 {
         (s.status.current_chunk, s.status.total_chunks)
     } else if s.status.total_sentences > 0 {
-        (s.status.current_sentence + 1, s.status.total_sentences)
+        (
+            s.status.current_sentence.saturating_add(1),
+            s.status.total_sentences,
+        )
     } else {
         return None;
     };
@@ -190,7 +191,7 @@ fn chapter_label(s: &UiState) -> String {
     } else if s.status.total_sentences > 0 {
         format!(
             "Paragraph {} / {}",
-            (s.status.current_sentence + 1).min(s.status.total_sentences),
+            (s.status.current_sentence.saturating_add(1)).min(s.status.total_sentences),
             s.status.total_sentences
         )
     } else {
@@ -289,16 +290,6 @@ fn chip_button(
     chip(key, label_txt, label_txt, accent, on_click)
 }
 
-fn launch_studio(s: &mut UiState, _: &mut Tx) {
-    // Process spawn blocks on I/O; keep it off the UI thread so a slow fork can't drop a frame.
-    let socket = s.socket.clone();
-    std::thread::spawn(move || {
-        if let Err(err) = spawn_studio(&socket) {
-            eprintln!("pex mini-player: could not open Studio: {err}");
-        }
-    });
-}
-
 /// Write the Studio handoff payload (full text plus the active chunk) beside the config.
 pub(crate) fn handoff_path() -> PathBuf {
     PexConfig::config_dir().join("studio_handoff.json")
@@ -352,15 +343,62 @@ fn open_in_studio(s: &mut UiState, _: &mut Tx) {
 }
 
 fn toggle_playback(s: &UiState) {
-    let req = if s.status.playback_state.eq_ignore_ascii_case("playing") {
-        DaemonRequest::Pause
-    } else {
-        DaemonRequest::Resume
+    use pex_core::ipc::{DaemonPhase, TransportAction};
+    // Playing pauses; paused resumes. When idle with nothing queued (e.g.
+    // after Stop cleared the queue), Play re-speaks the last captured text
+    // instead of sending a Resume that would do nothing.
+    let req = match pex_core::ipc::transport_action(&s.status) {
+        TransportAction::Pause => DaemonRequest::Pause,
+        TransportAction::Resume => DaemonRequest::Resume,
+        TransportAction::Idle => {
+            let nothing_queued = s.status.total_chunks == 0 && s.status.total_sentences == 0;
+            if s.status.phase == DaemonPhase::Idle
+                && nothing_queued
+                && let Some(text) = s.last_text.clone()
+                && !text.trim().is_empty()
+            {
+                DaemonRequest::Speak {
+                    text,
+                    model_id: None,
+                    voice: None,
+                    speed: None,
+                    app_id: None,
+                    coalesce: false,
+                }
+            } else {
+                DaemonRequest::Resume
+            }
+        }
     };
     s.send_action(req);
 }
 
+/// Cycle playback speed from the daemon-reported current speed and persist
+/// it as the configured default, so overlay, Studio, and the next daemon
+/// session all agree. Takes `&mut UiState` for error reporting only.
+fn cycle_speed(s: &mut UiState) {
+    let next = crate::daemon::next_speed(s.status.speed);
+    s.send_action(DaemonRequest::SetSpeed { speed: next });
+    match crate::daemon::persist_default_speed(next) {
+        Ok(()) => s.error = None,
+        Err(error) => s.error = Some(format!("Speed is {next}x but could not be saved: {error}")),
+    }
+}
+
+/// Stop current speech (the synthesis task is aborted and queued audio
+/// dropped by the daemon) while keeping the overlay open for another read.
+fn stop_playback(s: &mut UiState) {
+    s.error = None;
+    s.send_action(DaemonRequest::Stop);
+}
+
 fn close_overlay(s: &mut UiState, tx: &mut Tx) {
+    // Closing the overlay must also stop the speech: the daemon owns
+    // playback and would otherwise keep talking after this process exits,
+    // with no UI left to stop it from. The action-channel send covers
+    // in-process/test paths; the quit thread in `run_overlay` re-sends Stop
+    // synchronously before exiting so delivery cannot race process death.
+    s.send_action(DaemonRequest::Stop);
     if let Some(quit_tx) = &s.quit_tx {
         let _ = quit_tx.send(());
     }
@@ -369,35 +407,24 @@ fn close_overlay(s: &mut UiState, tx: &mut Tx) {
 
 /// App-level keys: they arrive while nothing has focus, and never steal focus themselves.
 ///
-/// Left/`p` previous chunk, Right/`n` next chunk, Space play/pause, Escape/`q` close.
+/// Space play/pause, `s` stop, Escape/`q` stop and close. (No chunk
+/// navigation keys: see the controls comment in `view`.)
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
     }
     match &ev.key {
-        Key::Left => {
-            s.send_action(DaemonRequest::PrevChunk);
-            true
-        }
-        Key::Right => {
-            s.send_action(DaemonRequest::NextChunk);
-            true
-        }
         Key::Escape => {
             close_overlay(s, tx);
             true
         }
         Key::Text(typed) => match typed.as_str() {
-            "p" => {
-                s.send_action(DaemonRequest::PrevChunk);
-                true
-            }
-            "n" => {
-                s.send_action(DaemonRequest::NextChunk);
-                true
-            }
             " " => {
                 toggle_playback(s);
+                true
+            }
+            "s" => {
+                stop_playback(s);
                 true
             }
             "q" => {
@@ -414,11 +441,12 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
     let st = stitch_theme();
     let phase = phase_progress(s);
     let preview = active_text_ref(s).map(truncate_preview).unwrap_or_default();
-    let play_label = if s.status.playback_state.eq_ignore_ascii_case("playing") {
-        "Pause"
-    } else {
-        "Play"
-    };
+    let play_label =
+        if pex_core::ipc::transport_action(&s.status) == pex_core::ipc::TransportAction::Pause {
+            "Pause"
+        } else {
+            "Play"
+        };
 
     let header = row()
         .w_full()
@@ -444,10 +472,10 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         .child(
             el().key("close")
                 .role("button")
-                .label("Close overlay")
+                .label("Stop and close overlay")
                 .hit()
-                .w(24.0)
-                .h(24.0)
+                .w(32.0)
+                .h(32.0)
                 .radius(9999.0)
                 .center()
                 .fill(hex(0xffffff, 0.08))
@@ -482,22 +510,15 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
                 .font(TextStyle::new(12.0, 400.0))
                 .color(hex(0xffffff, 0.62)),
         )
-        .child(chip(
-            "prev-chunk",
-            "Prev",
-            "Previous chunk",
-            false,
-            |s, _| {
-                s.error = None;
-                s.send_action(DaemonRequest::PrevChunk);
-            },
-        ))
+        // No Prev/Next chunk buttons: chunks are internal synthesis units
+        // (~1200 chars), so stepping between them is unpredictable and
+        // pointless here. Meaningful navigation lives in Studio (chapter
+        // and chunk lists) and the CLI (`pex next`/`pex prev`).
         .child(chip_button("toggle", play_label, false, |s, _| {
             toggle_playback(s);
         }))
-        .child(chip("next-chunk", "Next", "Next chunk", false, |s, _| {
-            s.error = None;
-            s.send_action(DaemonRequest::NextChunk);
+        .child(chip("stop", "Stop", "Stop playback", false, |s, _| {
+            stop_playback(s);
         }))
         .child(chip_button("read-sel", "Read", true, |s, _| {
             // Show capture feedback right away; the capture runs on a background thread.
@@ -510,20 +531,17 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         }))
         .child(chip_button(
             "speed",
-            ["1.0x", "1.25x", "1.5x", "2.0x", "0.8x"][s.speed_index % 5],
+            // Displayed speed is the daemon's actual speed (status poll),
+            // never a local guess that resets every time the overlay opens.
+            &crate::daemon::speed_label(s.status.speed),
             false,
-            |s, _| {
-                const SPEEDS: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 0.8];
-                s.speed_index = (s.speed_index + 1) % SPEEDS.len();
-                s.send_action(DaemonRequest::SetSpeed {
-                    speed: SPEEDS[s.speed_index],
-                });
-            },
+            |s, _| cycle_speed(s),
         ))
-        .child(chip_button("studio", "Studio", false, launch_studio))
+        // One Studio button, and it always writes the handoff first so
+        // captured text/chunk context is never silently dropped.
         .child(chip_button(
             "mini-open-studio",
-            "Open",
+            "Studio",
             false,
             open_in_studio,
         ));
@@ -618,6 +636,47 @@ mod tests {
         }
     }
 
+    /// Speed clicks persist to the real config.toml; serialize those tests
+    /// and restore the file afterwards (same pattern as the Studio tests).
+    static SPEED_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct SpeedConfigGuard {
+        path: std::path::PathBuf,
+        previous: Option<Vec<u8>>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SpeedConfigGuard {
+        fn new() -> Self {
+            let lock = SPEED_CONFIG_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = pex_core::config::PexConfig::config_path();
+            let previous = std::fs::read(&path).ok();
+            Self {
+                path,
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for SpeedConfigGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(bytes) => {
+                    if let Some(parent) = self.path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&self.path, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+
     fn runtime(state: UiState) -> Runtime<UiState> {
         Runtime::new(
             state,
@@ -632,6 +691,7 @@ mod tests {
 
     #[test]
     fn mini_player_buttons_dispatch_daemon_actions() {
+        let _config = SpeedConfigGuard::new();
         let (tx, rx) = mpsc::channel();
         let state = UiState {
             action_tx: Some(tx),
@@ -696,7 +756,91 @@ mod tests {
     }
 
     #[test]
+    fn stop_button_key_and_close_all_dispatch_stop() {
+        let (tx, rx) = mpsc::channel();
+        let (quit_tx, quit_rx) = mpsc::channel();
+        let state = UiState {
+            action_tx: Some(tx),
+            quit_tx: Some(quit_tx),
+            ..test_state()
+        };
+        let mut rt = runtime(state);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        // Stop button halts speech but keeps the overlay open.
+        let (x, y) = rt.find("stop").expect("stop button");
+        assert!((0.0..=MINI_SIZE.0).contains(&x), "stop inside width");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::Stop)),
+            "stop button"
+        );
+        assert!(
+            quit_rx.try_recv().is_err(),
+            "stop must not quit the overlay"
+        );
+
+        // The `s` shortcut does the same.
+        rt.key(KeyEvent {
+            key: Key::Text("s".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rx.try_recv(), Ok(DaemonRequest::Stop)), "s key");
+
+        // Close stops speech AND quits (in that order on the channels).
+        let (cx, cy) = rt.find("close").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::Stop)),
+            "close stops first"
+        );
+        assert!(quit_rx.try_recv().is_ok(), "close then quits");
+    }
+
+    #[test]
+    fn play_after_stop_replays_last_text_and_idle_without_text_resumes() {
+        let (tx, rx) = mpsc::channel();
+        // Idle, nothing queued, but a previous capture exists: Play re-speaks it.
+        let state = UiState {
+            action_tx: Some(tx.clone()),
+            last_text: Some("Hello again".into()),
+            ..Default::default()
+        };
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        let (x, y) = rt.find("toggle").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::Speak { text, .. }) if text == "Hello again"),
+            "idle Play must re-speak the last text"
+        );
+
+        // Idle with nothing ever read: Play falls back to Resume (no-op in
+        // the daemon, but harmless and keeps the gesture consistent).
+        let state = UiState {
+            action_tx: Some(tx),
+            ..Default::default()
+        };
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        let (x, y) = rt.find("toggle").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rx.try_recv(), Ok(DaemonRequest::Resume)));
+    }
+
+    #[test]
     fn mini_player_speed_button_dispatches_set_speed() {
+        let _config = SpeedConfigGuard::new();
         let (tx, rx) = mpsc::channel();
         let state = UiState {
             action_tx: Some(tx),
@@ -709,41 +853,44 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert!(
-            matches!(rx.try_recv(), Ok(DaemonRequest::SetSpeed { speed }) if (speed - 1.25).abs() < f32::EPSILON)
+            matches!(rx.try_recv(), Ok(DaemonRequest::SetSpeed { speed }) if (speed - 1.25).abs() < f32::EPSILON),
+            "cycles from the daemon-reported 1.0x"
         );
+        // After the daemon echoes the new speed in its status, the next
+        // click cycles from THERE (not from a local counter that resets
+        // every time the overlay opens).
+        rt.update(|s, _| s.status.speed = 1.25);
+        rt.frame(0.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::SetSpeed { speed }) if (speed - 1.5).abs() < f32::EPSILON),
+            "cycles from the daemon-reported 1.25x"
+        );
+        // And the choice was persisted for the next session.
+        let saved =
+            pex_core::config::PexConfig::load_from(&pex_core::config::PexConfig::config_path())
+                .expect("config saved by speed click");
+        assert!((saved.default_speed - 1.5).abs() < f32::EPSILON);
     }
 
     #[test]
-    fn chunk_buttons_dispatch_prev_and_next_chunk() {
-        let (tx, rx) = mpsc::channel();
-        let state = UiState {
-            action_tx: Some(tx),
-            ..test_state()
-        };
+    fn overlay_has_no_prev_next_chunk_controls() {
+        // Chunk stepping was removed from the overlay: chunks are internal
+        // synthesis units, so the buttons only skipped a few unpredictable
+        // seconds. Navigation lives in Studio and the CLI.
+        let state = UiState { ..test_state() };
         let mut rt = runtime(state);
         rt.frame(0.0);
-
-        for (key, expected) in [
-            ("prev-chunk", DaemonRequest::PrevChunk),
-            ("next-chunk", DaemonRequest::NextChunk),
-        ] {
-            let (x, y) = rt.find(key).unwrap();
-            assert!((0.0..=MINI_SIZE.0).contains(&x), "{key} inside width");
-            assert!((0.0..=MINI_SIZE.1).contains(&y), "{key} inside height");
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(1.0 / 60.0);
-            let got = rx.try_recv().expect("chunk request");
-            assert_eq!(
-                std::mem::discriminant(&got),
-                std::mem::discriminant(&expected),
-                "{key} dispatched {got:?}"
-            );
-        }
+        assert!(rt.find("prev-chunk").is_none());
+        assert!(rt.find("next-chunk").is_none());
+        assert!(rt.find("toggle").is_some());
+        assert!(rt.find("stop").is_some());
     }
 
     #[test]
-    fn keyboard_shortcuts_navigate_chunks_toggle_and_close() {
+    fn keyboard_shortcuts_toggle_and_close_without_chunk_navigation() {
         let (tx, rx) = mpsc::channel();
         let (quit_tx, quit_rx) = mpsc::channel();
         let state = UiState {
@@ -755,21 +902,20 @@ mod tests {
         rt.on_key = Some(on_key);
         rt.frame(0.0);
 
-        for key in [Key::Right, Key::Text("n".into())] {
+        // Chunk-navigation keys were removed with the Prev/Next buttons:
+        // they must dispatch nothing now.
+        for key in [
+            Key::Right,
+            Key::Left,
+            Key::Text("n".into()),
+            Key::Text("p".into()),
+        ] {
             rt.key(KeyEvent {
                 key,
                 mods: Mods::default(),
             });
             rt.frame(1.0 / 60.0);
-            assert!(matches!(rx.try_recv(), Ok(DaemonRequest::NextChunk)));
-        }
-        for key in [Key::Left, Key::Text("p".into())] {
-            rt.key(KeyEvent {
-                key,
-                mods: Mods::default(),
-            });
-            rt.frame(1.0 / 60.0);
-            assert!(matches!(rx.try_recv(), Ok(DaemonRequest::PrevChunk)));
+            assert!(rx.try_recv().is_err(), "nav key must be inert");
         }
         rt.key(KeyEvent {
             key: Key::Text(" ".into()),
@@ -783,6 +929,8 @@ mod tests {
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
+        // Escape stops speech first, then quits.
+        assert!(matches!(rx.try_recv(), Ok(DaemonRequest::Stop)));
         assert!(quit_rx.try_recv().is_ok());
     }
 

@@ -200,6 +200,21 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Monotonic stamps for document loads / selection captures. Each request
+/// takes the next stamp; a completion whose stamp is no longer the latest
+/// issued is stale (a newer click superseded it) and is dropped, so the
+/// LAST CLICKED document wins rather than the last to finish.
+static LOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_load_seq() -> u64 {
+    LOAD_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn next_capture_seq() -> u64 {
+    CAPTURE_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 /// Progress of the job Studio is running right now, if any.
 pub fn current_progress() -> Option<JobProgress> {
     lock(&PROGRESS).clone()
@@ -257,10 +272,6 @@ impl JobGuard {
             token,
         )
     }
-
-    fn publish(&self, progress: JobProgress) {
-        publish_progress(progress);
-    }
 }
 
 impl Drop for JobGuard {
@@ -294,11 +305,13 @@ pub fn spawn_worker(jobs: Receiver<StudioJob>, handle: AppHandle<StudioState>) {
                 // or cancel never waits on it.
                 StudioJob::LoadDocument(target) => {
                     let handle = handle.clone();
-                    std::thread::spawn(move || run_load_document(target, handle));
+                    let seq = next_load_seq();
+                    std::thread::spawn(move || run_load_document(target, seq, handle));
                 }
                 StudioJob::CaptureSelection => {
                     let handle = handle.clone();
-                    std::thread::spawn(move || run_capture_selection(handle));
+                    let seq = next_capture_seq();
+                    std::thread::spawn(move || run_capture_selection(seq, handle));
                 }
                 StudioJob::Export {
                     format,
@@ -311,7 +324,7 @@ pub fn spawn_worker(jobs: Receiver<StudioJob>, handle: AppHandle<StudioState>) {
 }
 
 /// Fetch and parse a local file or URL, then install it as the Studio document.
-fn run_load_document(target: String, handle: AppHandle<StudioState>) {
+fn run_load_document(target: String, seq: u64, handle: AppHandle<StudioState>) {
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -322,6 +335,10 @@ fn run_load_document(target: String, handle: AppHandle<StudioState>) {
                 .map_err(|error| error.to_string())
         });
     handle.update(move |s, tx| {
+        if seq < s.load_seq {
+            return; // superseded by a newer load request
+        }
+        s.load_seq = seq;
         tx.animated();
         match result {
             Ok(doc) if !doc.chapters.is_empty() => {
@@ -337,32 +354,31 @@ fn run_load_document(target: String, handle: AppHandle<StudioState>) {
 }
 
 /// Capture the platform selection, install it as the document, and speak it.
-fn run_capture_selection(handle: AppHandle<StudioState>) {
+fn run_capture_selection(seq: u64, handle: AppHandle<StudioState>) {
     match capture_selected_text() {
         Ok(Some((txt, app_id))) => {
-            let document = ingest::ingest_markdown("Selected text", "Browser / Selection", &txt);
             handle.update(move |s, tx| {
+                if seq < s.capture_seq {
+                    return; // superseded by a newer capture request
+                }
+                s.capture_seq = seq;
+                super::actions::apply_captured_selection(s, txt, app_id);
                 tx.animated();
-                s.document = document;
-                s.selected_chapter = 0;
-                s.active_chunk_override = None;
-                s.target.text = txt.clone();
-                s.send(DaemonRequest::Speak {
-                    text: txt,
-                    model_id: None,
-                    voice: Some(s.config.default_voice.clone()),
-                    speed: Some(s.config.default_speed),
-                    app_id,
-                    coalesce: false,
-                });
-                s.message = "Speaking captured selection".into();
             });
         }
-        Ok(None) => handle.update(|s, tx| {
+        Ok(None) => handle.update(move |s, tx| {
+            if seq < s.capture_seq {
+                return;
+            }
+            s.capture_seq = seq;
             tx.animated();
             s.message = "No selected or copied text found".into();
         }),
         Err(err) => handle.update(move |s, tx| {
+            if seq < s.capture_seq {
+                return;
+            }
+            s.capture_seq = seq;
             tx.animated();
             s.message = format!("Capture failed: {err}");
         }),
@@ -377,11 +393,12 @@ fn run_install(id: &str, handle: &AppHandle<StudioState>) {
     let (guard, token) = JobGuard::begin(&job_id);
     let mut progress = JobProgress::new(&job_id, format!("Downloading {id}"));
     progress.bytes_total = None;
-    guard.publish(progress);
+    publish_progress(progress);
 
-    let result = download_with_progress(id, &job_id, &token, &guard, handle);
+    let result = download_with_progress(id, &job_id, &token, handle);
     drop(guard);
 
+    super::models::invalidate_installed_cache();
     let message = match result {
         Ok(()) => format!("Installed {id}"),
         Err(_) if token.is_cancelled() => format!("Cancelled install of {id}"),
@@ -398,7 +415,6 @@ fn download_with_progress(
     id: &str,
     job_id: &str,
     token: &CancelToken,
-    guard: &JobGuard,
     handle: &AppHandle<StudioState>,
 ) -> Result<(), String> {
     let spec = find_model(id).ok_or_else(|| "Unknown model".to_string())?;
@@ -428,7 +444,6 @@ fn download_with_progress(
             .map_err(|error| error.to_string())
     });
 
-    let started = Instant::now();
     let mut meter = SpeedMeter::new();
     let mut last_published: Option<JobProgress> = None;
     while !download.is_finished() {
@@ -449,7 +464,7 @@ fn download_with_progress(
         };
         // Only redraw when the card actually changed, so an idle tick costs nothing.
         if last_published.as_ref() != Some(&progress) {
-            guard.publish(progress.clone());
+            publish_progress(progress.clone());
             last_published = Some(progress);
             handle.update(|_, tx| tx.animated());
         }
@@ -460,7 +475,7 @@ fn download_with_progress(
         .join()
         .unwrap_or_else(|_| Err("model installer panicked".into()));
     if token.is_cancelled() {
-        remove_partial(&dir, started.elapsed());
+        remove_partial(&dir);
     }
     result
 }
@@ -470,6 +485,9 @@ fn run_uninstall(id: &str, handle: &AppHandle<StudioState>) {
     handle.update(move |s, _| s.message = format!("Removing {started}..."));
     let remove_id = id.to_string();
     let id = remove_id.clone();
+    // Spawn+join here is a panic firewall for the single job-worker loop
+    // thread: a panic in removal becomes an error message instead of
+    // killing every future job.
     let result = std::thread::spawn(move || {
         let spec = curated_catalog()
             .into_iter()
@@ -479,6 +497,7 @@ fn run_uninstall(id: &str, handle: &AppHandle<StudioState>) {
     })
     .join()
     .unwrap_or_else(|_| Err("model removal panicked".into()));
+    super::models::invalidate_installed_cache();
     handle.update(move |s, tx| {
         tx.animated();
         match result {
@@ -547,7 +566,7 @@ fn run_export(format: &'static str, title: &str, text: &str, handle: &AppHandle<
                 };
                 // Only redraw when the card actually changed, so an idle tick costs nothing.
                 if last_published.as_ref() != Some(&step) {
-                    guard.publish(step.clone());
+                    publish_progress(step.clone());
                     last_published = Some(step);
                     handle.update(|_, tx| tx.animated());
                 }
@@ -668,7 +687,7 @@ fn content_length(url: &str) -> Option<u64> {
 ///
 /// [`remove_partial_files`] clears the model directory itself; multi-file models also leave
 /// `*.part` files next to their voices, so the subdirectories are swept here too.
-fn remove_partial(dir: &Path, _elapsed: Duration) {
+fn remove_partial(dir: &Path) {
     if let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() {
         let _ = runtime.block_on(remove_partial_files(dir));
     }
@@ -798,7 +817,7 @@ mod tests {
         let _progress = progress_lock();
         let (guard, token) = JobGuard::begin("pull-kokoro-82m-int8");
         let progress = JobProgress::new("pull-kokoro-82m-int8", "Downloading Kokoro");
-        guard.publish(progress.clone());
+        publish_progress(progress.clone());
         assert_eq!(current_progress(), Some(progress));
 
         // The Cancel button cancels the active job and names it.
@@ -808,7 +827,7 @@ mod tests {
         );
         assert!(token.is_cancelled());
 
-        remove_partial(&dir, Duration::from_millis(1));
+        remove_partial(&dir);
         assert!(!dir.join("model_quantized.onnx.part").exists());
         assert!(!dir.join("voices/af_heart.bin.part").exists());
 

@@ -7,11 +7,11 @@
 //!   fallback needed on Hyprland, Sway, KDE, ...). We sit on `WaylandLayer::Overlay` so the pill
 //!   stays above fullscreen windows, with `ExclusiveZone::None` so it reserves no space and stays
 //!   clear of bars/docks, and `span_edge(false)` so it keeps the pill's own width.
-//! - `KeyPolicy::None` + `OverlayInput::Regions`: showing or clicking the pill never takes
-//!   keyboard focus from the user's app; only elements marked `.hit()` receive pointer input.
-//!   Shortcuts therefore ride on `AppSpec::on_key` / `UiState::on_key`, which the debug window
-//!   (`--snap`, `--tree`, ...) and headless tests deliver; the overlay surface itself would only
-//!   see keys after an explicit `OverlayHandle::request_keys`, which this app never calls.
+//! - `KeyPolicy::OnDemand` + `OverlayInput::Regions`: showing the pill never
+//!   takes keyboard focus from the user's app, and only elements marked
+//!   `.hit()` receive pointer input; but a CLICK on the pill takes the keys
+//!   (on demand), which is what makes the `on_key` shortcuts usable in the
+//!   real overlay instead of only in the debug window.
 //! - `RunOptions { accessory: true }` keeps macOS from activating the app at launch (ignored on
 //!   Linux).
 
@@ -90,7 +90,7 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                         inset: 0.0,
                     }),
                     level: OverlayLevel::AboveOverlays,
-                    keys: rune::KeyPolicy::None,
+                    keys: rune::KeyPolicy::OnDemand,
                     input: OverlayInput::Regions,
                     ..Default::default()
                 })
@@ -105,8 +105,16 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
 
         let pill_quit = pill.clone();
         let app_quit = app.handle();
+        let socket_for_quit = socket_for_poll.clone();
         std::thread::spawn(move || {
             if quit_rx.recv().is_ok() {
+                // Stop speech synchronously BEFORE quitting: the action
+                // channel races process exit, and the daemon would keep
+                // playing with no overlay left to control it. Stop is
+                // idempotent; a dead daemon just fails the connect fast.
+                // The model itself is left loaded and offloads via the
+                // daemon's normal idle timeout.
+                let _ = send_sync_request(&socket_for_quit, &DaemonRequest::Stop);
                 pill_quit.hide();
                 app_quit.quit();
             }
@@ -207,14 +215,20 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
 
         let pill_poll = pill.clone();
         std::thread::spawn(move || {
+            // Consecutive poll failures: a dead daemon must not leave the
+            // overlay showing a stale "playing" status forever.
+            const UNREACHABLE: &str = "Daemon unreachable \u{2014} start `pex daemon`";
+            let mut failures = 0u32;
             loop {
                 match send_sync_request(&socket_for_poll, &DaemonRequest::Status) {
                     Ok(DaemonResponse::Status(status)) => {
+                        failures = 0;
                         // Only redraw when something the view reads actually changed: a 250 ms
                         // poll must not drive frames or restart the overlay's motion each tick.
                         pill_poll.update_if(move |s, tx| {
                             let next_error = if status.model_state == "loading"
                                 || status.playback_state.eq_ignore_ascii_case("playing")
+                                || s.error.as_deref() == Some(UNREACHABLE)
                             {
                                 None
                             } else {
@@ -255,7 +269,19 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                     }
                     Ok(DaemonResponse::Ok { .. }) => {}
                     Err(_) => {
-                        // Daemon not up yet or shut down; keep last status until connected.
+                        failures += 1;
+                        if failures >= 12 {
+                            // ~3s of failures: surface it instead of silently
+                            // keeping the last status until connected.
+                            pill_poll.update_if(move |s, tx| {
+                                if s.error.as_deref() == Some(UNREACHABLE) {
+                                    return false;
+                                }
+                                s.error = Some(UNREACHABLE.to_string());
+                                tx.animated();
+                                true
+                            });
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(250));

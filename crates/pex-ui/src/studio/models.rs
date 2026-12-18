@@ -8,12 +8,14 @@
 //! Nothing in this file loads a model: install, remove, and default changes only touch files, the
 //! config, and the job queue, so the daemon's idle-offload lease stays untouched.
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
-use pex_core::catalog::{ModelSpec, RuntimeKind, find_model};
+use pex_core::catalog::{ModelSpec, RuntimeKind, curated_catalog, find_model};
 use pex_core::config::PexConfig;
 use pex_core::hardware::{HardwareProfile, LoadFitDecision};
+#[cfg(test)]
 use pex_core::ipc::DaemonRequest;
 use rune::{Color, Curve, Easing, El, TextStyle, col, el, row, text};
 
@@ -27,9 +29,6 @@ use super::actions::{
 };
 use super::jobs;
 use super::widgets::{studio_btn_styled, studio_button, studio_danger_button, studio_white_button};
-
-/// RAM a native model needs on top of its weights for the runtime, tokenizer, and KV cache.
-const CPU_RAM_RESERVE_MB: u64 = 512;
 
 // ------------------------------------------------------------ cached inputs
 //
@@ -45,42 +44,58 @@ fn cached_hardware() -> &'static HardwareProfile {
     HARDWARE_PROFILE.get_or_init(HardwareProfile::detect)
 }
 
+/// Ids of models currently installed on disk, cached because `is_installed`
+/// stats the filesystem and the view rebuilds on every frame/poll. The job
+/// worker invalidates this cache when an install/remove finishes (and any
+/// direct filesystem change self-heals via the 5s TTL).
+static INSTALLED_MODELS: Mutex<Option<(std::time::Instant, HashSet<String>)>> = Mutex::new(None);
+
+pub(super) fn installed_model_ids() -> HashSet<String> {
+    let mut cache = INSTALLED_MODELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, ids)) = cache.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(5)
+    {
+        return ids.clone();
+    }
+    let root = PexConfig::models_dir();
+    let ids: HashSet<String> = curated_catalog()
+        .iter()
+        .filter(|model| model.is_installed(&root))
+        .map(|model| model.id.clone())
+        .collect();
+    *cache = Some((std::time::Instant::now(), ids.clone()));
+    ids
+}
+
+pub(super) fn invalidate_installed_cache() {
+    if let Ok(mut cache) = INSTALLED_MODELS.lock() {
+        *cache = None;
+    }
+}
+
 // ------------------------------------------------------- recommendation rules
 
 /// Whether `model` should run on this machine without hitting swap or a hard OOM.
 ///
-/// Same arithmetic as [`HardwareProfile::check_model_fit`], but read from the profile the caller
-/// passed in, so the Models tab can be reasoned about (and tested) without re-reading
-/// `/proc/meminfo` behind everyone's back.
+/// Delegates to [`HardwareProfile::check_model_fit_with_available`] with the
+/// profile's recorded available RAM, so the Models tab and the daemon's
+/// admission check share one implementation (and stay hermetically testable).
 pub fn fits_machine(profile: &HardwareProfile, model: &ModelSpec, guard_mb: u64) -> bool {
+    use pex_core::hardware::LoadFitDecision;
     if model.min_tier > profile.tier {
         return false;
     }
-    let available = profile.available_ram_mb;
-    if profile.unified_memory {
-        // Unified memory: the GPU path needs the requested weights plus the whole guard floor.
-        let needed = model.estimated_vram_mb.unwrap_or(model.estimated_ram_mb) + guard_mb;
-        if available >= needed {
-            return true;
-        }
-        // Too tight for the GPU path, but a small native model still runs on the CPU above the
-        // same reduced floor `check_model_fit` uses.
-        let cpu_floor = if model.estimated_ram_mb <= 800 {
-            guard_mb.min(512)
-        } else {
-            guard_mb.min(1024)
-        };
-        return available >= model.estimated_ram_mb + cpu_floor;
-    }
-    if let (Some(vram), Some(free)) = (model.estimated_vram_mb, profile.free_vram_mb) {
-        if free >= vram + 256 {
-            return true;
-        }
-        // The card says it needs VRAM this machine does not have free; the CPU path is all
-        // that is left.
-        return available >= model.estimated_ram_mb + CPU_RAM_RESERVE_MB;
-    }
-    available >= model.estimated_ram_mb + CPU_RAM_RESERVE_MB
+    matches!(
+        profile.check_model_fit_with_available(
+            model.estimated_ram_mb,
+            model.estimated_vram_mb,
+            guard_mb,
+            profile.available_ram_mb,
+        ),
+        LoadFitDecision::FitsGpu | LoadFitDecision::FallbackCpu { .. }
+    )
 }
 
 /// Quality of an engine's output, best last: a Piper voice is intelligible, Kokoro is pleasant.
@@ -95,14 +110,14 @@ fn engine_rank(model: &ModelSpec) -> u8 {
 
 /// How good a candidate is: native runtime first (no Python worker), then engine, then the
 /// strongest tier it needs, and finally the smaller checkpoint, which is the faster one.
-fn rank(model: &ModelSpec) -> (u8, u8, u8, i64) {
+fn rank(model: &ModelSpec) -> (u8, u8, u8, std::cmp::Reverse<u64>) {
     let native = u8::from(model.runtime == RuntimeKind::NativeOnnx);
     let tier = model.min_tier as u8;
     (
         native,
         engine_rank(model),
         tier,
-        -(model.estimated_ram_mb as i64),
+        std::cmp::Reverse(model.estimated_ram_mb),
     )
 }
 
@@ -186,16 +201,15 @@ fn toggle_all_models(state: &mut StudioState, _: &mut rune::Tx) {
     state.show_all_models = !state.show_all_models;
 }
 
-/// Stop the running download or export: locally first, so the card reacts immediately, then
-/// tell the daemon too (it owns the job ids it started, such as speech and playback).
+/// Stop the running download or export. These are LOCAL jobs (`pull-*` /
+/// `export-*`): cancelling the local token is the whole operation. Sending
+/// their ids to the daemon as `CancelJob` only produced a confusing
+/// unknown-job error back from a daemon that never registered them.
 fn cancel_active_job(state: &mut StudioState, _: &mut rune::Tx) {
     let job_id = jobs::request_cancel_active_job()
         .or_else(|| jobs::current_progress().map(|progress| progress.job_id));
     match job_id {
         Some(job_id) => {
-            state.send(DaemonRequest::CancelJob {
-                job_id: job_id.clone(),
-            });
             state.message = format!("Cancelling {job_id}...");
         }
         None => state.message = "Nothing to cancel".to_string(),
@@ -467,7 +481,8 @@ fn speed_card(s: &StudioState, st: &StitchTheme) -> El {
         } else {
             speed_20
         };
-        let active = (s.config.default_speed - speed).abs() < f32::EPSILON;
+        // Highlight the daemon's actual speed, not the config on disk.
+        let active = (s.status.speed - speed).abs() < f32::EPSILON;
         pills = pills.child(studio_btn_styled(
             &key,
             label,
@@ -571,7 +586,8 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     let guard_mb = s.config.unified_memory_floor_mb;
     let models_root = PexConfig::models_dir();
     let catalog = super::cached_catalog();
-    let installed = |model: &ModelSpec| model.is_installed(&models_root);
+    let installed_ids = installed_model_ids();
+    let installed = |model: &ModelSpec| installed_ids.contains(&model.id);
     let recommended = recommend(
         hardware,
         catalog,
@@ -1115,12 +1131,12 @@ mod tests {
         rect_in_window(&rt, "cancel-active-job");
 
         click(&mut rt, "cancel-active-job");
-        match rx.try_recv() {
-            Ok(DaemonRequest::CancelJob { job_id }) => {
-                assert_eq!(job_id, "pull-kokoro-82m-int8");
-            }
-            other => panic!("Cancel must ask the daemon to cancel the job, got {other:?}"),
-        }
+        // Local jobs are cancelled via the local token only: the daemon must
+        // NOT receive a CancelJob for an id it never registered.
+        assert!(
+            rx.try_recv().is_err(),
+            "local cancel must not send a daemon CancelJob"
+        );
 
         // The worker clears the progress and asks for one redraw, exactly like the job loop.
         jobs::clear_progress();
@@ -1148,8 +1164,8 @@ mod tests {
 
     /// Restores the user's real config when the test ends, even on panic: tests run in parallel
     /// against one config file, so read-modify-restore holds a lock for the whole test.
-    static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// Shares the lock in `studio::tests` so guards in different test modules
+    /// still serialize against each other.
     struct ConfigGuard {
         path: std::path::PathBuf,
         previous: Option<Vec<u8>>,
@@ -1158,7 +1174,7 @@ mod tests {
 
     impl ConfigGuard {
         fn new() -> Self {
-            let lock = CONFIG_LOCK
+            let lock = crate::studio::tests::CONFIG_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let path = PexConfig::config_path();

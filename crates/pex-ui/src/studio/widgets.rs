@@ -17,7 +17,12 @@ pub fn studio_btn_styled(
 ) -> El {
     el().key(key)
         .role("button")
-        .label(label_txt)
+        // Accessible name excludes decorative leading glyphs (\u{25B6}/\u{2713}/\u{25CF})
+        // that the visual label may carry.
+        .label({
+            let aria = label_txt.trim_start_matches(['\u{25B6}', '\u{2713}', '\u{25CF}', ' ']);
+            if aria.is_empty() { label_txt } else { aria }
+        })
         .hit()
         .px(12.0)
         .py(6.0)

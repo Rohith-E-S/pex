@@ -343,13 +343,14 @@ fn cloned_profile_model(
     {
         return Some(config.default_model.clone());
     }
-    let models_dir = PexConfig::models_dir();
+    // Cached installed-set: this runs per cloned profile per frame.
+    let installed_ids = super::models::installed_model_ids();
     let mut same_engine = catalog
         .iter()
         .filter(|model| model.engine == profile.engine);
     same_engine
         .clone()
-        .find(|model| model.is_installed(&models_dir))
+        .find(|model| installed_ids.contains(&model.id))
         .or_else(|| same_engine.next())
         .map(|model| model.id.clone())
 }

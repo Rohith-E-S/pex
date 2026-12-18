@@ -120,7 +120,7 @@ pex ui --studio                      # Reader · Rules · Voices · Models
 
 ### Mini-player
 
-A 560 × 108 always-available overlay along the bottom edge: current paragraph, pause/resume, previous/next, speed, read-selection, and a jump into Studio. It reuses the running UI instead of stacking duplicates.
+A 560 × 126 always-available overlay along the bottom edge: current paragraph, pause/resume, stop, speed, read-selection, and a jump into Studio. The ✕ button (or `Esc`/`q`) stops speech before closing, so playback never continues unattended after the overlay exits; `s` stops without closing. It reuses the running UI instead of stacking duplicates.
 
 ### Pex Studio
 
@@ -173,7 +173,6 @@ Native models land in `~/.local/share/pex/models/<model-id>/` and are checksum-v
 
 ```bash
 pex models setup-worker f5-tts
-mkdir -p ~/.local/share/pex/models/f5-tts-fp16
 pex voices add narrator --ref ~/voice-samples/narrator.wav \
   --transcript "A short transcript of the reference clip." --engine f5-tts
 pex speak --model f5-tts-fp16 --voice narrator "Cloned voices stay on this machine too."
@@ -277,7 +276,7 @@ pex rules test "kubectl get pods on k8s" --app kitty
 
 ### Sandboxed before-speak hook — `~/.config/pex/pex.config.ts`
 
-A small TypeScript-or-JavaScript file can rewrite, reroute, or skip speech. It runs in an isolated QuickJS runtime with a 16 MB memory cap, a 512 KB stack, and a 200 ms deadline.
+A small TypeScript-or-JavaScript file can rewrite, reroute, or skip speech. It runs in an isolated QuickJS runtime with a 16 MB memory cap, a 512 KB stack, and a 1-second deadline.
 
 ```ts
 interface SpeechContext {
@@ -409,7 +408,7 @@ flowchart LR
 | `pex-core` | Config, curated catalog, hardware tiers, model download + checksums, IPC framing, lifecycle leases, voice profiles, chunk/burst planning |
 | `pex-text` | Markdown/HTML/URL/EPUB/PDF ingestion, text hygiene, rules, bookmarks, sandboxed QuickJS hooks |
 | `pex-audio` | cpal output, resampling, WSOLA time-stretch, transport queue, WAV/MP3/M4B export |
-| `pex-platform` | Active-window detection (Hyprland, Sway, niri, X11), selection capture, MPRIS2, portal probe |
+| `pex-platform` | Active-window detection (Hyprland, Sway, niri, X11), selection capture, MPRIS2 |
 | `pex-daemon` | Unix-socket server, axum HTTP API, worker supervision, speech orchestration |
 | `pex-worker-native` | ONNX worker for Kokoro and Piper, pure-Rust English G2P/tokenizers, misaki/espeak bridge |
 | `pex-ui` | Rune-based mini-player and Studio window |

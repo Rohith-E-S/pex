@@ -57,30 +57,42 @@ pub fn preview_voice(state: &mut StudioState, _: &mut rune::Tx) {
 
 // ------------------------------------------------------------- documents
 
+/// Install captured selection text as the document and speak it. Shared by
+/// the background capture job and the no-worker sync fallback so the two
+/// paths cannot drift apart.
+pub(super) fn apply_captured_selection(
+    state: &mut StudioState,
+    txt: String,
+    app_id: Option<String>,
+) {
+    state.document = ingest::ingest_markdown("Selected text", "Browser / Selection", &txt);
+    state.selected_chapter = 0;
+    state.active_chunk_override = None;
+    state.target.text = txt.clone();
+    state.send(DaemonRequest::Speak {
+        text: txt,
+        model_id: None,
+        voice: Some(state.config.default_voice.clone()),
+        speed: Some(state.config.default_speed),
+        app_id,
+        coalesce: false,
+    });
+    state.message = "Speaking captured selection".into();
+}
+
 pub fn read_selection_into_studio(state: &mut StudioState, tx: &mut rune::Tx) {
     // The portal capture and its fallback subprocess can take seconds; run them off the UI thread.
     if let Some(job_tx) = &state.job_tx {
-        let _ = job_tx.send(StudioJob::CaptureSelection);
-        state.message = "Capturing selection...".into();
+        if job_tx.send(StudioJob::CaptureSelection).is_err() {
+            state.message = "Capture is unavailable (worker stopped)".into();
+        } else {
+            state.message = "Capturing selection...".into();
+        }
         tx.animated();
         return;
     }
     match capture_selected_text() {
-        Ok(Some((txt, app_id))) => {
-            state.document = ingest::ingest_markdown("Selected text", "Browser / Selection", &txt);
-            state.selected_chapter = 0;
-            state.active_chunk_override = None;
-            state.target.text = txt.clone();
-            state.send(DaemonRequest::Speak {
-                text: txt,
-                model_id: None,
-                voice: Some(state.config.default_voice.clone()),
-                speed: Some(state.config.default_speed),
-                app_id,
-                coalesce: false,
-            });
-            state.message = "Speaking captured selection".into();
-        }
+        Ok(Some((txt, app_id))) => apply_captured_selection(state, txt, app_id),
         Ok(None) => {
             state.message = "No selected or copied text found".into();
         }
@@ -90,19 +102,56 @@ pub fn read_selection_into_studio(state: &mut StudioState, tx: &mut rune::Tx) {
     }
 }
 
+/// Expand a leading `~/` against `$HOME` (ingest does not expand it).
+fn expand_home(target: &str) -> String {
+    if let Some(rest) = target.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home)
+            .join(rest)
+            .to_string_lossy()
+            .into_owned();
+    }
+    target.to_string()
+}
+
+/// Whether the load field holds a file/URL source rather than pasted text.
+/// A path-like string (contains `/`, or ends in a known document extension)
+/// counts as a source even when the file does not exist, so a typo'd path
+/// surfaces a load error instead of being read aloud as pasted text.
+fn looks_like_source(target: &str) -> bool {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return true;
+    }
+    if Path::new(target).exists() {
+        return true;
+    }
+    if target.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if target.starts_with("~/") || target.starts_with("./") || target.starts_with("../") {
+        return true;
+    }
+    let lower = target.to_ascii_lowercase();
+    [".md", ".markdown", ".txt", ".epub", ".pdf", ".html", ".htm"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 pub fn load_document(state: &mut StudioState, tx: &mut rune::Tx) {
-    let target = state.target.text.trim().to_string();
+    let target = expand_home(state.target.text.trim());
     if target.is_empty() {
         state.message = "Enter a source path, URL, or paste text".into();
         return;
     }
-    let is_source = Path::new(&target).exists()
-        || target.starts_with("http://")
-        || target.starts_with("https://");
+    let is_source = looks_like_source(&target);
     // Fetching a file or URL blocks on I/O and the network; hand it to the job worker.
     if is_source && let Some(job_tx) = &state.job_tx {
-        let _ = job_tx.send(StudioJob::LoadDocument(target));
-        state.message = "Loading source...".into();
+        if job_tx.send(StudioJob::LoadDocument(target)).is_err() {
+            state.message = "Loading is unavailable (worker stopped)".into();
+        } else {
+            state.message = "Loading source...".into();
+        }
         tx.animated();
         return;
     }
@@ -150,10 +199,12 @@ pub(crate) fn apply_handoff_from(state: &mut StudioState, path: &Path) {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return;
     };
-    let _ = std::fs::remove_file(path);
     let Ok(payload) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return;
     };
+    // Consume the handoff only once it parsed successfully, so a corrupt or
+    // half-written file is not silently destroyed.
+    let _ = std::fs::remove_file(path);
     let text = payload
         .get("text")
         .and_then(|v| v.as_str())
@@ -196,10 +247,10 @@ pub fn speak_chapter(state: &mut StudioState, _: &mut rune::Tx) {
 }
 
 pub fn pause_resume(state: &mut StudioState, _: &mut rune::Tx) {
-    if state.status.playback_state.eq_ignore_ascii_case("playing") {
-        state.send(DaemonRequest::Pause);
-    } else {
-        state.send(DaemonRequest::Resume);
+    use pex_core::ipc::TransportAction;
+    match pex_core::ipc::transport_action(&state.status) {
+        TransportAction::Pause => state.send(DaemonRequest::Pause),
+        TransportAction::Resume | TransportAction::Idle => state.send(DaemonRequest::Resume),
     }
 }
 
@@ -216,12 +267,18 @@ pub fn unload_model(state: &mut StudioState, _: &mut rune::Tx) {
 pub fn export_audio(state: &mut StudioState, format: &'static str) {
     if let Some(tx) = &state.job_tx {
         if let Some(chapter) = state.document.chapters.get(state.selected_chapter) {
-            let _ = tx.send(StudioJob::Export {
-                format,
-                title: chapter.title.clone(),
-                text: chapter.text.clone(),
-            });
-            state.message = "Exporting...".into();
+            if tx
+                .send(StudioJob::Export {
+                    format,
+                    title: chapter.title.clone(),
+                    text: chapter.text.clone(),
+                })
+                .is_err()
+            {
+                state.message = "Export is unavailable (worker stopped)".into();
+            } else {
+                state.message = "Exporting...".into();
+            }
         } else {
             state.message = "There is no chapter to export".into();
         }
@@ -242,8 +299,11 @@ pub fn export_wav(state: &mut StudioState, _: &mut rune::Tx) {
 
 pub fn install_model(state: &mut StudioState, id: &str) {
     if let Some(tx) = &state.job_tx {
-        let _ = tx.send(StudioJob::Install(id.to_string()));
-        state.message = format!("Installing {id}...");
+        if tx.send(StudioJob::Install(id.to_string())).is_err() {
+            state.message = "Install is unavailable (worker stopped)".into();
+        } else {
+            state.message = format!("Installing {id}...");
+        }
     } else {
         state.message = "Install is unavailable in this window".into();
     }
@@ -269,15 +329,14 @@ pub fn set_default_model(state: &mut StudioState, id: &str) {
 }
 
 pub fn install_launcher(state: &mut StudioState, _: &mut rune::Tx) {
-    let result = (|| -> std::io::Result<PathBuf> {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let path = home.join(".local/share/applications/pex.desktop");
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, include_str!("../../../../packaging/pex.desktop"))?;
+    // Same rules as the CLI installer: XDG data dir (never "."), atomic write.
+    let result = (|| -> Result<PathBuf, String> {
+        let path = PexConfig::data_dir().join("applications/pex.desktop");
+        pex_core::config::atomic_write(
+            &path,
+            include_str!("../../../../packaging/pex.desktop").as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(path)
     })();
     state.message = match result {
@@ -286,14 +345,34 @@ pub fn install_launcher(state: &mut StudioState, _: &mut rune::Tx) {
     };
 }
 
-/// Store a new default speed in the in-memory config (persisted by "Save").
-pub fn set_speed(state: &mut StudioState, speed: f32) {
-    state.config.default_speed = speed;
+/// Persist the in-memory config now, reporting failure in the status line.
+/// Speed/offload use this (like model/voice changes already did) so closing
+/// the window right after clicking a pill cannot silently lose the change.
+fn persist_config(state: &mut StudioState, what: &str) {
+    if let Err(error) = state.config.save_to(&PexConfig::config_path()) {
+        state.message = format!("Could not save {what}: {error}");
+    }
 }
 
-/// Store a new idle-offload timeout in the in-memory config (persisted by "Save").
+/// Store a new default speed, persist it immediately, and apply it to the
+/// daemon live (previously the Models pills only changed the saved default,
+/// so clicking one during playback appeared to do nothing).
+pub fn set_speed(state: &mut StudioState, speed: f32) {
+    state.config.default_speed = speed;
+    state.send(DaemonRequest::SetSpeed { speed });
+    // Fresh-load persist (not a whole-config save): if the overlay changed
+    // speed since Studio opened, saving this window's stale in-memory
+    // config would silently revert it.
+    if let Err(error) = crate::daemon::persist_default_speed(speed) {
+        state.message = format!("Could not save speed: {error}");
+    }
+}
+
+/// Store a new idle-offload timeout and persist it immediately (the daemon
+/// hot-reloads config, so no restart is needed for it to take effect).
 pub fn set_idle_offload(state: &mut StudioState, seconds: u64) {
     state.config.idle_unload_secs = seconds;
+    persist_config(state, "idle offload");
 }
 
 // fn-pointer adapters, since the value to set cannot be captured.
@@ -367,19 +446,43 @@ pub fn load_default_rules(state: &mut StudioState, _: &mut rune::Tx) {
 }
 
 pub fn save_configs(state: &mut StudioState, _: &mut rune::Tx) {
-    let result = state
-        .config
-        .save_to(&PexConfig::config_path())
-        .and_then(|_| state.rules.save_to(&RulesConfig::path()));
-    state.message = match result {
-        Ok(()) => "Saved config.toml and rules.toml".into(),
-        Err(e) => format!("Save failed: {e}"),
+    // Attempt both saves and report each: chaining with `and_then` would
+    // hide a rules failure behind a config that was already persisted (and
+    // report a bare "Save failed" after a partial success).
+    let config_result = state.config.save_to(&PexConfig::config_path());
+    let rules_result = state.rules.save_to(&RulesConfig::path());
+    state.message = match (config_result, rules_result) {
+        (Ok(()), Ok(())) => "Saved config.toml and rules.toml".into(),
+        (Ok(()), Err(e)) => format!("Saved config.toml; rules save failed: {e}"),
+        (Err(e), Ok(())) => format!("Saved rules.toml; config save failed: {e}"),
+        (Err(a), Err(b)) => format!("Save failed: config: {a}; rules: {b}"),
     };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_field_distinguishes_paths_from_pasted_text() {
+        // Pasted prose stays paste (even with sentence periods).
+        assert!(!looks_like_source("Hello world. This is a paste."));
+        assert!(!looks_like_source("Read ./notes about text files")); // whitespace wins
+        // Path-like strings are sources even when the file is missing, so a
+        // typo surfaces a load error instead of being read aloud.
+        assert!(looks_like_source("/home/u/books/dune.epub"));
+        assert!(looks_like_source("books/dune.epub"));
+        assert!(looks_like_source("dune.epub"));
+        assert!(looks_like_source("~/books/dune.pdf"));
+        assert!(looks_like_source("./chapter1.md"));
+        assert!(looks_like_source("https://example.com/post"));
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_eq!(
+                expand_home("~/x.md"),
+                PathBuf::from(home).join("x.md").to_string_lossy()
+            );
+        }
+    }
 
     #[test]
     fn studio_consumes_mini_player_handoff_once() {
