@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
-use crate::theme::{hex, stitch_theme};
+use crate::theme::{dark_theme, hex};
 use pex_core::config::PexConfig;
 use pex_core::ipc::{DaemonPhase, DaemonRequest, DaemonStatus};
 use rune::{
@@ -440,9 +440,12 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
-    let st = stitch_theme();
+    let st = dark_theme();
     let phase = phase_progress(s);
-    let preview = active_text_ref(s).map(truncate_preview).unwrap_or_default();
+    let preview = match s.error.as_deref() {
+        Some(error) => truncate_preview(error),
+        None => active_text_ref(s).map(truncate_preview).unwrap_or_default(),
+    };
     let play_label =
         if pex_core::ipc::transport_action(&s.status) == pex_core::ipc::TransportAction::Pause {
             "Pause"

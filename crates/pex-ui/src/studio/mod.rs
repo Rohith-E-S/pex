@@ -25,6 +25,11 @@ mod widgets;
 
 pub use jobs::StudioJob;
 
+/// Serializes tests that write the real bookmarks file (clicking chunks and
+/// restoring positions) so they cannot clobber each other's saved state.
+#[cfg(test)]
+pub(super) static BOOKMARKS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Process-wide cache of the curated model catalog so Studio views and actions never
 /// re-allocate dozens of `ModelSpec` strings per rebuild.
 pub(super) fn cached_catalog() -> &'static [ModelSpec] {
@@ -38,13 +43,23 @@ pub struct StudioState {
     pub status: DaemonStatus,
     pub document: Document,
     pub selected_chapter: usize,
+    /// Single-line source path / URL field.
     pub target: TextEdit,
+    /// Multi-line area for pasting text to read.
+    pub paste_text: TextEdit,
+    /// Which input mode Reader shows: false = file/URL, true = paste text.
+    pub source_paste_mode: bool,
     pub rule_test: TextEdit,
     pub show_all_models: bool,
     pub active_chunk_override: Option<usize>,
     pub rules: RulesConfig,
     pub config: PexConfig,
+    /// True when config.toml exists but could not be parsed: the file is
+    /// preserved and Studio refuses to overwrite it until the user fixes it.
+    pub config_corrupt: bool,
     pub cloned_voices: Vec<VoiceProfile>,
+    /// True while a file drag is hovering over Studio (drop affordance).
+    pub drop_hover: bool,
     pub message: String,
     /// Model id awaiting a second click before its files are deleted.
     pub confirm_remove: Option<String>,
@@ -66,18 +81,36 @@ pub enum StudioTab {
 
 impl Default for StudioState {
     fn default() -> Self {
-        Self::with_config(PexConfig::load_or_default().unwrap_or_default())
+        Self::with_config(PexConfig::default())
     }
 }
 
 impl StudioState {
+    /// Load Studio's on-disk config/rules/voices, surfacing (not swallowing)
+    /// every parse error: Studio can save over all three files, so the user
+    /// must know a file is being treated as empty before they overwrite it.
+    pub fn load() -> Self {
+        match PexConfig::load_or_default() {
+            Ok(config) => Self::build(config, false, Vec::new()),
+            Err(error) => Self::build(
+                PexConfig::default(),
+                true,
+                vec![format!("config.toml could not be loaded ({error})")],
+            ),
+        }
+    }
+
     /// Build the initial state from an already-loaded config, so tests can pass
     /// `PexConfig::default()` instead of reading the developer's on-disk config.
     pub fn with_config(config: PexConfig) -> Self {
-        // Surface (don't silently swallow) rules/voices load errors: Studio
-        // saves overwrite these files, so the user must know a corrupt file
-        // is being treated as empty before they hit Save.
-        let mut load_warnings: Vec<String> = Vec::new();
+        Self::build(config, false, Vec::new())
+    }
+
+    fn build(
+        config_override: PexConfig,
+        config_corrupt: bool,
+        mut load_warnings: Vec<String>,
+    ) -> Self {
         let rules = RulesConfig::load_or_default().unwrap_or_else(|error| {
             load_warnings.push(format!("rules.toml could not be loaded ({error})"));
             RulesConfig::default()
@@ -92,8 +125,8 @@ impl StudioState {
             .iter()
             .any(|model| model.is_installed(&PexConfig::models_dir()));
         let mut status = crate::player::UiState::default().status;
-        if config.default_speed.is_finite() && config.default_speed > 0.0 {
-            status.speed = config.default_speed;
+        if config_override.default_speed.is_finite() && config_override.default_speed > 0.0 {
+            status.speed = config_override.default_speed;
         }
         Self {
             tab: if has_installed_model {
@@ -109,12 +142,16 @@ impl StudioState {
             ),
             selected_chapter: 0,
             target: TextEdit::default(),
+            paste_text: TextEdit::default(),
+            source_paste_mode: false,
             rule_test: TextEdit::default(),
             show_all_models: false,
             active_chunk_override: None,
             rules,
-            config,
+            config: config_override,
+            config_corrupt,
             cloned_voices,
+            drop_hover: false,
             message: if load_warnings.is_empty() {
                 "Ready".into()
             } else {
@@ -140,7 +177,8 @@ impl StudioState {
 
 // -------------------------------------------------------------------- window
 
-fn studio_view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
+fn studio_view(s: &StudioState, cx: &mut Cx<StudioState>) -> El {
+    crate::theme::set_system_dark(cx.system_dark());
     let st = stitch_theme();
     let content = match s.tab {
         StudioTab::Reader => reader::view(s, &st),
@@ -157,6 +195,32 @@ fn studio_view(s: &StudioState, _: &mut Cx<StudioState>) -> El {
         .py(14.0)
         .gap(10.0)
         .fill(st.bg)
+        .on_drop_files(
+            |s: &mut StudioState, files: &[std::path::PathBuf], tx: &mut rune::Tx| {
+                let Some(path) = files.first() else { return };
+                s.tab = StudioTab::Reader;
+                s.target.text = path.display().to_string();
+                s.message = format!("Loading {}...", path.display());
+                actions::load_document(s, tx);
+            },
+        )
+        .on_drop_hover(|s: &mut StudioState, over: bool, _: &mut rune::Tx| {
+            s.drop_hover = over;
+            if over {
+                s.message = "Drop a document to load it".into();
+            }
+        })
+        .accepts_extensions(&["md", "markdown", "txt", "epub", "pdf", "html", "htm"])
+        .on_drop_rejected(
+            |s: &mut StudioState, files: &[std::path::PathBuf], _: &mut rune::Tx| {
+                if let Some(path) = files.first() {
+                    s.message = format!(
+                        "Can't read {} — drop a .md, .txt, .epub, .pdf, or .html file",
+                        path.display()
+                    );
+                }
+            },
+        )
         .child(header::view(s, &st))
         .child(content)
         .child(bar::view(s, &st))

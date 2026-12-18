@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use pex_core::config::{CodeBlockMode, PexConfig};
 use pex_core::ipc::DaemonRequest;
 use pex_core::voices::VoiceStore;
+use pex_text::bookmarks::{Bookmark, BookmarkStore};
 use pex_text::ingest;
 use pex_text::rules::RulesConfig;
+use rune::{FileDialogOptions, Tx};
 
 use crate::capture::capture_selected_text;
 
@@ -70,6 +72,7 @@ pub(super) fn apply_captured_selection(
     state.selected_chapter = 0;
     state.active_chunk_override = None;
     state.target.text = txt.clone();
+    state.paste_text.text = txt.clone();
     state.send(DaemonRequest::Speak {
         text: txt,
         model_id: None,
@@ -140,10 +143,79 @@ fn looks_like_source(target: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+// ------------------------------------------------------------- bookmarks
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn chapter_chunk_count(state: &StudioState) -> usize {
+    super::reader::chapter_chunks(state).len().max(1)
+}
+
+fn bookmark_for(state: &StudioState) -> Result<Option<Bookmark>, String> {
+    let path = BookmarkStore::path();
+    match BookmarkStore::load_from(&path) {
+        Ok(store) => Ok(store.get(&state.document.source).cloned()),
+        Err(error) if path.exists() => Err(error.to_string()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Save the current source's chapter + 1-based chunk position.
+pub(super) fn save_bookmark(state: &StudioState, chunk_one_based: usize) -> Result<(), String> {
+    let path = BookmarkStore::path();
+    let mut store = match BookmarkStore::load_from(&path) {
+        Ok(store) => store,
+        Err(error) if path.exists() => return Err(error.to_string()),
+        Err(_) => BookmarkStore::default(),
+    };
+    store.upsert(Bookmark {
+        source: state.document.source.clone(),
+        chapter_index: state.selected_chapter,
+        sentence_index: chunk_one_based.saturating_sub(1),
+        updated_unix_secs: unix_now(),
+    });
+    store.save_to(&path).map_err(|error| error.to_string())
+}
+
+fn bookmark_resume_message(state: &StudioState, chunk: usize) -> String {
+    format!(
+        "Resumed {} · chapter {} · chunk {}",
+        state.document.title,
+        state.selected_chapter + 1,
+        chunk
+    )
+}
+
+/// Replace the current document and restore its saved chapter/chunk position.
+pub(super) fn apply_loaded_document(state: &mut StudioState, doc: ingest::Document) -> String {
+    let source = doc.source.clone();
+    state.document = doc;
+    state.selected_chapter = 0;
+    state.active_chunk_override = None;
+    match bookmark_for(state) {
+        Ok(Some(bookmark)) if bookmark.chapter_index < state.document.chapters.len() => {
+            state.selected_chapter = bookmark.chapter_index;
+            let chunk = bookmark
+                .sentence_index
+                .saturating_add(1)
+                .clamp(1, chapter_chunk_count(state));
+            state.active_chunk_override = Some(chunk);
+            bookmark_resume_message(state, chunk)
+        }
+        Ok(_) => format!("Loaded {source}"),
+        Err(error) => format!("Loaded {source} · bookmark not restored: {error}"),
+    }
+}
+
 pub fn load_document(state: &mut StudioState, tx: &mut rune::Tx) {
     let target = expand_home(state.target.text.trim());
     if target.is_empty() {
-        state.message = "Enter a source path, URL, or paste text".into();
+        state.message = "Enter a source path or URL, or paste text below".into();
         return;
     }
     let is_source = looks_like_source(&target);
@@ -176,19 +248,64 @@ pub fn load_document(state: &mut StudioState, tx: &mut rune::Tx) {
     };
     match result {
         Ok(doc) if !doc.chapters.is_empty() => {
-            state.message = format!("Loaded {}", doc.source);
-            state.document = doc;
-            state.selected_chapter = 0;
-            state.active_chunk_override = None;
+            if !is_source {
+                state.paste_text.text = target;
+            }
+            state.message = apply_loaded_document(state, doc);
         }
         Ok(_) => state.message = "No readable text found".into(),
         Err(err) => state.message = format!("Could not load source: {err}"),
     }
 }
 
+/// Open the native file picker and load the chosen document.
+pub fn browse_document(_state: &mut StudioState, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Open document".into(),
+        ..Default::default()
+    }
+    .filter(
+        "Documents",
+        &["md", "markdown", "txt", "epub", "pdf", "html", "htm"],
+    );
+    tx.open_file(options, |s: &mut StudioState, result, tx| match result {
+        Ok(Some(path)) => {
+            s.target.text = path.display().to_string();
+            load_document(s, tx);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            s.message =
+                format!("File dialog unavailable ({error}); type a path or drop a file here");
+        }
+    });
+}
+
+/// Load the multi-line paste area as a document.
+pub fn load_pasted(state: &mut StudioState, _: &mut Tx) {
+    let text = state.paste_text.text.clone();
+    if text.trim().is_empty() {
+        state.message = "Paste or type some text to read".into();
+        return;
+    }
+    let doc = ingest::ingest_markdown("Pasted text", "Pasted text", &text);
+    state.message = apply_loaded_document(state, doc);
+}
+
 pub fn select_chapter(state: &mut StudioState, index: usize) {
     state.selected_chapter = index;
     state.active_chunk_override = None;
+    if let Ok(Some(bookmark)) = bookmark_for(state)
+        && bookmark.chapter_index == index
+        && index < state.document.chapters.len()
+    {
+        let chunk = bookmark
+            .sentence_index
+            .saturating_add(1)
+            .clamp(1, chapter_chunk_count(state));
+        state.active_chunk_override = Some(chunk);
+        state.message = bookmark_resume_message(state, chunk);
+    }
 }
 
 /// Consume the Mini-Player handoff payload (`studio_handoff.json`) when Studio boots.
@@ -223,7 +340,8 @@ pub(crate) fn apply_handoff_from(state: &mut StudioState, path: &Path) {
     state.tab = StudioTab::Reader;
     state.document = ingest::ingest_markdown("Captured text", "Mini-Player Handoff", &text);
     state.selected_chapter = 0;
-    state.target.text = text;
+    state.target.text = text.clone();
+    state.paste_text.text = text;
     state.active_chunk_override = (chunk_index > 0).then_some(chunk_index);
     state.message = if chunk_index > 0 {
         format!("Opened from Mini-Player at chunk {chunk_index}")
@@ -234,68 +352,131 @@ pub(crate) fn apply_handoff_from(state: &mut StudioState, path: &Path) {
 
 // -------------------------------------------------------------- playback
 
+/// Play a chapter from `start_chunk` (1-based); shared by chapter Play and
+/// clicking a chunk so both use the same daemon request and bookmark write.
+fn speak_from_chunk(state: &mut StudioState, start_chunk: usize) {
+    let Some(chapter) = state.document.chapters.get(state.selected_chapter).cloned() else {
+        return;
+    };
+    let start = start_chunk.clamp(1, chapter_chunk_count(state));
+    state.active_chunk_override = Some(start);
+    state.send(DaemonRequest::Speak {
+        text: chapter.text.clone(),
+        model_id: None,
+        voice: Some(state.config.default_voice.clone()),
+        speed: Some(state.status.speed),
+        app_id: Some("pex-studio".into()),
+        coalesce: false,
+        start_chunk: Some(start),
+    });
+    let saved = save_bookmark(state, start);
+    let base = if start > 1 {
+        format!("Playing {} from chunk {start}", chapter.title)
+    } else {
+        format!("Speaking {}", chapter.title)
+    };
+    state.message = match saved {
+        Ok(()) => format!("{base} · bookmarked"),
+        Err(error) => format!("{base} · bookmark not saved: {error}"),
+    };
+}
+
 pub fn speak_chapter(state: &mut StudioState, _: &mut rune::Tx) {
-    if let Some(chapter) = state.document.chapters.get(state.selected_chapter) {
-        state.send(DaemonRequest::Speak {
-            text: chapter.text.clone(),
-            model_id: None,
-            voice: Some(state.config.default_voice.clone()),
-            speed: Some(state.status.speed),
-            app_id: Some("pex-studio".into()),
-            coalesce: false,
-            start_chunk: None,
-        });
-        state.message = format!("Speaking {}", chapter.title);
-    }
+    let start = state.active_chunk_override.unwrap_or(1);
+    speak_from_chunk(state, start);
 }
 
-pub fn pause_resume(state: &mut StudioState, _: &mut rune::Tx) {
-    use pex_core::ipc::TransportAction;
-    match pex_core::ipc::transport_action(&state.status) {
-        TransportAction::Pause => state.send(DaemonRequest::Pause),
-        TransportAction::Resume | TransportAction::Idle => state.send(DaemonRequest::Resume),
-    }
-}
-
-pub fn stop_playback(state: &mut StudioState, _: &mut rune::Tx) {
-    state.send(DaemonRequest::Stop);
-}
-
-pub fn unload_model(state: &mut StudioState, _: &mut rune::Tx) {
-    state.send(DaemonRequest::UnloadModel);
+/// Clicking a chunk plays from there (starting speech when idle), not just seeks.
+pub(super) fn play_chunk(state: &mut StudioState, one_based: usize) {
+    speak_from_chunk(state, one_based);
 }
 
 // ---------------------------------------------------------------- export
 
-pub fn export_audio(state: &mut StudioState, format: &'static str) {
+fn start_export_job(
+    state: &mut StudioState,
+    format: &'static str,
+    title: String,
+    text: String,
+    output: PathBuf,
+) {
     if let Some(tx) = &state.job_tx {
-        if let Some(chapter) = state.document.chapters.get(state.selected_chapter) {
-            if tx
-                .send(StudioJob::Export {
-                    format,
-                    title: chapter.title.clone(),
-                    text: chapter.text.clone(),
-                })
-                .is_err()
-            {
-                state.message = "Export is unavailable (worker stopped)".into();
-            } else {
-                state.message = "Exporting...".into();
-            }
+        if tx
+            .send(StudioJob::Export {
+                format,
+                title,
+                text,
+                output: Some(output.clone()),
+            })
+            .is_err()
+        {
+            state.message = "Export is unavailable (worker stopped)".into();
         } else {
-            state.message = "There is no chapter to export".into();
+            state.message = format!("Exporting to {}...", output.display());
         }
     } else {
         state.message = "Export is unavailable in this window".into();
     }
 }
 
-pub fn export_m4b(state: &mut StudioState, _: &mut rune::Tx) {
-    export_audio(state, "m4b");
+/// Export the selected chapter, asking for a destination first so it never
+/// silently replaces an earlier file. Falls back to a unique path when no
+/// native dialog is available.
+pub fn export_audio(state: &mut StudioState, format: &'static str, tx: &mut Tx) {
+    let Some(chapter) = state.document.chapters.get(state.selected_chapter).cloned() else {
+        state.message = "There is no chapter to export".into();
+        return;
+    };
+    if state.job_tx.is_none() {
+        state.message = "Export is unavailable in this window".into();
+        return;
+    }
+    let export_title = if state.document.title == chapter.title {
+        chapter.title.clone()
+    } else {
+        format!("{} - {}", state.document.title, chapter.title)
+    };
+    let text = chapter.text.clone();
+    let default_path = crate::export::suggested_output_path(&export_title, format);
+    let filter_name = if format == "m4b" {
+        "M4B audio"
+    } else {
+        "WAV audio"
+    };
+    let options = FileDialogOptions {
+        title: format!("Export chapter as .{format}"),
+        directory: default_path.parent().map(Path::to_path_buf),
+        file_name: default_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+        ..Default::default()
+    }
+    .filter(filter_name, &[format]);
+    tx.save_file(
+        options,
+        move |s: &mut StudioState, result, _| match result {
+            Ok(Some(path)) => {
+                start_export_job(s, format, export_title.clone(), text.clone(), path);
+            }
+            Ok(None) => s.message = "Export cancelled".into(),
+            Err(error) => {
+                let path = crate::export::unique_output_path(&export_title, format);
+                start_export_job(s, format, export_title.clone(), text.clone(), path.clone());
+                s.message = format!(
+                    "Save dialog unavailable ({error}); exporting to {}",
+                    path.display()
+                );
+            }
+        },
+    );
 }
 
-pub fn export_wav(state: &mut StudioState, _: &mut rune::Tx) {
-    export_audio(state, "wav");
+pub fn export_m4b(state: &mut StudioState, tx: &mut rune::Tx) {
+    export_audio(state, "m4b", tx);
+}
+
+pub fn export_wav(state: &mut StudioState, tx: &mut rune::Tx) {
+    export_audio(state, "wav", tx);
 }
 
 // ---------------------------------------------------------------- models
@@ -313,6 +494,9 @@ pub fn install_model(state: &mut StudioState, id: &str) {
 }
 
 pub fn set_default_model(state: &mut StudioState, id: &str) {
+    if config_save_blocked(state, "default model") {
+        return;
+    }
     state.config.default_model = id.to_string();
     // Keep the selected voice valid for the new model, so switching models never leaves a
     // voice that belongs to another engine highlighted (or nothing highlighted at all).
@@ -332,18 +516,12 @@ pub fn set_default_model(state: &mut StudioState, id: &str) {
 }
 
 pub fn install_launcher(state: &mut StudioState, _: &mut rune::Tx) {
-    // Same destination as the CLI installer (`$XDG_DATA_HOME/applications`),
-    // never `PexConfig::data_dir()` (`.../pex/applications`) or `.`.
+    // Shared with `pex setup`: resolves the real pex executable and uses it
+    // for both Exec= and TryExec=, so the launcher works off PATH too.
     let result = (|| -> Result<PathBuf, String> {
-        let path = PexConfig::desktop_applications_dir()
-            .map_err(|e| e.to_string())?
-            .join("pex.desktop");
-        pex_core::config::atomic_write(
-            &path,
-            include_str!("../../../../packaging/pex.desktop").as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(path)
+        let pex = crate::daemon::find_pex_binary()
+            .ok_or_else(|| "pex executable not found beside pex-ui or on PATH".to_string())?;
+        pex_core::desktop::install_desktop_launcher(&pex).map_err(|e| e.to_string())
     })();
     state.message = match result {
         Ok(path) => format!("Installed launcher at {}", path.display()),
@@ -351,10 +529,26 @@ pub fn install_launcher(state: &mut StudioState, _: &mut rune::Tx) {
     };
 }
 
+/// Refuse to write a config Studio could not parse, so a corrupt-but-recoverable
+/// config.toml is never silently replaced with defaults.
+pub(super) fn config_save_blocked(state: &mut StudioState, what: &str) -> bool {
+    if state.config_corrupt {
+        state.message = format!(
+            "config.toml could not be loaded; refusing to overwrite it ({what} not saved). Fix or remove the file first."
+        );
+        true
+    } else {
+        false
+    }
+}
+
 /// Persist the in-memory config now, reporting failure in the status line.
 /// Speed/offload use this (like model/voice changes already did) so closing
 /// the window right after clicking a pill cannot silently lose the change.
 fn persist_config(state: &mut StudioState, what: &str) {
+    if config_save_blocked(state, what) {
+        return;
+    }
     if let Err(error) = state.config.save_to(&PexConfig::config_path()) {
         state.message = format!("Could not save {what}: {error}");
     }
@@ -367,6 +561,12 @@ pub fn set_speed(state: &mut StudioState, speed: f32) {
     state.config.default_speed = speed;
     state.status.speed = speed;
     state.send(DaemonRequest::SetSpeed { speed });
+    if state.config_corrupt {
+        state.message = format!(
+            "Speed set to {speed}x live; not saved because config.toml could not be loaded"
+        );
+        return;
+    }
     // Fresh-load persist (not a whole-config save): if the overlay changed
     // speed since Studio opened, saving this window's stale in-memory
     // config would silently revert it.
@@ -456,12 +656,22 @@ pub fn save_configs(state: &mut StudioState, _: &mut rune::Tx) {
     // Attempt both saves and report each: chaining with `and_then` would
     // hide a rules failure behind a config that was already persisted (and
     // report a bare "Save failed" after a partial success).
-    let config_result = state.config.save_to(&PexConfig::config_path());
-    let rules_result = state.rules.save_to(&RulesConfig::path());
+    let config_result: Result<(), String> = if state.config_corrupt {
+        Err("config.toml could not be loaded; left unchanged".into())
+    } else {
+        state
+            .config
+            .save_to(&PexConfig::config_path())
+            .map_err(|error| error.to_string())
+    };
+    let rules_result: Result<(), String> = state
+        .rules
+        .save_to(&RulesConfig::path())
+        .map_err(|error| error.to_string());
     state.message = match (config_result, rules_result) {
         (Ok(()), Ok(())) => "Saved config.toml and rules.toml".into(),
         (Ok(()), Err(e)) => format!("Saved config.toml; rules save failed: {e}"),
-        (Err(e), Ok(())) => format!("Saved rules.toml; config save failed: {e}"),
+        (Err(e), Ok(())) => format!("Saved rules.toml; config not saved: {e}"),
         (Err(a), Err(b)) => format!("Save failed: config: {a}; rules: {b}"),
     };
 }
@@ -493,6 +703,71 @@ mod tests {
             );
             assert!(looks_like_source(&expanded));
         }
+    }
+
+    struct RestoreGuard {
+        path: PathBuf,
+        previous: Option<Vec<u8>>,
+    }
+
+    impl RestoreGuard {
+        fn new(path: PathBuf) -> Self {
+            let previous = std::fs::read(&path).ok();
+            Self { path, previous }
+        }
+    }
+
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(bytes) => {
+                    if let Some(parent) = self.path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&self.path, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loaded_document_restores_saved_chapter_and_chunk() {
+        let _lock = crate::studio::BOOKMARKS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = RestoreGuard::new(BookmarkStore::path());
+        let markdown = "# One\n\nFirst paragraph.\n\nSecond paragraph.\n\n# Two\n\nThird paragraph.\n\nFourth paragraph.\n";
+        let document = ingest::ingest_markdown("Book", "restore-test.md", markdown);
+        let mut first = StudioState::with_config(PexConfig::default());
+        first.document = document.clone();
+        first.selected_chapter = 1;
+        save_bookmark(&first, 2).expect("bookmark saved");
+
+        let mut reopened = StudioState::with_config(PexConfig::default());
+        let message = apply_loaded_document(&mut reopened, document);
+        assert_eq!(reopened.selected_chapter, 1);
+        assert_eq!(reopened.active_chunk_override, Some(2));
+        assert!(message.contains("Resumed"), "{message}");
+    }
+
+    #[test]
+    fn corrupt_config_blocks_studio_from_overwriting_it() {
+        let mut state = StudioState::with_config(PexConfig::default());
+        state.config_corrupt = true;
+        assert!(config_save_blocked(&mut state, "default model"));
+        assert!(
+            state.message.contains("refusing to overwrite"),
+            "{}",
+            state.message
+        );
+        // The action path also refuses before touching the config.
+        state.message.clear();
+        set_default_model(&mut state, "piper-en-us-lessac");
+        assert!(!state.message.is_empty());
+        assert_eq!(state.config.default_model, "kokoro-82m-int8");
     }
 
     #[test]
