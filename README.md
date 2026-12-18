@@ -201,15 +201,19 @@ Point any MCP-capable agent at the stdio server:
 }
 ```
 
+`pex mcp` starts the daemon automatically the first time a tool needs it (pass `--no-autostart` to disable that). Tool schemas include per-field descriptions, validation, and MCP annotations (`readOnlyHint`, `destructiveHint`), and errors include actionable hints instead of raw socket failures.
+
 | Tool | Purpose |
 | --- | --- |
-| `speak` | Speak text — `mode`: `interrupt` (default), `enqueue`, or `coalesce` |
+| `speak` | Speak text — `mode`: `interrupt` (default), `enqueue`, or `coalesce`; optional `wait_seconds` (default 30, max 600) |
 | `speak_summary` | Short summary on the default model, tagged with a source |
-| `stop_speaking` | Stop playback immediately |
+| `stop_speaking` | Stop playback immediately and cancel pending synthesis |
+| `pause_speaking` | Pause mid-playback and keep your place |
+| `resume_speaking` | Resume speech paused by `pause_speaking` or ducking |
 | `duck_for_dictation` | Pause playback so a dictation tool can take over |
 | `get_status` | Daemon/model/playback state as JSON |
 | `list_voices` | Curated and cloned voices |
-| `synthesize_file` | Render text to WAV offline |
+| `synthesize_file` | Render text to WAV offline (`~/` paths expanded; never overwrites unless `overwrite=true`) |
 
 ### OpenAI-compatible speech API
 

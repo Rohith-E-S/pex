@@ -1,5 +1,6 @@
 use std::{
     path::{Path, PathBuf},
+    process::{Command as ProcessCommand, Stdio},
     time::Duration,
 };
 
@@ -28,6 +29,35 @@ const DAEMON_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cap on one JSON-RPC line from stdin; an unbounded line would OOM before
 /// it ever reached JSON parsing.
 const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
+/// Cap on how long enqueue/coalesce may wait for current speech to finish.
+const MAX_WAIT_SECS: u64 = 600;
+/// How long to wait for a freshly auto-started daemon to bind its socket.
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Protocol revisions this server understands. MCP clients send the revision
+/// they support in `initialize`; echo it back when supported so newer clients
+/// keep their framing conventions.
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+
+const TOOL_NAMES: &[&str] = &[
+    "speak",
+    "speak_summary",
+    "stop_speaking",
+    "pause_speaking",
+    "resume_speaking",
+    "duck_for_dictation",
+    "get_status",
+    "list_voices",
+    "synthesize_file",
+];
+
+const INSTRUCTIONS: &str = "Pex is a local text-to-speech engine. Use speak to read text aloud \
+(interrupt stops current speech and speaks now; enqueue/coalesce wait for current speech to \
+finish), stop_speaking to stop and cancel, pause_speaking/resume_speaking to pause and continue \
+mid-playback, get_status to check playback, list_voices to discover curated and cloned \
+voices, and synthesize_file to render text to a WAV file. All audio stays on this machine. \
+The Pex daemon is started automatically when a tool needs it.";
 
 /// Model preferred for `speak_summary` when it is installed on disk.
 const SUMMARY_MODEL: &str = "kokoro-82m-int8";
@@ -50,6 +80,9 @@ fn summary_model_id(configured_default: &str) -> String {
 pub struct McpServer {
     socket_path: PathBuf,
     test_synth: bool,
+    /// Executable to spawn as `daemon` when the socket is not answering.
+    /// `None` keeps the server a pure client (useful for tests and embedding).
+    autostart_exe: Option<PathBuf>,
 }
 
 impl McpServer {
@@ -57,7 +90,15 @@ impl McpServer {
         Self {
             socket_path,
             test_synth,
+            autostart_exe: None,
         }
+    }
+
+    /// Start the daemon automatically from this executable when a tool call
+    /// finds no daemon listening. Matches the CLI's autostart behavior.
+    pub fn with_daemon_autostart(mut self, exe: PathBuf) -> Self {
+        self.autostart_exe = Some(exe);
+        self
     }
 
     /// Handle one JSON-RPC request. Notifications have no response.
@@ -66,12 +107,26 @@ impl McpServer {
             Ok(value) => value,
             Err(error) => return Some(rpc_error(Value::Null, -32700, error.to_string())),
         };
+        if !request.is_object() {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: expected a JSON object",
+            ));
+        }
         let id = request.get("id").cloned();
+        if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(rpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "Invalid Request: jsonrpc must be \"2.0\"",
+            ));
+        }
         let Some(method) = request.get("method").and_then(Value::as_str) else {
             return Some(rpc_error(
                 id.unwrap_or(Value::Null),
                 -32600,
-                "Invalid Request",
+                "Invalid Request: missing method",
             ));
         };
         if method == "notifications/initialized" {
@@ -81,28 +136,45 @@ impl McpServer {
         let id = id?;
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let result: anyhow::Result<Value> = match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "pex-mcp", "version": env!("CARGO_PKG_VERSION") }
-            })),
+            "initialize" => {
+                let requested = params.get("protocolVersion").and_then(Value::as_str);
+                let version = requested
+                    .filter(|version| SUPPORTED_PROTOCOL_VERSIONS.contains(version))
+                    .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+                Ok(json!({
+                    "protocolVersion": version,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "pex-mcp", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": INSTRUCTIONS,
+                }))
+            }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(tools_list()),
             "tools/call" => {
                 let Some(name) = params.get("name").and_then(Value::as_str) else {
                     return Some(rpc_error(id, -32602, "Invalid params: missing tool name"));
                 };
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                if !arguments.is_object() {
+                if !TOOL_NAMES.contains(&name) {
                     return Some(rpc_error(
                         id,
                         -32602,
-                        "Invalid params: arguments must be an object",
+                        format!(
+                            "Unknown tool: {name}. Available tools: {}",
+                            TOOL_NAMES.join(", ")
+                        ),
                     ));
                 }
+                let arguments = match params.get("arguments") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(value) if value.is_object() => value.clone(),
+                    Some(_) => {
+                        return Some(rpc_error(
+                            id,
+                            -32602,
+                            "Invalid params: arguments must be an object",
+                        ));
+                    }
+                };
                 match self.call_tool(name, &arguments).await {
                     Ok(value) => Ok(tool_result(value, false)),
                     Err(error) => Ok(tool_result(json!({"error": error.to_string()}), true)),
@@ -119,44 +191,68 @@ impl McpServer {
     /// Read JSON-RPC lines from stdin and write responses to stdout.
     /// Lines are capped at [`MAX_LINE_BYTES`]; an oversized line is drained
     /// to its newline and answered with a parse-class error, keeping the
-    /// stream synchronized for the next request.
+    /// stream synchronized for the next request. Invalid UTF-8 is answered
+    /// with a parse error instead of terminating the server.
     pub async fn serve_stdio(&self) -> anyhow::Result<()> {
         let mut reader = BufReader::new(tokio::io::stdin());
         let mut stdout = tokio::io::stdout();
+        self.serve_stream(&mut reader, &mut stdout).await
+    }
+
+    async fn serve_stream<R, W>(
+        &self,
+        reader: &mut BufReader<R>,
+        stdout: &mut W,
+    ) -> anyhow::Result<()>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
         loop {
-            let mut line = String::new();
-            let read = (&mut reader)
+            let mut bytes = Vec::new();
+            let read = reader
                 .take(MAX_LINE_BYTES)
-                .read_line(&mut line)
+                .read_until(b'\n', &mut bytes)
                 .await?;
             if read == 0 {
                 break;
             }
-            let oversized = line.len() as u64 >= MAX_LINE_BYTES && !line.ends_with('\n');
+            let oversized = bytes.len() as u64 >= MAX_LINE_BYTES && !bytes.ends_with(b"\n");
             if oversized {
                 // Drain the remainder of the line so the next read starts
                 // at a request boundary.
                 let mut sink = Vec::new();
                 loop {
                     sink.clear();
-                    let n = (&mut reader)
-                        .take(64 * 1024)
-                        .read_until(b'\n', &mut sink)
-                        .await?;
+                    let n = reader.take(64 * 1024).read_until(b'\n', &mut sink).await?;
                     if n == 0 || sink.ends_with(b"\n") {
                         break;
                     }
                 }
-                let response = rpc_error(Value::Null, -32700, "request line too large");
-                stdout.write_all(response.as_bytes()).await?;
-                stdout.write_all(b"\n").await?;
-                stdout.flush().await?;
+                write_line(
+                    stdout,
+                    &rpc_error(Value::Null, -32700, "request line too large"),
+                )
+                .await?;
                 continue;
             }
-            if let Some(response) = self.handle_line(&line).await {
-                stdout.write_all(response.as_bytes()).await?;
-                stdout.write_all(b"\n").await?;
-                stdout.flush().await?;
+            let line = match std::str::from_utf8(&bytes) {
+                Ok(line) => line,
+                Err(_) => {
+                    write_line(
+                        stdout,
+                        &rpc_error(Value::Null, -32700, "request is not valid UTF-8"),
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+            // Tolerate blank keep-alive lines between requests.
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(response) = self.handle_line(line).await {
+                write_line(stdout, &response).await?;
             }
         }
         Ok(())
@@ -165,16 +261,36 @@ impl McpServer {
     async fn call_tool(&self, name: &str, args: &Value) -> anyhow::Result<Value> {
         match name {
             "speak" | "speak_summary" => {
+                let allowed: &[&str] = if name == "speak" {
+                    &["text", "mode", "model_id", "voice", "speed", "wait_seconds"]
+                } else {
+                    &[
+                        "summary",
+                        "source",
+                        "model_id",
+                        "voice",
+                        "speed",
+                        "wait_seconds",
+                    ]
+                };
+                reject_unknown_args(args, name, allowed)?;
                 let text = required_string(args, if name == "speak" { "text" } else { "summary" })?;
                 let mode = if name == "speak_summary" {
                     "coalesce"
                 } else {
-                    args.get("mode")
-                        .and_then(Value::as_str)
-                        .unwrap_or("interrupt")
+                    optional_string(args, "mode")?.unwrap_or("interrupt")
                 };
                 if !matches!(mode, "enqueue" | "interrupt" | "coalesce") {
                     anyhow::bail!("mode must be enqueue, interrupt, or coalesce");
+                }
+                let model_id = optional_string(args, "model_id")?;
+                let voice = optional_string(args, "voice")?;
+                let speed = optional_speed(args)?;
+                let wait_seconds = optional_wait_seconds(args)?;
+                if !matches!(mode, "enqueue" | "coalesce") && wait_seconds.is_some() {
+                    anyhow::bail!(
+                        "wait_seconds is only valid with mode \"enqueue\" or \"coalesce\""
+                    );
                 }
                 // Config is only needed to pick the summary model; load it
                 // lazily there and surface corruption instead of silently
@@ -186,46 +302,56 @@ impl McpServer {
                 } else {
                     None
                 };
+                let source = if name == "speak_summary" {
+                    optional_string(args, "source")?.map(str::to_owned)
+                } else {
+                    None
+                };
                 let request = DaemonRequest::Speak {
                     text: text.to_owned(),
-                    model_id: args
-                        .get("model_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or(summary_model),
-                    voice: args.get("voice").and_then(Value::as_str).map(str::to_owned),
-                    speed: optional_speed(args)?,
-                    app_id: (name == "speak_summary")
-                        .then(|| {
-                            args.get("source")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
-                        .flatten(),
+                    model_id: model_id.map(str::to_owned).or(summary_model),
+                    voice: voice.map(str::to_owned),
+                    speed,
+                    app_id: source,
                     coalesce: mode == "coalesce",
                 };
                 // `enqueue` waits for idle (erroring if still busy); `coalesce`
                 // currently behaves the same — it queues after current speech —
                 // while still sending coalesce=true to the daemon.
                 if matches!(mode, "enqueue" | "coalesce") {
-                    self.wait_until_idle(ENQUEUE_WAIT).await?;
+                    let wait = wait_seconds
+                        .map(Duration::from_secs_f64)
+                        .unwrap_or(ENQUEUE_WAIT);
+                    self.wait_until_idle(wait).await?;
                 }
-                daemon_response_json(daemon_call(&self.socket_path, request).await?)
+                daemon_response_json(self.daemon_call(request).await?)
             }
             "stop_speaking" => {
-                daemon_response_json(daemon_call(&self.socket_path, DaemonRequest::Stop).await?)
+                reject_unknown_args(args, name, &[])?;
+                daemon_response_json(self.daemon_call(DaemonRequest::Stop).await?)
+            }
+            "pause_speaking" => {
+                reject_unknown_args(args, name, &[])?;
+                daemon_response_json(self.daemon_call(DaemonRequest::Pause).await?)
+            }
+            "resume_speaking" => {
+                reject_unknown_args(args, name, &[])?;
+                daemon_response_json(self.daemon_call(DaemonRequest::Resume).await?)
             }
             "duck_for_dictation" => {
-                daemon_response_json(daemon_call(&self.socket_path, DaemonRequest::Duck).await?)
+                reject_unknown_args(args, name, &[])?;
+                daemon_response_json(self.daemon_call(DaemonRequest::Duck).await?)
             }
             "get_status" => {
-                let response = daemon_call(&self.socket_path, DaemonRequest::Status).await?;
+                reject_unknown_args(args, name, &[])?;
+                let response = self.daemon_call(DaemonRequest::Status).await?;
                 match response {
                     DaemonResponse::Status(status) => Ok(serde_json::to_value(status)?),
                     other => anyhow::bail!("daemon returned unexpected status response: {other:?}"),
                 }
             }
             "list_voices" => {
+                reject_unknown_args(args, name, &[])?;
                 let custom = VoiceStore::load_or_default()?.voices;
                 let curated: Vec<Value> = curated_catalog()
                     .into_iter()
@@ -240,8 +366,32 @@ impl McpServer {
 
     async fn wait_until_idle(&self, wait: Duration) -> anyhow::Result<()> {
         let deadline = Instant::now() + wait;
+        let mut first = true;
         loop {
-            let status = daemon_call(&self.socket_path, DaemonRequest::Status).await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !first && remaining.is_zero() {
+                anyhow::bail!("{}", busy_message(wait));
+            }
+            // With wait=0 still probe once so "busy" is an actual answer,
+            // not an assumption.
+            let probe_timeout = if first && remaining.is_zero() {
+                DAEMON_CALL_TIMEOUT
+            } else {
+                remaining.min(DAEMON_CALL_TIMEOUT)
+            };
+            first = false;
+            let status = match self
+                .daemon_call_with_timeout(DaemonRequest::Status, probe_timeout)
+                .await
+            {
+                Ok(status) => status,
+                Err(_) if Instant::now() >= deadline && !wait.is_zero() => {
+                    anyhow::bail!("{}", busy_message(wait));
+                }
+                Err(error) => {
+                    return Err(error).context("checking daemon status while waiting for idle");
+                }
+            };
             let busy = match status {
                 // Anything other than a definite idle counts as busy: an
                 // unexpected state string must not become a second speaker.
@@ -253,23 +403,42 @@ impl McpServer {
             if !busy {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                anyhow::bail!("daemon busy");
+            let now = Instant::now();
+            if now >= deadline {
+                anyhow::bail!("{}", busy_message(wait));
             }
-            sleep(SPEAK_POLL_INTERVAL).await;
+            sleep(SPEAK_POLL_INTERVAL.min(deadline.saturating_duration_since(now))).await;
         }
     }
 
     async fn synthesize_file(&self, args: &Value) -> anyhow::Result<Value> {
+        reject_unknown_args(
+            args,
+            "synthesize_file",
+            &[
+                "text",
+                "output_path",
+                "model_id",
+                "voice",
+                "speed",
+                "overwrite",
+            ],
+        )?;
         let text = required_string(args, "text")?;
-        let output_path = PathBuf::from(required_string(args, "output_path")?);
+        let output_path = expand_tilde(required_string(args, "output_path")?);
+        let model_id = optional_string(args, "model_id")?.map(str::to_owned);
+        let voice = optional_string(args, "voice")?.map(str::to_owned);
+        let speed = optional_speed(args)?;
         // Refuse to clobber an existing file unless the caller explicitly
         // opts in with overwrite=true; an MCP client must not be able to
         // truncate arbitrary files via a synthesized path.
-        let overwrite = args
-            .get("overwrite")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let overwrite = optional_bool(args, "overwrite")?.unwrap_or(false);
+        if output_path.is_dir() {
+            anyhow::bail!(
+                "output_path {} is a directory; pass a file path",
+                output_path.display()
+            );
+        }
         if output_path.exists() && !overwrite {
             anyhow::bail!(
                 "output_path {} already exists; pass overwrite=true to replace it",
@@ -280,7 +449,10 @@ impl McpServer {
             && !parent.as_os_str().is_empty()
             && !parent.is_dir()
         {
-            anyhow::bail!("output directory {} does not exist", parent.display());
+            anyhow::bail!(
+                "output directory {} does not exist; create it first",
+                parent.display()
+            );
         }
         // Test-synth mode is a server-side setting only: a tool caller must
         // not be able to bypass real synthesis by passing test_synth=true.
@@ -291,15 +463,7 @@ impl McpServer {
             self.test_synth,
         );
         let synth_result = daemon
-            .synthesize_to_wav(
-                text,
-                args.get("model_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                args.get("voice").and_then(Value::as_str).map(str::to_owned),
-                optional_speed(args)?,
-                &output_path,
-            )
+            .synthesize_to_wav(text, model_id, voice, speed, &output_path)
             .await;
         // Synthesis leases may leave the worker resident until the idle timeout.
         // Force an unload before returning from this one-shot operation.
@@ -310,21 +474,135 @@ impl McpServer {
         }
         Ok(json!({"output_path": output_path, "message": "audio synthesized"}))
     }
+
+    async fn daemon_call(&self, request: DaemonRequest) -> anyhow::Result<DaemonResponse> {
+        self.daemon_call_with_timeout(request, DAEMON_CALL_TIMEOUT)
+            .await
+    }
+
+    async fn daemon_call_with_timeout(
+        &self,
+        request: DaemonRequest,
+        limit: Duration,
+    ) -> anyhow::Result<DaemonResponse> {
+        let exchange = async {
+            let mut socket = self.connect_daemon().await?;
+            write_json_frame(&mut socket, &request).await?;
+            read_json_frame(&mut socket)
+                .await?
+                .ok_or_else(|| anyhow!("daemon closed the connection without a response"))
+        };
+        timeout(limit, exchange)
+            .await
+            .context("timed out waiting for the Pex daemon")?
+    }
+
+    async fn connect_daemon(&self) -> anyhow::Result<UnixStream> {
+        match UnixStream::connect(&self.socket_path).await {
+            Ok(stream) => Ok(stream),
+            Err(first) if daemon_unavailable(&first) => {
+                if let Some(exe) = self.autostart_exe.clone() {
+                    self.start_daemon(&exe).await?;
+                    UnixStream::connect(&self.socket_path)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "connecting to auto-started Pex daemon at {}",
+                                self.socket_path.display()
+                            )
+                        })
+                } else {
+                    anyhow::bail!(
+                        "Pex daemon is not running at {} ({first}). Start it with `pex daemon`, or run `pex mcp` without --no-autostart.",
+                        self.socket_path.display()
+                    )
+                }
+            }
+            Err(error) => Err(error).with_context(|| {
+                format!("connecting to Pex daemon at {}", self.socket_path.display())
+            }),
+        }
+    }
+
+    async fn start_daemon(&self, exe: &Path) -> anyhow::Result<()> {
+        let log_path = PexConfig::data_dir().join("logs/daemon.log");
+        let mut command = ProcessCommand::new(exe);
+        command
+            .arg("daemon")
+            .arg("--socket")
+            .arg(&self.socket_path)
+            .stdin(Stdio::null());
+        if self.test_synth {
+            command.arg("--test-synth");
+        }
+        if let Some(log) = open_log_file(&log_path) {
+            if let Ok(stderr) = log.try_clone() {
+                command.stdout(log);
+                command.stderr(stderr);
+            } else {
+                command.stdout(log);
+            }
+        } else {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        command
+            .spawn()
+            .with_context(|| format!("starting Pex daemon with {}", exe.display()))?;
+        let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+        loop {
+            if UnixStream::connect(&self.socket_path).await.is_ok() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "Pex daemon did not start within {}s (socket {}); check {} or run `pex daemon` in the foreground",
+                    DAEMON_START_TIMEOUT.as_secs(),
+                    self.socket_path.display(),
+                    log_path.display()
+                );
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
-async fn daemon_call(path: &Path, request: DaemonRequest) -> anyhow::Result<DaemonResponse> {
-    let exchange = async {
-        let mut socket = UnixStream::connect(path)
-            .await
-            .with_context(|| format!("Pex daemon is unavailable at {}", path.display()))?;
-        write_json_frame(&mut socket, &request).await?;
-        read_json_frame(&mut socket)
-            .await?
-            .ok_or_else(|| anyhow!("daemon closed the connection without a response"))
-    };
-    timeout(DAEMON_CALL_TIMEOUT, exchange)
-        .await
-        .context("timed out waiting for the Pex daemon")?
+fn daemon_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+fn open_log_file(path: &Path) -> Option<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
+fn busy_message(wait: Duration) -> String {
+    format!(
+        "daemon busy: current speech did not finish within {}s; use mode \"interrupt\" to interrupt it, or call stop_speaking first",
+        wait.as_secs_f64()
+    )
+}
+
+async fn write_line<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    line: &str,
+) -> std::io::Result<()> {
+    writer.write_all(line.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await
 }
 
 /// Validate an optional `speed` argument at the MCP boundary (matching the
@@ -344,11 +622,95 @@ fn optional_speed(args: &Value) -> anyhow::Result<Option<f32>> {
     }
 }
 
+fn optional_wait_seconds(args: &Value) -> anyhow::Result<Option<f64>> {
+    match args.get("wait_seconds") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let secs = value
+                .as_f64()
+                .ok_or_else(|| anyhow!("wait_seconds must be a number"))?;
+            if !secs.is_finite() || !(0.0..=MAX_WAIT_SECS as f64).contains(&secs) {
+                anyhow::bail!("wait_seconds must be between 0 and {MAX_WAIT_SECS}");
+            }
+            Ok(Some(secs))
+        }
+    }
+}
+
+fn optional_string<'a>(args: &'a Value, field: &str) -> anyhow::Result<Option<&'a str>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value)),
+        Some(Value::String(_)) => anyhow::bail!("{field} must not be empty"),
+        Some(other) => anyhow::bail!("{field} must be a string, got {}", value_type(other)),
+    }
+}
+
+fn optional_bool(args: &Value, field: &str) -> anyhow::Result<Option<bool>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(other) => anyhow::bail!("{field} must be a boolean, got {}", value_type(other)),
+    }
+}
+
 fn required_string<'a>(args: &'a Value, field: &str) -> anyhow::Result<&'a str> {
-    args.get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| anyhow!("missing required string argument: {field}"))
+    match args.get(field) {
+        None | Some(Value::Null) => anyhow::bail!("missing required argument: {field}"),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value),
+        Some(Value::String(_)) => anyhow::bail!("{field} must not be empty or whitespace"),
+        Some(other) => anyhow::bail!("{field} must be a string, got {}", value_type(other)),
+    }
+}
+
+fn reject_unknown_args(args: &Value, tool: &str, allowed: &[&str]) -> anyhow::Result<()> {
+    let Some(object) = args.as_object() else {
+        anyhow::bail!("arguments must be an object");
+    };
+    let mut unknown: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort_unstable();
+    if allowed.is_empty() {
+        anyhow::bail!(
+            "{tool} takes no arguments; unexpected: {}",
+            unknown.join(", ")
+        );
+    }
+    anyhow::bail!(
+        "unknown argument(s) for {tool}: {} (allowed: {})",
+        unknown.join(", "),
+        allowed.join(", ")
+    )
+}
+
+fn value_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(path)
 }
 
 fn daemon_response_json(response: DaemonResponse) -> anyhow::Result<Value> {
@@ -360,10 +722,14 @@ fn daemon_response_json(response: DaemonResponse) -> anyhow::Result<Value> {
 }
 
 fn tool_result(value: Value, is_error: bool) -> Value {
-    json!({
+    let mut result = json!({
         "content": [{"type": "text", "text": value.to_string()}],
         "isError": is_error
-    })
+    });
+    if value.is_object() {
+        result["structuredContent"] = value;
+    }
+    result
 }
 
 fn rpc_result(id: Value, result: Value) -> String {
@@ -376,59 +742,164 @@ fn rpc_error(id: Value, code: i32, message: impl Into<String>) -> String {
 }
 
 fn tools_list() -> Value {
-    let string = json!({"type": "string"});
-    let number = json!({"type": "number"});
+    let text = json!({"type": "string", "minLength": 1, "description": "Text to speak aloud"});
+    let text_required = json!({"type": "string", "minLength": 1});
+    let model_id = json!({"type": "string", "minLength": 1, "description": "Catalog model id from list_voices (or an installed model); defaults to the configured model"});
+    let voice = json!({"type": "string", "minLength": 1, "description": "Voice name from list_voices; defaults to the model/config default"});
+    let speed = json!({"type": "number", "minimum": 0.5, "maximum": 3.0, "description": "Playback speed from 0.5 to 3.0 (default 1.0)"});
+    let wait_seconds = json!({"type": "number", "minimum": 0, "maximum": MAX_WAIT_SECS, "description": "For enqueue/coalesce: seconds to wait for current speech to finish before failing (default 30; 0 checks once immediately)"});
+    let mode = json!({
+        "type": "string",
+        "enum": ["enqueue", "interrupt", "coalesce"],
+        "default": "interrupt",
+        "description": "interrupt stops current speech and speaks now; enqueue and coalesce wait for current speech to finish (up to wait_seconds) and then speak"
+    });
     let speak_schema = json!({
         "type": "object",
         "properties": {
-            "text": string,
-            "mode": {"type":"string", "enum":["enqueue", "interrupt", "coalesce"], "default":"interrupt", "description": "interrupt speaks now; enqueue waits until the daemon is idle (up to 30s, then errors 'daemon busy'); coalesce queues after current speech (waits for current speech to finish, then speaks)"},
-            "model_id": string,
-            "voice": string,
-            "speed": number
+            "text": text,
+            "mode": mode,
+            "model_id": model_id,
+            "voice": voice,
+            "speed": speed,
+            "wait_seconds": wait_seconds
         },
-        "required": ["text"]
+        "required": ["text"],
+        "additionalProperties": false
+    });
+    let summary_schema = json!({
+        "type": "object",
+        "properties": {
+            "summary": text_required,
+            "source": {"type": "string", "minLength": 1, "description": "Optional source tag (for example a file path) used by per-app rules"},
+            "model_id": model_id,
+            "voice": voice,
+            "speed": speed,
+            "wait_seconds": wait_seconds
+        },
+        "required": ["summary"],
+        "additionalProperties": false
     });
     let tools = vec![
         tool(
             "speak",
-            "Speak text through Pex. Modes: interrupt (default) speaks now; enqueue waits until idle (up to 30s, then errors if still busy); coalesce queues after current speech — it waits for current speech to finish, then speaks",
+            "Speak text",
+            "Speak text aloud through the Pex daemon. interrupt (default) stops current speech and speaks now; enqueue and coalesce wait for current speech to finish (up to wait_seconds, default 30s) before speaking.",
             speak_schema,
+            false,
+            false,
+            false,
         ),
         tool(
             "speak_summary",
-            "Speak a short summary using kokoro-82m-int8 when installed, otherwise the configured default model. Queues after current speech (waits for current speech to finish, then speaks)",
-            json!({
-                "type":"object", "properties":{"summary":string,"source":string,"model_id":string,"voice":string,"speed":number}, "required":["summary"]
-            }),
+            "Speak a summary",
+            "Speak a short summary using kokoro-82m-int8 when installed, otherwise the configured default model. Waits for current speech to finish (up to wait_seconds, default 30s) and uses source as an optional app/source tag.",
+            summary_schema,
+            false,
+            false,
+            false,
         ),
-        tool("stop_speaking", "Stop current speech", empty_schema()),
+        tool(
+            "stop_speaking",
+            "Stop speaking",
+            "Stop current speech and cancel pending synthesis immediately. Playback cannot be resumed after stop; use pause_speaking to hold your place.",
+            empty_schema(),
+            false,
+            false,
+            true,
+        ),
+        tool(
+            "pause_speaking",
+            "Pause speaking",
+            "Pause current speech mid-playback and keep its position so a long response can be paused and resumed with resume_speaking.",
+            empty_schema(),
+            false,
+            false,
+            true,
+        ),
+        tool(
+            "resume_speaking",
+            "Resume speaking",
+            "Resume speech paused mid-playback by pause_speaking or duck_for_dictation.",
+            empty_schema(),
+            false,
+            false,
+            true,
+        ),
         tool(
             "duck_for_dictation",
-            "Pause playback for duplex dictation",
+            "Duck for dictation",
+            "Pause playback so a dictation tool can take over; same underlying pause as pause_speaking, resume with resume_speaking.",
             empty_schema(),
+            false,
+            false,
+            true,
         ),
-        tool("get_status", "Get Pex daemon status", empty_schema()),
+        tool(
+            "get_status",
+            "Get daemon status",
+            "Get Pex daemon, model, and playback status as JSON.",
+            empty_schema(),
+            true,
+            false,
+            true,
+        ),
         tool(
             "list_voices",
-            "List curated and cloned voices",
+            "List voices",
+            "List curated models with their built-in voices and the user's cloned voices.",
             empty_schema(),
+            true,
+            false,
+            true,
         ),
         tool(
             "synthesize_file",
-            "Synthesize text to a WAV file offline",
+            "Synthesize to file",
+            "Synthesize text to a WAV file offline (without the daemon). A leading ~/ in output_path is expanded. Refuses to replace an existing file unless overwrite=true.",
             json!({
-                "type":"object",
-                "properties":{"text":string,"output_path":string,"model_id":string,"voice":string,"speed":number,"overwrite":{"type":"boolean","description":"Must be true to replace an existing output file (default false)"}},
-                "required":["text","output_path"]
+                "type": "object",
+                "properties": {
+                    "text": text,
+                    "output_path": {"type": "string", "minLength": 1, "description": "Destination WAV path; parent directory must exist. A leading ~/ is expanded."},
+                    "model_id": model_id,
+                    "voice": voice,
+                    "speed": speed,
+                    "overwrite": {"type": "boolean", "default": false, "description": "Must be true to replace an existing output file (default false)"}
+                },
+                "required": ["text", "output_path"],
+                "additionalProperties": false
             }),
+            false,
+            true,
+            false,
         ),
     ];
     json!({"tools": tools})
 }
 
-fn tool(name: &str, description: &str, input_schema: Value) -> Value {
-    json!({"name":name,"description":description,"inputSchema":input_schema})
+fn tool(
+    name: &str,
+    title: &str,
+    description: &str,
+    input_schema: Value,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+) -> Value {
+    json!({
+        "name": name,
+        "title": title,
+        "description": description,
+        "inputSchema": input_schema,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": idempotent,
+            "openWorldHint": false
+        }
+    })
 }
 
 fn empty_schema() -> Value {
@@ -506,8 +977,14 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(value["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(value["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(value["result"]["serverInfo"]["name"], "pex-mcp");
+        assert!(
+            value["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("speak")
+        );
         assert!(
             server
                 .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
@@ -527,13 +1004,211 @@ mod tests {
         )
         .unwrap();
         let tools = value["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), TOOL_NAMES.len());
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, TOOL_NAMES);
         let speak = tools.iter().find(|t| t["name"] == "speak").unwrap();
         assert_eq!(
             speak["inputSchema"]["properties"]["mode"]["default"],
             "interrupt"
         );
         assert_eq!(speak["inputSchema"]["required"][0], "text");
+        assert_eq!(speak["inputSchema"]["additionalProperties"], false);
+        assert_eq!(speak["annotations"]["readOnlyHint"], false);
+        assert!(speak["title"].is_string());
+        for tool in tools {
+            assert_eq!(
+                tool["inputSchema"]["additionalProperties"], false,
+                "{} must reject unknown arguments in its schema",
+                tool["name"]
+            );
+        }
+        let status = tools.iter().find(|t| t["name"] == "get_status").unwrap();
+        assert_eq!(status["annotations"]["readOnlyHint"], true);
+        let synth = tools
+            .iter()
+            .find(|t| t["name"] == "synthesize_file")
+            .unwrap();
+        assert_eq!(synth["annotations"]["destructiveHint"], true);
+    }
+
+    #[tokio::test]
+    async fn initialize_negotiates_protocol_version() {
+        let server = McpServer::new(PathBuf::from("/tmp/not-used"), false);
+        for version in ["2025-06-18", "2025-03-26", "2024-11-05"] {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": version}
+            })
+            .to_string();
+            let value: Value =
+                serde_json::from_str(&server.handle_line(&line).await.unwrap()).unwrap();
+            assert_eq!(value["result"]["protocolVersion"], version);
+        }
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "9999-01-01"}
+        })
+        .to_string();
+        let value: Value = serde_json::from_str(&server.handle_line(&line).await.unwrap()).unwrap();
+        assert_eq!(value["result"]["protocolVersion"], "2025-06-18");
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_and_invalid_requests_follow_jsonrpc() {
+        let server = McpServer::new(PathBuf::from("/tmp/not-used"), false);
+        let value: Value = serde_json::from_str(
+            &server
+                .handle_line(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope"}}"#,
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["error"]["code"], -32602);
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Unknown tool: nope"), "{message}");
+        assert!(message.contains("speak"), "{message}");
+
+        for line in ["not json", r#"{"id":1,"method":"ping"}"#, "[1,2]"] {
+            let value: Value =
+                serde_json::from_str(&server.handle_line(line).await.unwrap()).unwrap();
+            assert!(
+                matches!(value["error"]["code"].as_i64(), Some(-32700 | -32600)),
+                "{line} -> {value}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_arguments_get_helpful_tool_errors() {
+        let server = McpServer::new(PathBuf::from("/tmp/not-used"), false);
+        let result = call(
+            &server,
+            "speak",
+            json!({"text":"hi", "voice_id":"af_heart"}),
+        )
+        .await;
+        let error = result["error"].as_str().unwrap();
+        assert!(
+            error.contains("unknown argument") && error.contains("voice_id"),
+            "{error}"
+        );
+
+        let result = call(&server, "speak", json!({"text":"hi", "model_id": 5})).await;
+        let error = result["error"].as_str().unwrap();
+        assert!(
+            error.contains("model_id") && error.contains("string"),
+            "{error}"
+        );
+
+        let result = call(&server, "speak", json!({"text":"hi", "wait_seconds": 5})).await;
+        assert!(
+            result["error"].as_str().unwrap().contains("wait_seconds"),
+            "{result}"
+        );
+        let result = call(
+            &server,
+            "speak",
+            json!({"text":"hi", "mode":"enqueue", "wait_seconds": 9999}),
+        )
+        .await;
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("between 0 and 600"),
+            "{result}"
+        );
+        let result = call(&server, "get_status", json!({"unexpected": true})).await;
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("takes no arguments"),
+            "{result}"
+        );
+
+        let dir = std::env::temp_dir();
+        let result = call(
+            &server,
+            "synthesize_file",
+            json!({"text":"hi", "output_path": dir}),
+        )
+        .await;
+        assert!(
+            result["error"].as_str().unwrap().contains("is a directory"),
+            "{result}"
+        );
+        let result = call(
+            &server,
+            "synthesize_file",
+            json!({"text":"hi", "output_path": "out.wav", "overwrite": "yes"}),
+        )
+        .await;
+        assert!(
+            result["error"].as_str().unwrap().contains("overwrite")
+                && result["error"].as_str().unwrap().contains("boolean"),
+            "{result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_results_include_structured_content() {
+        let server = McpServer::new(PathBuf::from("/tmp/not-used"), false);
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "list_voices", "arguments": {}}
+        })
+        .to_string();
+        let response: Value =
+            serde_json::from_str(&server.handle_line(&line).await.unwrap()).unwrap();
+        assert!(response["result"]["structuredContent"]["curated"].is_array());
+        let text: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(response["result"]["structuredContent"], text);
+    }
+
+    #[tokio::test]
+    async fn daemon_unavailable_error_is_actionable() {
+        let path = std::env::temp_dir().join(format!(
+            "pex-mcp-missing-{}-{}.sock",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let server = McpServer::new(path.clone(), false);
+        let result = call(&server, "get_status", json!({})).await;
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("not running"), "{error}");
+        assert!(error.contains("pex daemon"), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn stdio_recovers_from_invalid_utf8_and_blank_lines() {
+        let server = McpServer::new(PathBuf::from("/tmp/not-used"), false);
+        let input = b"\xff\xfe not utf8\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        let mut reader = BufReader::new(&input[..]);
+        let mut output = Vec::new();
+        server.serve_stream(&mut reader, &mut output).await.unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let parse_error: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(parse_error["error"]["code"], -32700);
+        let pong: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(pong["result"], json!({}));
     }
 
     #[tokio::test]
@@ -599,7 +1274,9 @@ mod tests {
         let (path, task) = mock_daemon(vec![
             DaemonResponse::Status(Box::new(status())),
             ok("speech queued"),
+            ok("paused"),
             ok("ducked"),
+            ok("resumed"),
         ])
         .await;
         let server = McpServer::new(path.clone(), false);
@@ -614,8 +1291,16 @@ mod tests {
             "speech queued"
         );
         assert_eq!(
+            call(&server, "pause_speaking", json!({})).await["message"],
+            "paused"
+        );
+        assert_eq!(
             call(&server, "duck_for_dictation", json!({})).await["message"],
             "ducked"
+        );
+        assert_eq!(
+            call(&server, "resume_speaking", json!({})).await["message"],
+            "resumed"
         );
         task.await.unwrap();
         let _ = std::fs::remove_file(path);
