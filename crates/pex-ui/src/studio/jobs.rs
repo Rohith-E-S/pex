@@ -42,6 +42,8 @@ pub enum StudioJob {
         format: &'static str,
         title: String,
         text: String,
+        /// Exact destination chosen in the Save dialog, or `None` for a fresh path.
+        output: Option<PathBuf>,
     },
 }
 
@@ -317,7 +319,8 @@ pub fn spawn_worker(jobs: Receiver<StudioJob>, handle: AppHandle<StudioState>) {
                     format,
                     title,
                     text,
-                } => run_export(format, &title, &text, &handle),
+                    output,
+                } => run_export(format, &title, &text, output, &handle),
             }
         }
     });
@@ -342,10 +345,7 @@ fn run_load_document(target: String, seq: u64, handle: AppHandle<StudioState>) {
         tx.animated();
         match result {
             Ok(doc) if !doc.chapters.is_empty() => {
-                s.message = format!("Loaded {}", doc.source);
-                s.document = doc;
-                s.selected_chapter = 0;
-                s.active_chunk_override = None;
+                s.message = super::actions::apply_loaded_document(s, doc);
             }
             Ok(_) => s.message = "No readable text found".into(),
             Err(err) => s.message = format!("Could not load source: {err}"),
@@ -518,10 +518,19 @@ fn run_uninstall(id: &str, handle: &AppHandle<StudioState>) {
             match fallback_default_model(&PexConfig::models_dir(), &id) {
                 Some(next) => {
                     s.config.default_model = next.id.clone();
-                    match s.config.save_to(&PexConfig::config_path()) {
-                        Ok(()) => s.message = format!("Removed {id}; default is now {}", next.id),
-                        Err(error) => {
-                            s.message = format!("Removed {id}; could not save new default: {error}")
+                    if s.config_corrupt {
+                        s.message = format!(
+                            "Removed {id}; config.toml could not be loaded, so the default stays unset until you fix it"
+                        );
+                    } else {
+                        match s.config.save_to(&PexConfig::config_path()) {
+                            Ok(()) => {
+                                s.message = format!("Removed {id}; default is now {}", next.id)
+                            }
+                            Err(error) => {
+                                s.message =
+                                    format!("Removed {id}; could not save new default: {error}")
+                            }
                         }
                     }
                 }
@@ -533,11 +542,17 @@ fn run_uninstall(id: &str, handle: &AppHandle<StudioState>) {
     });
 }
 
-fn run_export(format: &'static str, title: &str, text: &str, handle: &AppHandle<StudioState>) {
+fn run_export(
+    format: &'static str,
+    title: &str,
+    text: &str,
+    output: Option<PathBuf>,
+    handle: &AppHandle<StudioState>,
+) {
     let started = title.to_string();
     handle.update(move |s, _| s.message = format!("Exporting {started}..."));
 
-    let mut job = match ExportJob::start(title, text, format) {
+    let mut job = match ExportJob::start(title, text, format, output) {
         Ok(job) => job,
         Err(error) => {
             handle.update(move |s, _| s.message = format!("Export failed: {error}"));

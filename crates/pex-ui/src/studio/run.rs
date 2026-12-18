@@ -18,7 +18,7 @@ pub fn run_headless(socket: PathBuf, args: Vec<String>) {
         let (action_tx, action_rx) = mpsc::channel::<DaemonRequest>();
         let init_state = StudioState {
             action_tx: Some(action_tx),
-            ..Default::default()
+            ..StudioState::load()
         };
         let app = App::new(studio_spec()).init(move || init_state);
         let actions_socket = socket.clone();
@@ -42,7 +42,7 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
         let mut init_state = StudioState {
             action_tx: Some(action_tx),
             job_tx: Some(job_tx),
-            ..Default::default()
+            ..StudioState::load()
         };
         super::actions::apply_studio_handoff(&mut init_state);
         let app = App::new(studio_spec()).init(move || init_state);
