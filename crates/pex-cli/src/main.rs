@@ -422,6 +422,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                         speed,
                         app_id: None,
                         coalesce: false,
+                        start_chunk: None,
                     },
                 )
                 .await?,
@@ -517,6 +518,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                     speed,
                     app_id: None,
                     coalesce: false,
+                    start_chunk: None,
                 },
             )
             .await?;
@@ -742,6 +744,7 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
                     speed: None,
                     app_id: captured.app.map(|a| a.app_id),
                     coalesce: false,
+                    start_chunk: None,
                 },
             )
             .await?,
