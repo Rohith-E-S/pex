@@ -230,13 +230,13 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                             } else {
                                 s.loading_model.clone()
                             };
-                            if s.status == status
+                            if s.status == *status
                                 && s.error == next_error
                                 && s.loading_model == next_loading_model
                             {
                                 return false;
                             }
-                            s.status = status;
+                            s.status = *status;
                             s.error = next_error;
                             s.loading_model = next_loading_model;
                             tx.animated();

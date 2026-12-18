@@ -75,10 +75,10 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
                     }
                     Ok(DaemonResponse::Status(status)) => {
                         handle.update_if(move |s, tx| {
-                            if s.status == status {
+                            if s.status == *status {
                                 return false;
                             }
-                            s.status = status;
+                            s.status = *status;
                             tx.animated();
                             true
                         });
@@ -105,10 +105,10 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
                     send_sync_request(&socket_for_poll, &DaemonRequest::Status)
                 {
                     poll_handle.update_if(move |s, tx| {
-                        if s.status == status {
+                        if s.status == *status {
                             return false;
                         }
-                        s.status = status;
+                        s.status = *status;
                         tx.animated();
                         true
                     });

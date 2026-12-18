@@ -47,7 +47,10 @@ pub enum DaemonRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
     Ok { message: String },
-    Status(DaemonStatus),
+    // Boxed: DaemonStatus is >200 bytes and this enum is returned by value
+    // on every daemon reply (clippy::large_enum_variant). Serde treats Box
+    // transparently, so the wire format is unchanged.
+    Status(Box<DaemonStatus>),
     Error { message: String },
 }
 
@@ -93,7 +96,36 @@ impl std::fmt::Display for DaemonPhase {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// The transport action a play/pause gesture means for `status`, keyed on
+/// the typed [`DaemonPhase`] (with the legacy `playback_state` string as a
+/// fallback for older daemons). One definition shared by CLI, mini-player
+/// and Studio so the same gesture behaves the same everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportAction {
+    Pause,
+    Resume,
+    /// Neither playing nor paused (idle/loading/synthesizing/...).
+    Idle,
+}
+
+pub fn transport_action(status: &DaemonStatus) -> TransportAction {
+    if status.phase == DaemonPhase::Playing || status.playback_state.eq_ignore_ascii_case("playing")
+    {
+        TransportAction::Pause
+    } else if status.phase == DaemonPhase::Paused
+        || status.playback_state.eq_ignore_ascii_case("paused")
+    {
+        TransportAction::Resume
+    } else {
+        TransportAction::Idle
+    }
+}
+
+fn default_status_speed() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub pid: u32,
     pub loaded_model: Option<String>,
@@ -122,6 +154,35 @@ pub struct DaemonStatus {
     /// Resident memory of the live worker process; `None` while no worker runs.
     #[serde(default)]
     pub worker_rss_mb: Option<u64>,
+    /// The daemon's current playback speed (the value `SetSpeed` last set,
+    /// starting from `config.default_speed`). This is the single source of
+    /// truth every surface displays and cycles from.
+    #[serde(default = "default_status_speed")]
+    pub speed: f32,
+}
+
+impl Default for DaemonStatus {
+    fn default() -> Self {
+        Self {
+            pid: 0,
+            loaded_model: None,
+            worker_pid: None,
+            model_state: String::new(),
+            idle_remaining_secs: None,
+            playback_state: String::new(),
+            current_sentence: 0,
+            total_sentences: 0,
+            audio_stream_active: false,
+            rss_mb: 0,
+            phase: DaemonPhase::default(),
+            preview_text: None,
+            current_chunk: 0,
+            total_chunks: 0,
+            unload_in_secs: None,
+            worker_rss_mb: None,
+            speed: default_status_speed(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,7 +224,10 @@ pub enum WorkerResponse {
     Bye,
 }
 
-const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Largest accepted frame payload (JSON or raw audio) on daemon/worker
+/// sockets. Public so every client enforces the same bound instead of
+/// copying the constant.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 pub async fn write_json_frame<W, T>(writer: &mut W, msg: &T) -> std::io::Result<()>
 where
@@ -218,6 +282,47 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
     Ok(Some(buf))
+}
+
+/// Blocking twin of [`write_json_frame`] for std-socket clients (pex-ui).
+pub fn write_json_frame_sync<W, T>(writer: &mut W, msg: &T) -> std::io::Result<()>
+where
+    W: std::io::Write + ?Sized,
+    T: Serialize,
+{
+    let payload = serde_json::to_vec(msg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+    writer.write_all(&len.to_le_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()
+}
+
+/// Blocking twin of [`read_json_frame`] for std-socket clients (pex-ui).
+pub fn read_json_frame_sync<R, T>(reader: &mut R) -> std::io::Result<Option<T>>
+where
+    R: std::io::Read + ?Sized,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("frame exceeds {MAX_FRAME_BYTES} bytes"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    let val = serde_json::from_slice(&buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(val))
 }
 
 pub fn f32_slice_to_le_bytes(samples: &[f32]) -> Vec<u8> {

@@ -612,6 +612,7 @@ mod tests {
                 total_chunks: 4,
                 unload_in_secs: None,
                 worker_rss_mb: Some(88),
+                speed: 1.0,
             },
             ..Default::default()
         }
