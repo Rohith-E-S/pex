@@ -164,22 +164,22 @@ fn icon_pixmaps(active: bool) -> Vec<IconPixmap> {
     vec![(size, size, pixels)]
 }
 
+/// Menu item ids. `1` and `2` are the transport items; the rest open Pex surfaces.
+const MENU_IDS: [i32; 5] = [1, 2, 3, 4, 5];
+
 fn menu_props(view: TrayView, id: i32) -> HashMap<String, OwnedValue> {
     let mut props = HashMap::new();
-    match id {
-        1 => {
-            let label = if view.paused { "Resume" } else { "Pause" };
-            props.insert("label".into(), own(label));
-            props.insert("enabled".into(), own(view.speaking));
-            props.insert("visible".into(), own(true));
-        }
-        2 => {
-            props.insert("label".into(), own("Stop"));
-            props.insert("enabled".into(), own(view.speaking));
-            props.insert("visible".into(), own(true));
-        }
-        _ => {}
-    }
+    let (label, enabled) = match id {
+        1 => (if view.paused { "Resume" } else { "Pause" }, view.speaking),
+        2 => ("Stop", view.speaking),
+        3 => ("Open Studio", true),
+        4 => ("Read Selection", true),
+        5 => ("Show Mini-Player", true),
+        _ => return props,
+    };
+    props.insert("label".into(), own(label));
+    props.insert("enabled".into(), own(enabled));
+    props.insert("visible".into(), own(true));
     props
 }
 
@@ -190,9 +190,10 @@ fn menu_node(value: (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) -> Owne
 }
 
 fn menu_layout(view: TrayView) -> MenuNode {
-    let pause = (1, menu_props(view, 1), Vec::<OwnedValue>::new());
-    let stop = (2, menu_props(view, 2), Vec::<OwnedValue>::new());
-    let children = vec![menu_node(pause), menu_node(stop)];
+    let children = MENU_IDS
+        .into_iter()
+        .map(|id| menu_node((id, menu_props(view, id), Vec::<OwnedValue>::new())))
+        .collect();
     let root_props = HashMap::new();
     (0, root_props, children)
 }
@@ -323,6 +324,32 @@ impl TrayItem {
     async fn new_tool_tip(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
+/// Launch another Pex surface (Studio, mini-player, read-selection) from the
+/// daemon process: the `pex` binary beside this executable, else on PATH.
+fn spawn_pex(args: &[&str]) -> fdo::Result<()> {
+    use std::process::{Command as ProcessCommand, Stdio};
+    let exe = std::env::current_exe()
+        .ok()
+        .filter(|path| path.file_name().and_then(|n| n.to_str()) == Some("pex"))
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "pex".to_string());
+    let mut command = ProcessCommand::new(exe);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| fdo::Error::Failed(format!("could not launch pex: {error}")))
+}
+
 struct TrayMenu {
     shared: Arc<TrayShared>,
 }
@@ -355,7 +382,7 @@ impl TrayMenu {
         let revision = self.shared.menu_revision.load(Ordering::SeqCst);
         if parent_id == 0 {
             Ok((revision, menu_layout(view)))
-        } else if parent_id == 1 || parent_id == 2 {
+        } else if MENU_IDS.contains(&parent_id) {
             Ok((
                 revision,
                 (parent_id, menu_props(view, parent_id), Vec::new()),
@@ -372,7 +399,13 @@ impl TrayMenu {
         property_names: Vec<String>,
     ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
         let view = self.shared.snapshot();
-        let ids = if ids.is_empty() { vec![0, 1, 2] } else { ids };
+        let ids = if ids.is_empty() {
+            let mut all = vec![0];
+            all.extend(MENU_IDS);
+            all
+        } else {
+            ids
+        };
         ids.into_iter()
             .map(|id| {
                 let mut props = if id == 0 {
@@ -416,6 +449,18 @@ impl TrayMenu {
                 let shared = Arc::clone(&self.shared);
                 tokio::spawn(async move {
                     let _ = shared.stop().await;
+                });
+            }
+            3..=5 => {
+                let shared = Arc::clone(&self.shared);
+                tokio::spawn(async move {
+                    let socket = shared.socket.display().to_string();
+                    let args: Vec<&str> = match id {
+                        3 => vec!["ui", "--studio", "--socket", &socket],
+                        4 => vec!["trigger", "read-selection", "--no-ui", "--socket", &socket],
+                        _ => vec!["ui", "--socket", &socket],
+                    };
+                    let _ = spawn_pex(&args);
                 });
             }
             _ => {}
@@ -612,7 +657,7 @@ mod tests {
             )["label"],
             own("Pause")
         );
-        assert_eq!(paused.2.len(), 2);
+        assert_eq!(paused.2.len(), MENU_IDS.len());
     }
 
     #[test]
@@ -736,7 +781,7 @@ mod tests {
         let (_revision, layout): (u32, MenuNode) =
             menu.call("GetLayout", &(0i32, -1i32)).await.unwrap();
         assert_eq!(layout.0, 0);
-        assert_eq!(layout.2.len(), 2);
+        assert_eq!(layout.2.len(), MENU_IDS.len());
 
         // Left-click Activate should send Pause once the poller sees Playing.
         let item = zbus::Proxy::new(
