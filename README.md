@@ -211,6 +211,12 @@ Point any MCP-capable agent at the stdio server:
 | `list_voices` | Curated and cloned voices |
 | `synthesize_file` | Render text to WAV offline |
 
+### System tray
+
+While the daemon runs — including one auto-started by an MCP tool call — it registers a StatusNotifierItem tray icon on the session bus (Waybar's tray module, Quickshell, etc.). The icon is **dim** when the daemon is idle and **bright** while speech is active (including paused). Left-click toggles pause/resume; the menu has Pause/Resume and Stop, and the tooltip shows the current state.
+
+`pex daemon --no-tray` and `pex serve --no-tray` disable it; headless sessions with no session bus skip it automatically.
+
 ### OpenAI-compatible speech API
 
 ```bash
