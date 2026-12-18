@@ -7,7 +7,7 @@ Exec=pex ui --studio
 TryExec=pex
 Icon=pex
 Terminal=false
-Categories=AudioVideo;Utility;
+Categories=AudioVideo;
 Keywords=tts;speech;read;aloud;voice;
 Actions=ReadSelection;OpenStudio;StopPlayback;
 
