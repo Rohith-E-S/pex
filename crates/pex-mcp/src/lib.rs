@@ -314,6 +314,7 @@ impl McpServer {
                     speed,
                     app_id: source,
                     coalesce: mode == "coalesce",
+                    start_chunk: None,
                 };
                 // `enqueue` waits for idle (erroring if still busy); `coalesce`
                 // currently behaves the same — it queues after current speech —

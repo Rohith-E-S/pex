@@ -164,6 +164,7 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                             speed: None,
                             app_id,
                             coalesce: false,
+                            start_chunk: None,
                         };
                         match send_sync_request(&socket_for_read, &req) {
                             Ok(DaemonResponse::Error { message }) => {

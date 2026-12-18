@@ -364,6 +364,7 @@ fn toggle_playback(s: &UiState) {
                     speed: None,
                     app_id: None,
                     coalesce: false,
+                    start_chunk: None,
                 }
             } else {
                 DaemonRequest::Resume

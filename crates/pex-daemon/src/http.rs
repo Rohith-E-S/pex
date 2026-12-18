@@ -71,8 +71,12 @@ async fn health_handler(State(daemon): State<Arc<PexDaemon>>) -> impl IntoRespon
 }
 
 async fn models_handler() -> impl IntoResponse {
+    // Only advertise models that actually have files on disk: a client that
+    // picks an uninstalled id would otherwise get a confusing synthesis error.
+    let root = pex_core::config::PexConfig::models_dir();
     let data: Vec<_> = curated_catalog()
         .into_iter()
+        .filter(|m| m.is_installed(&root))
         .map(|m| {
             serde_json::json!({
                 "id": m.id,
@@ -151,7 +155,19 @@ async fn speech_handler(
         Ok(res) => res,
         Err(err) => {
             tracing::error!("http speech synthesis failed: {err}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "speech synthesis failed").into_response();
+            let (status, body) = match &err {
+                pex_core::PexError::InsufficientMemory { .. } => {
+                    (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
+                }
+                pex_core::PexError::ModelNotInstalled(_)
+                | pex_core::PexError::UnknownModel(_)
+                | pex_core::PexError::Config(_) => (StatusCode::BAD_REQUEST, err.to_string()),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "speech synthesis failed".to_string(),
+                ),
+            };
+            return (status, body).into_response();
         }
     };
 
