@@ -45,7 +45,7 @@ pub fn preview_voice(state: &mut StudioState, _: &mut rune::Tx) {
         text: "Hello, this is a preview of the selected voice.".into(),
         model_id: Some(state.config.default_model.clone()),
         voice: Some(state.config.default_voice.clone()),
-        speed: Some(state.config.default_speed),
+        speed: Some(state.status.speed),
         app_id: Some("pex-studio".into()),
         coalesce: false,
     });
@@ -73,7 +73,7 @@ pub(super) fn apply_captured_selection(
         text: txt,
         model_id: None,
         voice: Some(state.config.default_voice.clone()),
-        speed: Some(state.config.default_speed),
+        speed: Some(state.status.speed),
         app_id,
         coalesce: false,
     });
@@ -129,7 +129,7 @@ fn looks_like_source(target: &str) -> bool {
     if target.chars().any(char::is_whitespace) {
         return false;
     }
-    if target.starts_with("~/") || target.starts_with("./") || target.starts_with("../") {
+    if target.contains('/') {
         return true;
     }
     let lower = target.to_ascii_lowercase();
@@ -238,7 +238,7 @@ pub fn speak_chapter(state: &mut StudioState, _: &mut rune::Tx) {
             text: chapter.text.clone(),
             model_id: None,
             voice: Some(state.config.default_voice.clone()),
-            speed: Some(state.config.default_speed),
+            speed: Some(state.status.speed),
             app_id: Some("pex-studio".into()),
             coalesce: false,
         });
@@ -329,9 +329,12 @@ pub fn set_default_model(state: &mut StudioState, id: &str) {
 }
 
 pub fn install_launcher(state: &mut StudioState, _: &mut rune::Tx) {
-    // Same rules as the CLI installer: XDG data dir (never "."), atomic write.
+    // Same destination as the CLI installer (`$XDG_DATA_HOME/applications`),
+    // never `PexConfig::data_dir()` (`.../pex/applications`) or `.`.
     let result = (|| -> Result<PathBuf, String> {
-        let path = PexConfig::data_dir().join("applications/pex.desktop");
+        let path = PexConfig::desktop_applications_dir()
+            .map_err(|e| e.to_string())?
+            .join("pex.desktop");
         pex_core::config::atomic_write(
             &path,
             include_str!("../../../../packaging/pex.desktop").as_bytes(),
@@ -359,6 +362,7 @@ fn persist_config(state: &mut StudioState, what: &str) {
 /// so clicking one during playback appeared to do nothing).
 pub fn set_speed(state: &mut StudioState, speed: f32) {
     state.config.default_speed = speed;
+    state.status.speed = speed;
     state.send(DaemonRequest::SetSpeed { speed });
     // Fresh-load persist (not a whole-config save): if the overlay changed
     // speed since Studio opened, saving this window's stale in-memory
@@ -471,16 +475,20 @@ mod tests {
         // Path-like strings are sources even when the file is missing, so a
         // typo surfaces a load error instead of being read aloud.
         assert!(looks_like_source("/home/u/books/dune.epub"));
+        assert!(looks_like_source("/tmp/missing-article"));
         assert!(looks_like_source("books/dune.epub"));
+        assert!(looks_like_source("notes/chapter1"));
         assert!(looks_like_source("dune.epub"));
         assert!(looks_like_source("~/books/dune.pdf"));
         assert!(looks_like_source("./chapter1.md"));
         assert!(looks_like_source("https://example.com/post"));
         if let Some(home) = std::env::var_os("HOME") {
+            let expanded = expand_home("~/notes");
             assert_eq!(
-                expand_home("~/x.md"),
-                PathBuf::from(home).join("x.md").to_string_lossy()
+                expanded,
+                PathBuf::from(home).join("notes").to_string_lossy()
             );
+            assert!(looks_like_source(&expanded));
         }
     }
 

@@ -67,6 +67,7 @@ fn next_chunk(state: &mut StudioState, _: &mut Tx) {
 fn cycle_speed(state: &mut StudioState, _: &mut Tx) {
     let next = crate::daemon::next_speed(state.status.speed);
     state.config.default_speed = next;
+    state.status.speed = next;
     state.send(DaemonRequest::SetSpeed { speed: next });
     state.message = format!("Speed set to {}", speed_label(next));
     if let Err(error) = crate::daemon::persist_default_speed(next) {

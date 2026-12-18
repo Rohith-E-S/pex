@@ -91,13 +91,17 @@ impl StudioState {
         let has_installed_model = curated_catalog()
             .iter()
             .any(|model| model.is_installed(&PexConfig::models_dir()));
+        let mut status = crate::player::UiState::default().status;
+        if config.default_speed.is_finite() && config.default_speed > 0.0 {
+            status.speed = config.default_speed;
+        }
         Self {
             tab: if has_installed_model {
                 StudioTab::Reader
             } else {
                 StudioTab::Models
             },
-            status: crate::player::UiState::default().status,
+            status,
             document: ingest::ingest_markdown(
                 "Welcome to Pex",
                 "Sample text",
@@ -886,6 +890,30 @@ mod tests {
             assert!(
                 (got - want).abs() < f32::EPSILON,
                 "cycled to {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn studio_with_config_seeds_status_speed_and_desktop_dir_is_xdg_apps() {
+        let cfg = PexConfig {
+            default_speed: 1.5,
+            ..PexConfig::default()
+        };
+        let state = StudioState::with_config(cfg);
+        assert!((state.status.speed - 1.5).abs() < f32::EPSILON);
+
+        if let Ok(apps) = PexConfig::desktop_applications_dir() {
+            assert_eq!(
+                apps.file_name().and_then(|n| n.to_str()),
+                Some("applications")
+            );
+            assert_ne!(
+                apps.parent()
+                    .and_then(|n| n.file_name())
+                    .and_then(|n| n.to_str()),
+                Some("pex"),
+                "desktop applications dir must not nest under data_dir()/pex: {apps:?}"
             );
         }
     }

@@ -1127,9 +1127,7 @@ async fn run_setup(requested_model: Option<String>, install_launcher: bool) -> a
 fn install_desktop_launcher() -> anyhow::Result<()> {
     // Never fall back to ".": writing ./applications into the cwd would
     // silently install the launcher wherever setup happened to run.
-    let apps_dir = dirs::data_local_dir()
-        .context("cannot determine the local data dir (set XDG_DATA_HOME or HOME)")?
-        .join("applications");
+    let apps_dir = PexConfig::desktop_applications_dir()?;
     std::fs::create_dir_all(&apps_dir)?;
     let exe = std::env::current_exe()
         .ok()
@@ -1420,7 +1418,7 @@ async fn wait_for_socket(socket: &Path) -> anyhow::Result<()> {
         }
         if tokio::time::Instant::now() >= deadline {
             bail!(
-                "daemon socket {} did not become available within 2 seconds;                  check {} or run `pex daemon` in the foreground",
+                "daemon socket {} did not become available within 2 seconds; check {} or run `pex daemon` in the foreground",
                 socket.display(),
                 daemon_log_path().display()
             );

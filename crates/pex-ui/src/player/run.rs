@@ -182,14 +182,6 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                                     tx.animated();
                                 });
                             }
-                            Ok(DaemonResponse::Ok { .. }) => {
-                                pill_read.update(|s, tx| {
-                                    if s.loading_model.as_deref() == Some("selection") {
-                                        s.loading_model = Some("model".into());
-                                        tx.animated();
-                                    }
-                                });
-                            }
                             Ok(_) => {}
                         }
                     }

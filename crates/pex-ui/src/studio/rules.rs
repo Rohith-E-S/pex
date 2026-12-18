@@ -76,7 +76,7 @@ fn speak_test_phrase(state: &mut StudioState, _: &mut Tx) {
         text,
         model_id: None,
         voice: None,
-        speed: Some(state.config.default_speed),
+        speed: Some(state.status.speed),
         app_id: Some("pex-studio".into()),
         coalesce: false,
     });
