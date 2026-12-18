@@ -60,6 +60,9 @@ enum Commands {
         socket: Option<PathBuf>,
         #[arg(long)]
         test_synth: bool,
+        /// Do not start the Pex daemon automatically if it is not running.
+        #[arg(long)]
+        no_autostart: bool,
     },
     /// Start an OpenAI-compatible local TTS HTTP server (/v1/audio/speech).
     Serve {
@@ -337,9 +340,19 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::Mcp { socket, test_synth } => {
+        Commands::Mcp {
+            socket,
+            test_synth,
+            no_autostart,
+        } => {
             let socket = socket.unwrap_or_else(PexConfig::socket_path);
-            McpServer::new(socket, test_synth).serve_stdio().await
+            let mut server = McpServer::new(socket, test_synth);
+            if !no_autostart {
+                server = server.with_daemon_autostart(
+                    std::env::current_exe().context("locating pex executable")?,
+                );
+            }
+            server.serve_stdio().await
         }
         Commands::Serve {
             bind,
@@ -1507,6 +1520,7 @@ mod tests {
             vec!["pex", "ui"],
             vec!["pex", "ui", "--studio"],
             vec!["pex", "mcp", "--test-synth"],
+            vec!["pex", "mcp", "--no-autostart"],
             vec!["pex", "serve", "--bind", "127.0.0.1:8765", "--test-synth"],
             vec!["pex", "voices", "list"],
             vec![
