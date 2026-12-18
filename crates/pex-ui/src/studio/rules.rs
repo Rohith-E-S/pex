@@ -79,6 +79,7 @@ fn speak_test_phrase(state: &mut StudioState, _: &mut Tx) {
         speed: Some(state.status.speed),
         app_id: Some("pex-studio".into()),
         coalesce: false,
+        start_chunk: None,
     });
     state.message = "Speaking the test phrase".into();
 }
@@ -587,6 +588,7 @@ mod tests {
                 speed,
                 app_id,
                 coalesce,
+                ..
             }) => {
                 assert_eq!(text, "Read k8s aloud");
                 let state = &rt.state;

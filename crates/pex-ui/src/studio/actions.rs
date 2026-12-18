@@ -48,6 +48,7 @@ pub fn preview_voice(state: &mut StudioState, _: &mut rune::Tx) {
         speed: Some(state.status.speed),
         app_id: Some("pex-studio".into()),
         coalesce: false,
+        start_chunk: None,
     });
     state.message = format!(
         "Previewing {} on {}",
@@ -76,6 +77,7 @@ pub(super) fn apply_captured_selection(
         speed: Some(state.status.speed),
         app_id,
         coalesce: false,
+        start_chunk: None,
     });
     state.message = "Speaking captured selection".into();
 }
@@ -241,6 +243,7 @@ pub fn speak_chapter(state: &mut StudioState, _: &mut rune::Tx) {
             speed: Some(state.status.speed),
             app_id: Some("pex-studio".into()),
             coalesce: false,
+            start_chunk: None,
         });
         state.message = format!("Speaking {}", chapter.title);
     }

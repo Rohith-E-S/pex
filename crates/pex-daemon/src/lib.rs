@@ -639,11 +639,11 @@ fn preview_of(text: &str) -> Option<String> {
     Some(preview)
 }
 
-fn chunk_position_message(prefix: &str, audio: &AudioSnapshot) -> String {
+fn chunk_position_message(prefix: &str, audio: &AudioSnapshot, chunk_base: usize) -> String {
     format!(
         "{prefix} {}/{}",
-        audio.current_chunk.min(audio.total_chunks),
-        audio.total_chunks
+        chunk_base + audio.current_chunk.min(audio.total_chunks),
+        chunk_base + audio.total_chunks
     )
 }
 
@@ -656,6 +656,9 @@ struct PhaseTracker {
     /// 1-based chunk currently being synthesized; 0 when nothing is queued.
     synth_chunk: usize,
     synth_total: usize,
+    /// Number of chunks skipped before the queued ones (1-based `start_chunk - 1`),
+    /// so status chunk counters stay aligned with the full chapter plan.
+    chunk_base: usize,
 }
 
 impl PhaseTracker {
@@ -664,6 +667,25 @@ impl PhaseTracker {
         self.preview_text = None;
         self.synth_chunk = 0;
         self.synth_total = 0;
+        self.chunk_base = 0;
+    }
+}
+
+/// What a `Speak` request did: queued audio, skipped by the hook, or nothing readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpeakDisposition {
+    Queued,
+    Skipped,
+    Empty,
+}
+
+impl SpeakDisposition {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Queued => "speech queued",
+            Self::Skipped => "skipped by before-speak hook",
+            Self::Empty => "nothing to speak after cleaning",
+        }
     }
 }
 
@@ -999,7 +1021,8 @@ impl PexDaemon {
         voice: Option<String>,
         speed: Option<f32>,
         app_id: Option<String>,
-    ) -> Result<()> {
+        start_chunk: Option<usize>,
+    ) -> Result<SpeakDisposition> {
         let config = self.refresh_runtime_config().await;
         self.cancel_speech().await;
         {
@@ -1034,7 +1057,7 @@ impl PexDaemon {
         );
         if hook.skip {
             self.reset_phase().await;
-            return Ok(());
+            return Ok(SpeakDisposition::Skipped);
         }
         let cleaned = hook.text;
         let model_id = hook.model_id.unwrap_or(base_model);
@@ -1053,21 +1076,57 @@ impl PexDaemon {
                 )));
             }
         }
-        let plan = plan_chunks_and_bursts(
+        let mut plan = plan_chunks_and_bursts(
             &cleaned,
             config.burst_short_max_chars,
             config.burst_long_window_chars,
         );
         let total_chunks: usize = plan.windows.iter().map(Vec::len).sum();
+        if plan.windows.is_empty() {
+            self.reset_phase().await;
+            return Ok(SpeakDisposition::Empty);
+        }
+        // `start_chunk` is 1-based over the full plan. Reject out-of-range
+        // values instead of silently clamping to the end.
+        let chunk_base = match start_chunk {
+            Some(0) => {
+                self.reset_phase().await;
+                return Err(PexError::Config("chunk numbers start at 1".to_string()));
+            }
+            Some(start) if start > total_chunks => {
+                self.reset_phase().await;
+                return Err(PexError::Config(format!(
+                    "chunk {start} is out of range (1..={total_chunks})"
+                )));
+            }
+            Some(start) => start - 1,
+            None => 0,
+        };
+        if chunk_base > 0 {
+            let mut to_skip = chunk_base;
+            let mut trimmed = Vec::with_capacity(plan.windows.len());
+            for window in plan.windows {
+                if to_skip >= window.len() {
+                    to_skip -= window.len();
+                    continue;
+                }
+                let mut window = window;
+                if to_skip > 0 {
+                    window.drain(..to_skip);
+                    to_skip = 0;
+                }
+                if !window.is_empty() {
+                    trimmed.push(window);
+                }
+            }
+            plan.windows = trimmed;
+        }
         {
             let mut tracker = self.phase.lock().await;
             tracker.preview_text = preview_of(&cleaned);
             tracker.synth_total = total_chunks;
+            tracker.chunk_base = chunk_base;
             tracker.explicit = None;
-        }
-        if plan.windows.is_empty() {
-            self.reset_phase().await;
-            return Ok(());
         }
         let lifecycle = Arc::clone(&self.lifecycle);
         let worker = Arc::clone(&self.worker);
@@ -1084,7 +1143,7 @@ impl PexDaemon {
                 let mut lease = None;
                 for chunk in window {
                     chunk_index += 1;
-                    daemon.phase.lock().await.synth_chunk = chunk_index;
+                    daemon.phase.lock().await.synth_chunk = chunk_base + chunk_index;
                     // Pause-aware backpressure: while paused, release the model
                     // lease (so the pause timer can unload it) and wait before
                     // synthesizing the next chunk. Plain sleeps keep the loop
@@ -1190,7 +1249,7 @@ impl PexDaemon {
             handle: task,
             model_id: speech_model,
         });
-        Ok(())
+        Ok(SpeakDisposition::Queued)
     }
 
     pub async fn handle_request(self: &Arc<Self>, req: DaemonRequest) -> DaemonResponse {
@@ -1202,9 +1261,13 @@ impl PexDaemon {
                 speed,
                 app_id,
                 coalesce: _,
-            } => match self.speak(text, model_id, voice, speed, app_id).await {
-                Ok(()) => DaemonResponse::Ok {
-                    message: "speech queued".into(),
+                start_chunk,
+            } => match self
+                .speak(text, model_id, voice, speed, app_id, start_chunk)
+                .await
+            {
+                Ok(disposition) => DaemonResponse::Ok {
+                    message: disposition.message().into(),
                 },
                 Err(error) => {
                     let message = error.to_string();
@@ -1254,27 +1317,38 @@ impl PexDaemon {
             DaemonRequest::NextChunk => {
                 self.audio.next_paragraph().await;
                 let audio = self.audio.snapshot().await;
+                let base = self.phase.lock().await.chunk_base;
                 DaemonResponse::Ok {
-                    message: chunk_position_message("advanced to chunk", &audio),
+                    message: chunk_position_message("advanced to chunk", &audio, base),
                 }
             }
             DaemonRequest::PrevChunk => {
                 self.audio.prev_paragraph().await;
                 let audio = self.audio.snapshot().await;
+                let base = self.phase.lock().await.chunk_base;
                 DaemonResponse::Ok {
-                    message: chunk_position_message("moved to chunk", &audio),
+                    message: chunk_position_message("moved to chunk", &audio, base),
                 }
             }
             DaemonRequest::SeekChunk { index } => {
-                self.audio.seek_chunk(index).await;
-                let audio = self.audio.snapshot().await;
-                if audio.total_chunks == 0 {
+                let base = self.phase.lock().await.chunk_base;
+                if index <= base {
                     DaemonResponse::Error {
-                        message: "no chunks are queued".into(),
+                        message: format!(
+                            "chunk {index} is before the current playback window; start again from that chunk"
+                        ),
                     }
                 } else {
-                    DaemonResponse::Ok {
-                        message: chunk_position_message("seeked to chunk", &audio),
+                    self.audio.seek_chunk(index - base).await;
+                    let audio = self.audio.snapshot().await;
+                    if audio.total_chunks == 0 {
+                        DaemonResponse::Error {
+                            message: "no chunks are queued".into(),
+                        }
+                    } else {
+                        DaemonResponse::Ok {
+                            message: chunk_position_message("seeked to chunk", &audio, base),
+                        }
                     }
                 }
             }
@@ -1338,21 +1412,30 @@ impl PexDaemon {
                 let phase = self
                     .effective_phase(&lifecycle.state, audio.playback_state, speech_running)
                     .await;
-                let (preview_text, synth_chunk, synth_total) = {
+                let (preview_text, synth_chunk, synth_total, chunk_base) = {
                     let tracker = self.phase.lock().await;
-                    if speech_running {
-                        (
-                            tracker.preview_text.clone(),
-                            tracker.synth_chunk,
-                            tracker.synth_total,
-                        )
-                    } else {
-                        (tracker.preview_text.clone(), 0, 0)
-                    }
+                    // Keep the chunk offset while queued audio is still
+                    // playing after the synthesis task finished, otherwise
+                    // status reverts to 1/N relative to the remaining queue.
+                    let keep_base = speech_running || audio.total_chunks > 0;
+                    (
+                        tracker.preview_text.clone(),
+                        if speech_running {
+                            tracker.synth_chunk
+                        } else {
+                            0
+                        },
+                        if speech_running {
+                            tracker.synth_total
+                        } else {
+                            0
+                        },
+                        if keep_base { tracker.chunk_base } else { 0 },
+                    )
                 };
-                let total_chunks = audio.total_chunks.max(synth_total);
+                let total_chunks = (chunk_base + audio.total_chunks).max(synth_total);
                 let current_chunk = if audio.total_chunks > 0 {
-                    audio.current_chunk
+                    chunk_base + audio.current_chunk
                 } else {
                     synth_chunk
                 };
@@ -1922,6 +2005,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speak_start_chunk_skips_earlier_chunks_and_keeps_full_numbering() {
+        let daemon = daemon();
+        let text = "First paragraph of speech.\n\nSecond paragraph of speech.\n\nThird paragraph of speech.";
+        let response = daemon
+            .handle_request(DaemonRequest::Speak {
+                text: text.into(),
+                model_id: None,
+                voice: None,
+                speed: None,
+                app_id: None,
+                coalesce: false,
+                start_chunk: Some(2),
+            })
+            .await;
+        assert!(matches!(response, DaemonResponse::Ok { .. }));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            let status = status_of(&daemon).await;
+            if status.total_chunks >= 3 && status.current_chunk >= 2 {
+                break status;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "chunk 2 never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(status.total_chunks, 3, "full plan count stays visible");
+        assert_eq!(
+            status.current_chunk, 2,
+            "chunk numbers stay aligned to the chapter"
+        );
+
+        // Seeking to a skipped chunk is refused instead of silently clamping.
+        assert!(matches!(
+            daemon.handle_request(DaemonRequest::SeekChunk { index: 1 }).await,
+            DaemonResponse::Error { ref message } if message.contains("before the current playback window")
+        ));
+
+        // Out-of-range and zero chunk starts are rejected with a clear message.
+        let too_high = daemon
+            .handle_request(DaemonRequest::Speak {
+                text: "Only one chunk here.".into(),
+                model_id: None,
+                voice: None,
+                speed: None,
+                app_id: None,
+                coalesce: false,
+                start_chunk: Some(9),
+            })
+            .await;
+        assert!(
+            matches!(too_high, DaemonResponse::Error { ref message } if message.contains("out of range"))
+        );
+        let zero = daemon
+            .handle_request(DaemonRequest::Speak {
+                text: "Only one chunk here.".into(),
+                model_id: None,
+                voice: None,
+                speed: None,
+                app_id: None,
+                coalesce: false,
+                start_chunk: Some(0),
+            })
+            .await;
+        assert!(
+            matches!(zero, DaemonResponse::Error { ref message } if message.contains("start at 1"))
+        );
+    }
+
+    #[tokio::test]
     async fn long_pause_unloads_model_and_resume_reloads_it() {
         let config = PexConfig {
             idle_unload_secs: 60,
@@ -1943,6 +2098,7 @@ mod tests {
                     speed: None,
                     app_id: None,
                     coalesce: false,
+                    start_chunk: None,
                 })
                 .await,
             DaemonResponse::Ok { .. }
@@ -2014,6 +2170,7 @@ mod tests {
                     speed: None,
                     app_id: None,
                     coalesce: false,
+                    start_chunk: None,
                 })
                 .await,
             DaemonResponse::Ok { .. }
@@ -2074,6 +2231,7 @@ mod tests {
                     speed: None,
                     app_id: None,
                     coalesce: false,
+                    start_chunk: None,
                 })
                 .await,
             DaemonResponse::Ok { .. }
@@ -2101,6 +2259,7 @@ mod tests {
                 speed: None,
                 app_id: None,
                 coalesce: false,
+                start_chunk: None,
             })
             .await;
         assert!(matches!(response, DaemonResponse::Ok { .. }));
@@ -2113,6 +2272,7 @@ mod tests {
                     speed: None,
                     app_id: None,
                     coalesce: false,
+                    start_chunk: None,
                 })
                 .await,
             DaemonResponse::Ok { .. }
@@ -2325,7 +2485,7 @@ mod tests {
                 .contains("unsupported response_format")
         );
 
-        // Synthesis failures are 500 with a generic body (no internal detail).
+        // A bad model is a client error with an actionable message, not an opaque 500.
         let payload = serde_json::to_vec(&serde_json::json!({
             "model": "no-such-model",
             "input": "Hello.",
@@ -2339,10 +2499,9 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let body = resp.text().await.unwrap();
-        assert_eq!(body, "speech synthesis failed");
-        assert!(!body.contains("no-such-model"));
+        assert!(body.contains("unknown model id"), "body: {body}");
         srv.abort();
     }
 }
