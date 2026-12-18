@@ -101,8 +101,8 @@ pex ui --studio                      # Reader · Rules · Voices · Models
 | `pex setup` | First-run: model download, `config.toml`, `rules.toml`, desktop launcher |
 | `pex doctor [--json]` | Hardware tier, recommended models, worker discovery |
 | `pex speak [TEXT] [--stdin]` | Speak now; auto-starts the daemon (`--no-autostart` to forbid) |
-| `pex read <PATH\|URL> [--chapter N] [--resume]` | Read a document aloud through the daemon |
-| `pex synth --input <PATH\|URL> --output <FILE>` | Offline render to `.wav`, `.mp3`, or chaptered `.m4b` |
+| `pex read <PATH\|URL> [--chapter N] [--resume]` | Read a document aloud through the daemon (`--chapter` is 1-based) |
+| `pex synth --input <PATH\|URL> --output <FILE>` | Offline render to `.wav`, `.mp3`, or chaptered `.m4b` (use `--chapter N`, 1-based, for one chapter) |
 | `pex ui [--studio]` | Mini-player overlay or full Studio window |
 | `pex trigger <action>` | `read-selection`, `toggle`, `duck`, `stop`, `next`, `prev`, `unload` |
 | `pex status [--json]` | Model, playback, paragraph, audio stream, RSS, idle countdown |
@@ -217,7 +217,7 @@ Point any MCP-capable agent at the stdio server:
 
 ### System tray
 
-While the daemon runs — including one auto-started by an MCP tool call — it registers a StatusNotifierItem tray icon on the session bus (Waybar's tray module, Quickshell, etc.). The icon is **dim** when the daemon is idle and **bright** while speech is active (including paused). Left-click toggles pause/resume; the menu has Pause/Resume and Stop, and the tooltip shows the current state.
+While the daemon runs — including one auto-started by an MCP tool call — it registers a StatusNotifierItem tray icon on the session bus (Waybar's tray module, Quickshell, etc.). The icon is **dim** when the daemon is idle and **bright** while speech is active (including paused). Left-click toggles pause/resume; the menu has Pause/Resume, Stop, Open Studio, Read Selection, and Show Mini-Player, and the tooltip shows the current state.
 
 `pex daemon --no-tray` and `pex serve --no-tray` disable it; headless sessions with no session bus skip it automatically.
 

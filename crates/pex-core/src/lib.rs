@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod chunking;
 pub mod config;
+pub mod desktop;
 pub mod download;
 pub mod hardware;
 pub mod ipc;

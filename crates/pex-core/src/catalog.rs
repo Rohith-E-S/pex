@@ -57,6 +57,30 @@ impl ModelSpec {
     }
 }
 
+impl EngineKind {
+    /// Directory / CLI slug for Python sidecar engines; `None` for native ONNX engines.
+    pub fn worker_slug(self) -> Option<&'static str> {
+        match self {
+            Self::F5Tts => Some("f5-tts"),
+            Self::Chatterbox => Some("chatterbox"),
+            Self::Qwen3Tts => Some("qwen3"),
+            Self::Kokoro | Self::Piper => None,
+        }
+    }
+}
+
+impl std::fmt::Display for EngineKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Kokoro => "Kokoro",
+            Self::Piper => "Piper",
+            Self::F5Tts => "F5-TTS",
+            Self::Chatterbox => "Chatterbox",
+            Self::Qwen3Tts => "Qwen3-TTS",
+        })
+    }
+}
+
 pub fn curated_catalog() -> Vec<ModelSpec> {
     vec![
         ModelSpec {

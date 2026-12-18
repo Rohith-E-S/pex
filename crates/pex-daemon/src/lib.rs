@@ -430,12 +430,7 @@ async fn build_python_worker_command(engine: EngineKind) -> Result<Command> {
         tokio::fs::write(&script_path, EMBEDDED_PY_WORKER).await?;
     }
 
-    let engine_slug = match engine {
-        EngineKind::F5Tts => "f5-tts",
-        EngineKind::Chatterbox => "chatterbox",
-        EngineKind::Qwen3Tts => "qwen3",
-        _ => "default",
-    };
+    let engine_slug = engine.worker_slug().unwrap_or("default");
     let venv_python = PexConfig::venvs_dir()
         .join(engine_slug)
         .join("bin")
