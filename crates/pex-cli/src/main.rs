@@ -16,7 +16,7 @@ use pex_core::{
     download::{install_model, uninstall_model},
     hardware::{HardwareProfile, HardwareTier},
     ipc::{DaemonRequest, DaemonResponse, DaemonStatus, read_json_frame, write_json_frame},
-    voices::{VoiceProfile, VoiceStore},
+    voices::VoiceStore,
 };
 use pex_daemon::{PexDaemon, http::serve_http_on};
 use pex_mcp::McpServer;
@@ -936,24 +936,6 @@ fn handle_voices(command: VoicesCommand) -> anyhow::Result<()> {
             transcript,
             engine,
         } => {
-            if !reference_audio.is_file() {
-                bail!("reference audio not found: {}", reference_audio.display());
-            }
-            let ext_ok = reference_audio
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| {
-                    ["wav", "mp3", "flac", "ogg", "m4a"].contains(&e.to_ascii_lowercase().as_str())
-                });
-            if !ext_ok {
-                bail!(
-                    "reference audio must be a .wav, .mp3, .flac, .ogg, or .m4a file: {}",
-                    reference_audio.display()
-                );
-            }
-            if std::fs::metadata(&reference_audio).is_ok_and(|m| m.len() == 0) {
-                bail!("reference audio is empty: {}", reference_audio.display());
-            }
             let engine_kind = match engine.to_ascii_lowercase().as_str() {
                 "f5-tts" | "f5" => EngineKind::F5Tts,
                 "chatterbox" => EngineKind::Chatterbox,
@@ -962,23 +944,18 @@ fn handle_voices(command: VoicesCommand) -> anyhow::Result<()> {
                     "unsupported cloning engine '{other}' (expected f5-tts, chatterbox, qwen3-tts)"
                 ),
             };
-            let slug = name
-                .to_ascii_lowercase()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect::<String>()
-                .trim_matches('-')
-                .to_string();
-            if slug.is_empty() {
-                bail!("voice name must contain at least one letter or digit: {name:?}");
-            }
-            if let Some(existing) = store.get(&slug).or_else(|| store.get(&name)) {
-                bail!(
-                    "a voice named '{}' already exists; remove it first (`pex voices remove {}`)",
-                    existing.name,
-                    existing.id
-                );
-            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let profile = pex_core::voices::build_cloned_profile(
+                &store,
+                &name,
+                &reference_audio,
+                transcript,
+                engine_kind,
+                now,
+            )?;
             if let Some(slug) = engine_kind.worker_slug()
                 && !PexConfig::venvs_dir().join(slug).exists()
             {
@@ -986,18 +963,7 @@ fn handle_voices(command: VoicesCommand) -> anyhow::Result<()> {
                     "note: the {engine_kind} worker is not provisioned yet; run `pex models setup-worker {slug}` before speaking with this voice"
                 );
             }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            store.upsert(VoiceProfile {
-                id: slug,
-                name: name.clone(),
-                engine: engine_kind,
-                reference_audio: reference_audio.canonicalize().unwrap_or(reference_audio),
-                reference_text: transcript,
-                created_unix_secs: now,
-            });
+            store.upsert(profile);
             store.save_to(&path).context("saving voices.json")?;
             println!("Saved voice '{}' to {}", name, path.display());
             Ok(())

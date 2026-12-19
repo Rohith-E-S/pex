@@ -127,8 +127,8 @@ A 560 × 126 always-available overlay along the bottom edge: current paragraph, 
 The full desktop window, organized into four tabs:
 
 - **Reader** — browse for or drop a document file, enter a URL, or switch to the multi-line paste box; chapter list with word counts; click any chunk to play from there; resumes your last chapter and chunk; capture the current selection; export the selected chapter to a destination you choose.
-- **Rules** — edit pronunciation and per-app behavior without touching TOML by hand.
-- **Voices** — audition curated voices, set the default, manage cloned profiles.
+- **Rules** — add and remove pronunciation and per-app rules, live preview and tester for what will be spoken, validation warnings for invalid rules.
+- **Voices** — audition curated voices, set the default, add and remove cloned profiles (name, reference clip, transcript, engine).
 - **Models** — hardware guard, install one default model, delete models you no longer need, choose the idle-offload window, install the desktop launcher.
 
 ### Reading pipeline
