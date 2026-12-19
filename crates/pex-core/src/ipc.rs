@@ -13,6 +13,10 @@ pub enum DaemonRequest {
         app_id: Option<String>,
         #[serde(default)]
         coalesce: bool,
+        /// Optional 1-based chunk to start at (skips earlier chunks of the
+        /// cleaned text's plan). Used by Studio's "play from this chunk".
+        #[serde(default)]
+        start_chunk: Option<usize>,
     },
     Pause,
     Resume,
