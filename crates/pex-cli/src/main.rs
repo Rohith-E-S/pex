@@ -9,7 +9,8 @@ use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use pex_core::{
     catalog::{
-        EngineKind, curated_catalog, find_model, installed_models, recommended_models_for_tier,
+        EngineKind, RuntimeKind, curated_catalog, find_model, installed_models,
+        recommended_models_for_tier,
     },
     config::PexConfig,
     download::{install_model, uninstall_model},
@@ -109,6 +110,7 @@ enum Commands {
         text: Vec<String>,
         #[arg(long, value_name = "FILE_OR_URL", conflicts_with = "text")]
         input: Option<String>,
+        /// 1-based chapter number to render (default: whole document).
         #[arg(long)]
         chapter: Option<usize>,
         #[arg(long, value_name = "OUT")]
@@ -125,6 +127,7 @@ enum Commands {
     /// Read a document (MD, TXT, EPUB, PDF, HTML, URL) aloud via the daemon.
     Read {
         target: String,
+        /// 1-based chapter number (default: first chapter, or the saved chapter with --resume).
         #[arg(long)]
         chapter: Option<usize>,
         #[arg(long)]
@@ -289,6 +292,21 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Some(command) => run(command).await,
         None => print_quickstart().await,
+    }
+}
+
+/// Convert a user-facing 1-based chapter number into a 0-based index.
+fn resolve_chapter_index(chapter: Option<usize>, chapter_count: usize) -> anyhow::Result<usize> {
+    match chapter {
+        Some(0) => bail!("chapter numbers start at 1"),
+        Some(number) => {
+            let index = number - 1;
+            if index >= chapter_count {
+                bail!("chapter {number} is out of range (1..={chapter_count})");
+            }
+            Ok(index)
+        }
+        None => Ok(0),
     }
 }
 
@@ -484,22 +502,26 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                     (BookmarkStore::default(), false)
                 }
             };
-            let chapter_idx = if let Some(idx) = chapter {
-                idx
-            } else if resume {
+            let saved = if resume && chapter.is_none() {
                 bookmarks
                     .get(&doc.source)
-                    .map(|b| b.chapter_index)
-                    .unwrap_or(0)
+                    .filter(|b| b.chapter_index < doc.chapters.len())
+            } else {
+                None
+            };
+            let chapter_idx = if chapter.is_some() {
+                resolve_chapter_index(chapter, doc.chapters.len())?
+            } else if let Some(bookmark) = saved {
+                bookmark.chapter_index
             } else {
                 0
             };
-            let selected = doc.chapters.get(chapter_idx).ok_or_else(|| {
-                anyhow!(
-                    "chapter index {chapter_idx} out of range (0..{})",
-                    doc.chapters.len()
-                )
-            })?;
+            let resume_sentence = saved.map_or(0, |b| b.sentence_index);
+            let start_chunk = (resume_sentence > 0).then_some(resume_sentence + 1);
+            let selected = doc
+                .chapters
+                .get(chapter_idx)
+                .expect("chapter index validated above");
             let socket = socket.unwrap_or_else(PexConfig::socket_path);
             ensure_daemon(&socket, !no_autostart).await?;
             println!(
@@ -518,7 +540,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                     speed,
                     app_id: None,
                     coalesce: false,
-                    start_chunk: None,
+                    start_chunk,
                 },
             )
             .await?;
@@ -532,7 +554,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             bookmarks.upsert(Bookmark {
                 source: doc.source.clone(),
                 chapter_index: chapter_idx,
-                sentence_index: 0,
+                sentence_index: resume_sentence,
                 updated_unix_secs: now,
             });
             if bookmarks_saveable {
@@ -644,9 +666,24 @@ async fn send_simple(socket: Option<PathBuf>, request: DaemonRequest) -> anyhow:
 }
 
 async fn send_request(socket: &Path, request: DaemonRequest) -> anyhow::Result<DaemonResponse> {
-    let mut stream = UnixStream::connect(socket)
-        .await
-        .with_context(|| format!("connecting to daemon socket {}", socket.display()))?;
+    let mut stream = match UnixStream::connect(socket).await {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            bail!(
+                "Pex daemon is not running (socket {} is unavailable); run `pex daemon` in the background, or `pex speak` / `pex ui` starts it automatically",
+                socket.display()
+            );
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("connecting to daemon socket {}", socket.display()));
+        }
+    };
     write_json_frame(&mut stream, &request)
         .await
         .context("sending daemon request")?;
@@ -885,7 +922,7 @@ fn handle_voices(command: VoicesCommand) -> anyhow::Result<()> {
             println!("Cloned voices ({}):", store.voices.len());
             for v in &store.voices {
                 println!(
-                    "  {} ({:?}) -> {}",
+                    "  {} ({}) -> {}",
                     v.name,
                     v.engine,
                     v.reference_audio.display()
@@ -940,6 +977,13 @@ fn handle_voices(command: VoicesCommand) -> anyhow::Result<()> {
                     "a voice named '{}' already exists; remove it first (`pex voices remove {}`)",
                     existing.name,
                     existing.id
+                );
+            }
+            if let Some(slug) = engine_kind.worker_slug()
+                && !PexConfig::venvs_dir().join(slug).exists()
+            {
+                eprintln!(
+                    "note: the {engine_kind} worker is not provisioned yet; run `pex models setup-worker {slug}` before speaking with this voice"
                 );
             }
             let now = std::time::SystemTime::now()
@@ -1109,7 +1153,7 @@ async fn run_setup(requested_model: Option<String>, install_launcher: bool) -> a
         println!("Model '{}' is already installed.", spec.id);
     } else {
         println!(
-            "Downloading {} (~{} MB RAM)...",
+            "Downloading {} (model needs about {} MB RAM at runtime)...",
             spec.display_name, spec.estimated_ram_mb
         );
         install_model(&spec, &PexConfig::models_dir())
@@ -1146,53 +1190,30 @@ async fn run_setup(requested_model: Option<String>, install_launcher: bool) -> a
     println!("Setup complete! Try:");
     println!("  pex speak \"Hello from Pex!\"");
     println!("  pex ui --studio");
-    println!(
-        "  Omarchy keybind (~/.config/hypr/bindings.lua): o.bind(\"SUPER + ALT + R\", \"Read selection with Pex\", \"pex trigger read-selection\")"
-    );
+    if omarchy_desktop() {
+        println!(
+            "  Omarchy keybind (~/.config/hypr/bindings.lua): o.bind(\"SUPER + ALT + R\", \"Read selection with Pex\", \"pex trigger read-selection\")"
+        );
+    } else {
+        println!("  Bind a shortcut in your desktop settings to: pex trigger read-selection");
+    }
     Ok(())
 }
 
-/// Install the `pex.desktop` launcher into the local applications dir.
-/// Shared shape with the Studio installer; keep the two in sync.
+/// True when this looks like an Omarchy desktop, so the setup hint prints the
+/// right keybinding syntax instead of assuming Omarchy everywhere.
+fn omarchy_desktop() -> bool {
+    std::env::var_os("OMARCHY_PATH").is_some()
+        || std::path::Path::new("/usr/share/omarchy").exists()
+        || std::path::Path::new("/usr/share/omarchy/bin/omarchy").exists()
+}
+
+/// Install the desktop launcher using the shared pex-core implementation.
 fn install_desktop_launcher() -> anyhow::Result<()> {
-    // Never fall back to ".": writing ./applications into the cwd would
-    // silently install the launcher wherever setup happened to run.
-    let apps_dir = PexConfig::desktop_applications_dir()?;
-    std::fs::create_dir_all(&apps_dir)?;
-    let exe = std::env::current_exe()
-        .ok()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "pex".to_string());
-    let desktop_path = apps_dir.join("pex.desktop");
-    let desktop_entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Pex Studio\nComment=Local-first Text-to-Speech\nExec={} ui --studio\nTryExec=pex\nTerminal=false\nCategories=AudioVideo;\n",
-        desktop_exec_token(&exe)
-    );
-    pex_core::config::atomic_write(&desktop_path, desktop_entry.as_bytes())
-        .context("writing desktop launcher")?;
-    println!("Installed desktop launcher: {}", desktop_path.display());
+    let exe = std::env::current_exe().context("locating pex executable")?;
+    let path = pex_core::desktop::install_desktop_launcher(&exe)?;
+    println!("Installed desktop launcher: {}", path.display());
     Ok(())
-}
-
-/// Quote an `Exec=` token per the desktop-entry spec when the path needs it
-/// (whitespace or shell-reserved characters).
-fn desktop_exec_token(exe: &str) -> String {
-    if !exe
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '$' | '`'))
-    {
-        return exe.to_string();
-    }
-    let mut quoted = String::with_capacity(exe.len() + 2);
-    quoted.push('"');
-    for c in exe.chars() {
-        if matches!(c, '"' | '\\' | '$' | '`') {
-            quoted.push('\\');
-        }
-        quoted.push(c);
-    }
-    quoted.push('"');
-    quoted
 }
 
 fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
@@ -1222,8 +1243,13 @@ fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
             println!("App rules ({}):", rules.app_rules.len());
             for app in &rules.app_rules {
                 println!(
-                    "  *{}* model={:?} voice={:?} speed={:?}",
-                    app.app_id_contains, app.model_id, app.voice, app.speed
+                    "  *{}* model={} voice={} speed={}",
+                    app.app_id_contains,
+                    app.model_id.as_deref().unwrap_or("(default)"),
+                    app.voice.as_deref().unwrap_or("(default)"),
+                    app.speed
+                        .map(|speed| format!("{speed}x"))
+                        .unwrap_or_else(|| "(default)".into())
                 );
             }
             Ok(())
@@ -1254,9 +1280,27 @@ fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
             );
             println!("Cleaned: {}", hook.text);
             println!("Skip:    {}", hook.skip);
-            println!("Model:   {:?}", hook.model_id.or(prepared.model_id));
-            println!("Voice:   {:?}", hook.voice.or(prepared.voice));
-            println!("Speed:   {:?}", hook.speed.or(prepared.speed));
+            println!(
+                "Model:   {}",
+                hook.model_id
+                    .or(prepared.model_id)
+                    .as_deref()
+                    .unwrap_or("(default)")
+            );
+            println!(
+                "Voice:   {}",
+                hook.voice
+                    .or(prepared.voice)
+                    .as_deref()
+                    .unwrap_or("(default)")
+            );
+            println!(
+                "Speed:   {}",
+                hook.speed
+                    .or(prepared.speed)
+                    .map(|speed| format!("{speed}x"))
+                    .unwrap_or_else(|| "(current)".into())
+            );
             Ok(())
         }
     }
@@ -1302,7 +1346,24 @@ fn print_models() {
 fn doctor(json: bool) -> anyhow::Result<()> {
     let hardware = HardwareProfile::detect();
     let config = PexConfig::load_or_default().context("loading Pex configuration")?;
-    let recommended = recommended_models_for_tier(hardware.tier);
+    let uv_available = find_in_path("uv").is_some();
+    let recommended: Vec<_> = recommended_models_for_tier(hardware.tier)
+        .into_iter()
+        .filter(|model| {
+            model.min_tier <= hardware.tier
+                && (model.runtime == RuntimeKind::NativeOnnx || uv_available)
+                && matches!(
+                    hardware.check_model_fit_with_available(
+                        model.estimated_ram_mb,
+                        model.estimated_vram_mb,
+                        config.unified_memory_floor_mb,
+                        hardware.available_ram_mb,
+                    ),
+                    pex_core::hardware::LoadFitDecision::FitsGpu
+                        | pex_core::hardware::LoadFitDecision::FallbackCpu { .. }
+                )
+        })
+        .collect();
     let worker_sibling = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|p| p.join("pex-worker-native")))
@@ -1334,7 +1395,7 @@ fn doctor(json: bool) -> anyhow::Result<()> {
             hardware.total_ram_mb, hardware.available_ram_mb
         );
         println!(
-            "GPU: {:?}, VRAM: {}",
+            "GPU: {}, VRAM: {}",
             hardware.gpu_backend,
             hardware
                 .total_vram_mb
@@ -1346,9 +1407,20 @@ fn doctor(json: bool) -> anyhow::Result<()> {
             config.unified_memory_floor_mb
         );
         println!("Recommended models:");
+        if recommended.is_empty() {
+            println!("  (none fit the current free memory)");
+        }
         for model in recommended {
             println!("  {} ({})", model.id, model.display_name);
         }
+        println!(
+            "Python sidecars (uv): {}",
+            if uv_available {
+                "available"
+            } else {
+                "not found"
+            }
+        );
         println!(
             "Worker sibling: {}",
             worker_sibling
@@ -1359,6 +1431,13 @@ fn doctor(json: bool) -> anyhow::Result<()> {
         println!(
             "Worker on PATH: {}",
             worker_path
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "not found".into())
+        );
+        println!(
+            "UI sibling: {}",
+            ui_sibling
                 .as_deref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "not found".into())
@@ -1485,14 +1564,9 @@ async fn load_synth_chapters(
         if doc.chapters.is_empty() {
             bail!("document '{target}' produced no readable content");
         }
-        let chapters = if let Some(idx) = chapter {
-            let selected = doc.chapters.get(idx).cloned().ok_or_else(|| {
-                anyhow!(
-                    "chapter index {idx} out of range (0..{})",
-                    doc.chapters.len()
-                )
-            })?;
-            vec![selected]
+        let chapters = if chapter.is_some() {
+            let index = resolve_chapter_index(chapter, doc.chapters.len())?;
+            vec![doc.chapters[index].clone()]
         } else {
             doc.chapters
         };
@@ -1642,10 +1716,14 @@ mod tests {
     }
 
     #[test]
-    fn desktop_exec_token_quotes_only_when_needed() {
-        assert_eq!(desktop_exec_token("/usr/bin/pex"), "/usr/bin/pex");
-        assert_eq!(desktop_exec_token("/home/a b/pex"), "\"/home/a b/pex\"");
-        assert_eq!(desktop_exec_token("/home/$x/pex"), "\"/home/\\$x/pex\"");
+    fn chapter_numbers_are_one_based_and_validated() {
+        assert_eq!(resolve_chapter_index(None, 3).unwrap(), 0);
+        assert_eq!(resolve_chapter_index(Some(1), 3).unwrap(), 0);
+        assert_eq!(resolve_chapter_index(Some(3), 3).unwrap(), 2);
+        assert!(resolve_chapter_index(Some(0), 3).is_err());
+        assert!(resolve_chapter_index(Some(4), 3).is_err());
+        let error = resolve_chapter_index(Some(4), 3).unwrap_err().to_string();
+        assert!(error.contains("1..=3"), "{error}");
     }
 
     #[test]
