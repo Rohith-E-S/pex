@@ -11,8 +11,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pex_core::chunking::plan_chunks_and_bursts;
 use pex_core::config::HygieneConfig;
-use pex_core::ipc::DaemonRequest;
-use pex_text::bookmarks::{Bookmark, BookmarkStore};
 use pex_text::rules::{RulesConfig, prepare_speech};
 use pex_text::sandbox::SpeakHookContext;
 use rune::tok::type_;
@@ -22,8 +20,8 @@ use crate::theme::StitchTheme;
 
 use super::StudioState;
 use super::actions::{
-    export_m4b, export_wav, load_document, pause_resume, read_selection_into_studio,
-    select_chapter, speak_chapter, stop_playback, unload_model,
+    browse_document, export_m4b, export_wav, load_document, load_pasted, play_chunk,
+    read_selection_into_studio, select_chapter,
 };
 use super::widgets::{studio_button, studio_card};
 
@@ -166,42 +164,6 @@ pub fn active_chunk_index(s: &StudioState) -> Option<usize> {
     }
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// Jump the active speech to `one_based`, remember the spot, and say what happened.
-fn select_chunk(state: &mut StudioState, one_based: usize) {
-    state.active_chunk_override = Some(one_based);
-    state.send(DaemonRequest::SeekChunk { index: one_based });
-
-    let path = BookmarkStore::path();
-    // A corrupt existing file must not be clobbered by starting from an empty store:
-    // report the failure and leave it untouched for the user (or a future fix) to recover.
-    // A missing file simply means there are no bookmarks yet.
-    let mut store = match BookmarkStore::load_from(&path) {
-        Ok(store) => store,
-        Err(error) if path.exists() => {
-            state.message = format!("Playing chunk {one_based} · bookmark not saved: {error}");
-            return;
-        }
-        Err(_) => BookmarkStore::default(),
-    };
-    store.upsert(Bookmark {
-        source: state.document.source.clone(),
-        chapter_index: state.selected_chapter,
-        sentence_index: one_based.saturating_sub(1),
-        updated_unix_secs: unix_now(),
-    });
-    state.message = match store.save_to(&path) {
-        Ok(()) => format!("Playing chunk {one_based} · bookmarked"),
-        Err(error) => format!("Playing chunk {one_based} · bookmark not saved: {error}"),
-    };
-}
-
 fn chunk_row(st: &StitchTheme, one_based: usize, text_of_chunk: &str, is_active: bool) -> El {
     let key = format!("reader-chunk-{one_based}");
     let mut row_el = el()
@@ -227,7 +189,7 @@ fn chunk_row(st: &StitchTheme, one_based: usize, text_of_chunk: &str, is_active:
             },
         )
         .on_press_tx(move |state: &mut StudioState, tx: &mut Tx| {
-            select_chunk(state, one_based);
+            play_chunk(state, one_based);
             tx.scroll_center_in(CHUNKS_VIEWPORT, format!("reader-chunk-{one_based}"));
         })
         .child(
@@ -330,6 +292,14 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     }
 
     let source_card = studio_card(st)
+        .border(
+            1.0,
+            if s.drop_hover {
+                st.green_border
+            } else {
+                st.border
+            },
+        )
         .child(
             row()
                 .w_full()
@@ -341,6 +311,11 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                         .grow(1.0)
                         .truncate()
                         .font(TextStyle::new(12.0, 500.0))
+                        .color(st.text_muted),
+                )
+                .child(
+                    text("drop a document here")
+                        .font(TextStyle::new(10.0, 400.0))
                         .color(st.text_muted),
                 )
                 .child(
@@ -359,17 +334,59 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                             .color(st.text_muted),
                         ),
                 ),
-        )
-        .child(
+        );
+    let mode_toggle = studio_button(
+        "source-mode-toggle",
+        if s.source_paste_mode {
+            "File / URL"
+        } else {
+            "Paste text"
+        },
+        s.source_paste_mode,
+        |state: &mut StudioState, _: &mut Tx| {
+            state.source_paste_mode = !state.source_paste_mode;
+        },
+    );
+    let source_card = if s.source_paste_mode {
+        source_card.child(
             row()
                 .w_full()
                 .center_y()
                 .gap(8.0)
+                .child(mode_toggle)
+                .child(
+                    text_input(&s.paste_text, type_::BODY)
+                        .key("paste-input")
+                        .label("Paste text to read")
+                        .placeholder("Paste text here to read it (multi-line)…", st.text_muted)
+                        .color(st.text)
+                        .grow(1.0)
+                        .h(56.0)
+                        .padding(9.0)
+                        .radius(8.0)
+                        .fill(st.bg)
+                        .border(1.0, st.border)
+                        .on_edit(|state: &mut StudioState| &mut state.paste_text),
+                )
+                .child(studio_button(
+                    "load-pasted",
+                    "Read Pasted Text",
+                    false,
+                    load_pasted,
+                )),
+        )
+    } else {
+        source_card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(mode_toggle)
                 .child(
                     text_input(&s.target, type_::BODY)
                         .key("source-input")
-                        .label("Source path, URL, or pasted text")
-                        .placeholder("Enter a path, URL, or paste text", st.text_muted)
+                        .label("File path or URL")
+                        .placeholder("Enter a file path or URL", st.text_muted)
                         .color(st.text)
                         .grow(1.0)
                         .h(38.0)
@@ -379,6 +396,12 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                         .border(1.0, st.border)
                         .on_edit(|state: &mut StudioState| &mut state.target),
                 )
+                .child(studio_button(
+                    "browse-document",
+                    "Browse…",
+                    false,
+                    browse_document,
+                ))
                 .child(studio_button("load-document", "Load", false, load_document))
                 .child(studio_button(
                     "read-selection",
@@ -386,7 +409,8 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                     false,
                     read_selection_into_studio,
                 )),
-        );
+        )
+    };
 
     let chunks = chapter_chunks(s);
     let active = active_chunk_index(s);
@@ -538,39 +562,21 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(studio_button(
-                    "speak-chapter",
-                    "▶ Speak Chapter",
-                    true,
-                    speak_chapter,
-                ))
-                .child(studio_button(
-                    "pause-resume",
-                    if s.status.playback_state.eq_ignore_ascii_case("playing") {
-                        "Pause"
-                    } else {
-                        "Resume"
-                    },
-                    false,
-                    pause_resume,
-                ))
-                .child(studio_button("stop-playback", "Stop", false, stop_playback))
-                .child(studio_button(
-                    "unload-model",
-                    "Unload Model",
-                    false,
-                    unload_model,
-                ))
-                .child(el().grow(1.0))
+                .child(
+                    text("Export selected chapter")
+                        .grow(1.0)
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(st.text_muted),
+                )
                 .child(studio_button(
                     "export-m4b",
-                    "Export .m4b",
+                    "Export chapter .m4b",
                     false,
                     export_m4b,
                 ))
                 .child(studio_button(
                     "export-wav",
-                    "Export .wav",
+                    "Export chapter .wav",
                     false,
                     export_wav,
                 )),
@@ -586,9 +592,11 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::studio::StudioTab;
+    use pex_core::ipc::DaemonRequest;
+    use pex_text::bookmarks::BookmarkStore;
     use pex_text::ingest;
     use rune::{Cx, Env, Runtime};
     use std::cell::RefCell;
@@ -642,13 +650,13 @@ mod tests {
     }
 
     /// Restores the user's real bookmarks file when a test that clicks a chunk ends.
-    struct BookmarksGuard {
+    pub(in crate::studio) struct BookmarksGuard {
         path: PathBuf,
         previous: Option<Vec<u8>>,
     }
 
     impl BookmarksGuard {
-        fn new() -> Self {
+        pub(in crate::studio) fn new() -> Self {
             let path = BookmarkStore::path();
             let previous = std::fs::read(&path).ok();
             Self { path, previous }
@@ -675,7 +683,7 @@ mod tests {
 
     #[test]
     fn reader_renders_one_row_per_chunk_of_the_daemon_plan() {
-        let (rt, rx) = reader(THREE_PARAGRAPHS, (1200.0, 900.0));
+        let (mut rt, rx) = reader(THREE_PARAGRAPHS, (1200.0, 900.0));
 
         // One paragraph per chunk, exactly what the daemon synthesizes for this chapter.
         for one_based in 1..=3 {
@@ -707,18 +715,22 @@ mod tests {
         for key in [
             "document-source",
             "source-input",
+            "browse-document",
             "load-document",
+            "source-mode-toggle",
             "read-selection",
-            "speak-chapter",
-            "pause-resume",
-            "stop-playback",
-            "unload-model",
             "export-m4b",
             "export-wav",
             "chapter-0",
         ] {
             assert!(rt.find(key).is_some(), "{key} disappeared from the reader");
         }
+        // Switching to paste mode swaps the source row for a multi-line editor.
+        click(&mut rt, "source-mode-toggle");
+        for key in ["paste-input", "load-pasted"] {
+            assert!(rt.find(key).is_some(), "{key} missing in paste mode");
+        }
+        click(&mut rt, "source-mode-toggle");
 
         assert!(
             rx.try_recv().is_err(),
@@ -815,7 +827,10 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_chunk_seeks_the_daemon_and_bookmarks_the_spot() {
+    fn clicking_a_chunk_plays_from_it_and_bookmarks_the_spot() {
+        let _lock = crate::studio::BOOKMARKS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _bookmarks = BookmarksGuard::new();
         let (mut rt, rx) = reader(THREE_PARAGRAPHS, (1200.0, 900.0));
         assert!(rx.try_recv().is_err(), "idle rendering must stay silent");
@@ -823,8 +838,13 @@ mod tests {
         click(&mut rt, "reader-chunk-2");
 
         match rx.try_recv() {
-            Ok(DaemonRequest::SeekChunk { index }) => assert_eq!(index, 2),
-            other => panic!("clicking a chunk must ask to seek it, got {other:?}"),
+            Ok(DaemonRequest::Speak {
+                text, start_chunk, ..
+            }) => {
+                assert_eq!(start_chunk, Some(2));
+                assert!(text.contains("First paragraph"));
+            }
+            other => panic!("clicking a chunk must start speech from it, got {other:?}"),
         }
         assert!(rx.try_recv().is_err());
 

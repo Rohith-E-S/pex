@@ -37,8 +37,55 @@ pub struct StitchTheme {
 
 /// Accent hue shared by every "green" role so the palette stays one cohesive tone.
 const ACCENT: u32 = 0x4ade80;
+const LIGHT_ACCENT: u32 = 0x16a34a;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+static SYSTEM_DARK: AtomicBool = AtomicBool::new(true);
+
+/// Record the desktop's light/dark preference for this frame. Studio follows
+/// it; the mini-player stays a dark translucent HUD by using [`dark_theme`].
+pub fn set_system_dark(dark: bool) {
+    SYSTEM_DARK.store(dark, Ordering::Relaxed);
+}
+
+pub fn system_dark() -> bool {
+    SYSTEM_DARK.load(Ordering::Relaxed)
+}
+
+/// The mini-player's always-dark overlay palette.
+pub fn dark_theme() -> StitchTheme {
+    theme(true)
+}
 
 pub fn stitch_theme() -> StitchTheme {
+    theme(system_dark())
+}
+
+fn theme(dark: bool) -> StitchTheme {
+    if !dark {
+        return StitchTheme {
+            bg: hex(0xf6f6f4, 1.0),
+            card: hex(0xffffff, 1.0),
+            card_nested: hex(0xf1f1ee, 1.0),
+            btn_bg: hex(0xffffff, 1.0),
+            pill_active: hex(0xe9e9e5, 1.0),
+            overlay_bg: hex(0x000000, 0.68),
+            border: hex(0xdcdcd8, 1.0),
+            border_subtle: hex(0x000000, 0.12),
+            pill_border: hex(0xc8c8c2, 1.0),
+            text: hex(0x1b1b1a, 1.0),
+            text_muted: hex(0x666662, 1.0),
+            green: hex(LIGHT_ACCENT, 1.0),
+            green_fill: hex(LIGHT_ACCENT, 1.0),
+            green_tint: hex(LIGHT_ACCENT, 0.12),
+            green_border: hex(LIGHT_ACCENT, 0.38),
+            dark_text: hex(0xffffff, 1.0),
+            white_pill: hex(0x1b1b1a, 1.0),
+            danger: hex(0xdc2626, 1.0),
+            danger_tint: hex(0xdc2626, 0.10),
+            danger_border: hex(0xdc2626, 0.35),
+        };
+    }
     StitchTheme {
         // Base canvas: true black.
         bg: hex(0x000000, 1.0),
@@ -183,5 +230,16 @@ mod tests {
             lum(t.danger) > lum(t.card),
             "danger must stand out from surfaces"
         );
+    }
+
+    #[test]
+    fn light_theme_has_readable_contrast() {
+        let t = theme(false);
+        assert!(lum(t.bg) > 0.85, "light canvas must be bright");
+        assert!(lum(t.card) >= lum(t.bg), "cards sit bright on light canvas");
+        assert!(lum(t.text) < lum(t.text_muted));
+        assert!(lum(t.text_muted) < lum(t.card_nested));
+        assert!(lum(t.dark_text) > lum(t.green_fill));
+        assert!(lum(t.danger) < lum(t.card));
     }
 }

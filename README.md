@@ -126,7 +126,7 @@ A 560 × 126 always-available overlay along the bottom edge: current paragraph, 
 
 The full desktop window, organized into four tabs:
 
-- **Reader** — load a file, URL, or pasted text; chapter list with word counts; play a chapter; capture the current selection; export M4B or WAV.
+- **Reader** — browse for or drop a document file, enter a URL, or switch to the multi-line paste box; chapter list with word counts; click any chunk to play from there; resumes your last chapter and chunk; capture the current selection; export the selected chapter to a destination you choose.
 - **Rules** — edit pronunciation and per-app behavior without touching TOML by hand.
 - **Voices** — audition curated voices, set the default, manage cloned profiles.
 - **Models** — hardware guard, install one default model, delete models you no longer need, choose the idle-offload window, install the desktop launcher.
@@ -137,7 +137,7 @@ Documents become ordered chapters, and each chapter is cleaned before it reaches
 
 `Markdown · plain text · HTML · URL · EPUB spine · PDF` → chapter split → Markdown/URL hygiene → pronunciation rules → per-app overrides → sandboxed `onBeforeSpeak` hook → paragraph chunks.
 
-`--resume` stores chapter bookmarks per source, so a 40-hour book picks up where you left it.
+`--resume` restores the saved chapter per source, and Studio also restores the saved chunk, so a long book picks up where you left it.
 
 ---
 
