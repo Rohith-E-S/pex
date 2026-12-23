@@ -284,6 +284,10 @@ impl Default for DaemonStatus {
     }
 }
 
+fn default_worker_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerRequest {
@@ -301,6 +305,16 @@ pub enum WorkerRequest {
         reference_audio: Option<String>,
         #[serde(default)]
         reference_text: Option<String>,
+        #[serde(default)]
+        exaggeration: Option<f32>,
+        #[serde(default)]
+        cfg_weight: Option<f32>,
+        #[serde(default)]
+        temperature: Option<f32>,
+        #[serde(default)]
+        instruct: Option<String>,
+        #[serde(default = "default_worker_true")]
+        natural_pauses: bool,
     },
     /// Followed immediately by a raw little-endian f32 PCM frame of
     /// `pcm_f32_le_bytes` bytes (expected mono @ `sample_rate`).

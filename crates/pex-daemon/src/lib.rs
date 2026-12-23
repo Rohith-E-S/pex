@@ -392,6 +392,27 @@ impl WorkerProcessBackend {
                 .ok_or_else(|| PexError::Worker("worker is not running".into()))?;
             // Arm before writing: even a partial write could desync the stream.
             in_flight.armed = true;
+            let cfg = self.config_snapshot().await;
+            let preset = cfg.tts_style_preset;
+            let exaggeration = Some(
+                cfg.tts_exaggeration
+                    .unwrap_or_else(|| preset.default_exaggeration()),
+            );
+            let cfg_weight = Some(
+                cfg.tts_cfg_weight
+                    .unwrap_or_else(|| preset.default_cfg_weight()),
+            );
+            let temperature = Some(
+                cfg.tts_temperature
+                    .unwrap_or_else(|| preset.default_temperature()),
+            );
+            let instruct = Some(
+                cfg.tts_instruct
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| preset.default_instruct().to_string()),
+            );
+            let natural_pauses = cfg.natural_pauses;
             write_json_frame(
                 &mut worker.stdin,
                 &WorkerRequest::Synthesize {
@@ -400,6 +421,11 @@ impl WorkerProcessBackend {
                     speed: request_speed,
                     reference_audio,
                     reference_text,
+                    exaggeration,
+                    cfg_weight,
+                    temperature,
+                    instruct,
+                    natural_pauses,
                 },
             )
             .await
