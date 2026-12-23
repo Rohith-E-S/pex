@@ -527,7 +527,13 @@ impl ParakeetStt {
         use parakeet_rs::Transcriber as _;
         let clean: Vec<f32> = samples
             .iter()
-            .map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
+            .map(|&s| {
+                if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let res = self
             .model
@@ -557,18 +563,32 @@ impl std::fmt::Debug for CohereStt {
 impl CohereStt {
     pub fn load(environment: &Environment, dir: &Path, threads: usize) -> Result<Self, String> {
         let cfg = parakeet_cpu_config(environment, threads);
-        let model = parakeet_rs::CohereASR::from_pretrained(dir, Some(cfg))
-            .map_err(|e| format!("Failed to load Cohere Transcribe from {}: {e}", dir.display()))?;
+        let model = parakeet_rs::CohereASR::from_pretrained(dir, Some(cfg)).map_err(|e| {
+            format!(
+                "Failed to load Cohere Transcribe from {}: {e}",
+                dir.display()
+            )
+        })?;
         Ok(Self {
             model,
             backend_label: "onnx-cpu (cohere-transcribe)".to_string(),
         })
     }
 
-    pub fn transcribe(&mut self, samples: &[f32], language: Option<&str>) -> Result<String, String> {
+    pub fn transcribe(
+        &mut self,
+        samples: &[f32],
+        language: Option<&str>,
+    ) -> Result<String, String> {
         let clean: Vec<f32> = samples
             .iter()
-            .map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
+            .map(|&s| {
+                if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let res = self
             .model

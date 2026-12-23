@@ -29,6 +29,34 @@ impl Default for HygieneConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceMode {
+    #[default]
+    HandsFree,
+    PushToTalk,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_barge_in_confirm_ms() -> u32 {
+    300
+}
+
+fn default_duck_gain() -> f32 {
+    0.20
+}
+
+fn default_dead_input_timeout_ms() -> u64 {
+    5_000
+}
+
+fn default_silence_timeout_ms() -> u64 {
+    600
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PexConfig {
     pub default_model: String,
@@ -41,6 +69,23 @@ pub struct PexConfig {
     pub burst_long_window_chars: usize,
     pub max_cpu_threads: Option<usize>,
     pub hygiene: HygieneConfig,
+    /// Optional preferred local STT model id (`None` auto-selects installed supported model).
+    #[serde(default)]
+    pub default_stt_model: Option<String>,
+    #[serde(default)]
+    pub voice_mode: VoiceMode,
+    #[serde(default = "default_true")]
+    pub barge_in_enabled: bool,
+    #[serde(default = "default_barge_in_confirm_ms")]
+    pub barge_in_confirm_ms: u32,
+    #[serde(default = "default_duck_gain")]
+    pub duck_gain: f32,
+    #[serde(default = "default_dead_input_timeout_ms")]
+    pub dead_input_timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub keep_failed_recordings: bool,
+    #[serde(default = "default_silence_timeout_ms")]
+    pub silence_timeout_ms: u64,
 }
 
 impl Default for PexConfig {
@@ -56,6 +101,14 @@ impl Default for PexConfig {
             burst_long_window_chars: 4500,
             max_cpu_threads: None,
             hygiene: HygieneConfig::default(),
+            default_stt_model: None,
+            voice_mode: VoiceMode::HandsFree,
+            barge_in_enabled: true,
+            barge_in_confirm_ms: default_barge_in_confirm_ms(),
+            duck_gain: default_duck_gain(),
+            dead_input_timeout_ms: default_dead_input_timeout_ms(),
+            keep_failed_recordings: true,
+            silence_timeout_ms: default_silence_timeout_ms(),
         }
     }
 }
@@ -181,6 +234,12 @@ impl PexConfig {
                 "max_cpu_threads must be >= 1 when set".into(),
             ));
         }
+        if !self.duck_gain.is_finite() || self.duck_gain <= 0.0 || self.duck_gain > 1.0 {
+            return Err(PexError::Config(format!(
+                "duck_gain must be in (0.0, 1.0], got {}",
+                self.duck_gain
+            )));
+        }
         Ok(())
     }
 
@@ -291,6 +350,14 @@ fn reject_unknown_config_keys(value: &toml::Value) -> Result<()> {
         "burst_long_window_chars",
         "max_cpu_threads",
         "hygiene",
+        "default_stt_model",
+        "voice_mode",
+        "barge_in_enabled",
+        "barge_in_confirm_ms",
+        "duck_gain",
+        "dead_input_timeout_ms",
+        "keep_failed_recordings",
+        "silence_timeout_ms",
     ];
     const HYGIENE: &[&str] = &["strip_markdown", "collapse_urls", "code_block_mode"];
     let Some(table) = value.as_table() else {

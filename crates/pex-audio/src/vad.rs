@@ -218,6 +218,119 @@ pub fn frame_rms(samples: &[f32]) -> f32 {
     (sum_sq / samples.len() as f64).sqrt() as f32
 }
 
+/// Detects a dead/muted microphone emitting only exact digital silence
+/// (`max_abs < 1e-5`, ~-100 dBFS) for `timeout_ms` continuously.
+#[derive(Debug, Clone)]
+pub struct DeadInputDetector {
+    timeout_ms: u64,
+    silent_ms: u64,
+    triggered: bool,
+}
+
+impl DeadInputDetector {
+    const SILENCE_PEAK: f32 = 1e-5;
+
+    pub fn new(timeout_ms: u64) -> Self {
+        Self {
+            timeout_ms,
+            silent_ms: 0,
+            triggered: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.silent_ms = 0;
+        self.triggered = false;
+    }
+
+    /// Feed one mono frame of duration `frame_ms`. Returns `true` once when
+    /// continuous exact digital silence reaches `timeout_ms`.
+    pub fn process_frame(&mut self, frame: &[f32], frame_ms: u32) -> bool {
+        if self.timeout_ms == 0 || self.triggered {
+            return false;
+        }
+        let has_signal = frame
+            .iter()
+            .any(|&s| s.is_finite() && s.abs() >= Self::SILENCE_PEAK);
+        if has_signal {
+            self.silent_ms = 0;
+            return false;
+        }
+        self.silent_ms = self.silent_ms.saturating_add(u64::from(frame_ms));
+        if self.silent_ms >= self.timeout_ms {
+            self.triggered = true;
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BargeInAction {
+    None,
+    Duck,
+    Unduck,
+    Interrupt,
+}
+
+/// Duck-then-interrupt barge-in tracker: brief coughs/clicks duck playback
+/// momentarily and smoothly unduck, while sustained speech past `confirm_ms`
+/// fires full `Interrupt`.
+#[derive(Debug, Clone)]
+pub struct BargeInTracker {
+    confirm_ms: u32,
+    ducked: bool,
+    speech_ms: u32,
+    interrupted: bool,
+}
+
+impl BargeInTracker {
+    pub fn new(confirm_ms: u32) -> Self {
+        Self {
+            confirm_ms: confirm_ms.max(1),
+            ducked: false,
+            speech_ms: 0,
+            interrupted: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.ducked = false;
+        self.speech_ms = 0;
+        self.interrupted = false;
+    }
+
+    pub fn on_frame(&mut self, is_speech: bool, frame_ms: u32) -> BargeInAction {
+        if self.interrupted {
+            return BargeInAction::None;
+        }
+        if is_speech {
+            self.speech_ms = self.speech_ms.saturating_add(frame_ms);
+            if !self.ducked {
+                self.ducked = true;
+                if self.speech_ms >= self.confirm_ms {
+                    self.interrupted = true;
+                    return BargeInAction::Interrupt;
+                }
+                return BargeInAction::Duck;
+            }
+            if self.speech_ms >= self.confirm_ms {
+                self.interrupted = true;
+                return BargeInAction::Interrupt;
+            }
+            BargeInAction::None
+        } else {
+            self.speech_ms = 0;
+            if self.ducked {
+                self.ducked = false;
+                BargeInAction::Unduck
+            } else {
+                BargeInAction::None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,5 +394,38 @@ mod tests {
         // User speaks louder (RMS ~0.35 > 0.2) -> barge-in triggers.
         assert_eq!(vad.process_frame(&tone(0.5, n), 0.1), VadEvent::Silence);
         assert_eq!(vad.process_frame(&tone(0.5, n), 0.1), VadEvent::SpeechStart);
+    }
+
+    #[test]
+    fn dead_input_detector_fires_once_after_continuous_digital_silence() {
+        let mut det = DeadInputDetector::new(100);
+        let silence = vec![0.0f32; 320];
+        let noise = vec![0.001f32; 320];
+        assert!(!det.process_frame(&silence, 40));
+        assert!(!det.process_frame(&silence, 40));
+        // Real noise resets the timer.
+        assert!(!det.process_frame(&noise, 40));
+        assert!(!det.process_frame(&silence, 40));
+        assert!(!det.process_frame(&silence, 40));
+        assert!(det.process_frame(&silence, 40));
+        // Fires only once until reset.
+        assert!(!det.process_frame(&silence, 40));
+        det.reset();
+        assert!(!det.process_frame(&silence, 40));
+    }
+
+    #[test]
+    fn barge_in_tracker_ducks_brief_noise_and_interrupts_sustained_speech() {
+        let mut t = BargeInTracker::new(90);
+        assert_eq!(t.on_frame(false, 32), BargeInAction::None);
+        // Brief noise: duck, then unduck.
+        assert_eq!(t.on_frame(true, 32), BargeInAction::Duck);
+        assert_eq!(t.on_frame(true, 32), BargeInAction::None);
+        assert_eq!(t.on_frame(false, 32), BargeInAction::Unduck);
+        // Sustained speech: duck -> confirm -> interrupt.
+        assert_eq!(t.on_frame(true, 32), BargeInAction::Duck);
+        assert_eq!(t.on_frame(true, 32), BargeInAction::None);
+        assert_eq!(t.on_frame(true, 32), BargeInAction::Interrupt);
+        assert_eq!(t.on_frame(true, 32), BargeInAction::None);
     }
 }

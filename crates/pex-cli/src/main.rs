@@ -775,13 +775,26 @@ async fn run_listen(
     .await;
     if stt.is_empty() {
         bail!(
-            "no local STT model installed. Pick one:\n  pex models pull moonshine-tiny-onnx       # fastest EN (~32 MB, MIT)\n  pex models pull moonshine-base-onnx       # balanced EN (~251 MB, MIT)\n  pex models pull parakeet-tdt-0.6b-v3-int8 # best EN/EU + punctuation (Wave 1B)\n  pex models pull dolphin-base              # 40+ langs incl. hi/ar (Wave 1C)\n  pex models pull sensevoice-small          # zh/en/ja/ko/yue + ITN (Wave 1C)"
+            "no local STT model installed. Pick one:\n  pex models pull moonshine-tiny-onnx       # fastest EN (~32 MB, MIT)\n  pex models pull moonshine-base-onnx       # balanced EN (~251 MB, MIT)\n  pex models pull parakeet-tdt-0.6b-v3-int8 # best EN/EU + punctuation\n  pex models pull cohere-transcribe-q4f16   # 14 langs, #1 ASR (Apache-2.0)\n  pex models pull dolphin-base              # 40+ langs incl. hi/ar (Wave 1C)\n  pex models pull sensevoice-small          # zh/en/ja/ko/yue + ITN (Wave 1C)"
         );
     }
-    bail!(
-        "STT model '{}' is installed; live mic capture loop ships in Milestone 2 (use `pex transcribe <wav>` or `--test-synth` today)",
-        stt[0].id
+    match send_request_with_timeout(
+        &socket,
+        DaemonRequest::Listen {
+            timeout_ms: Some(20_000),
+            language: None,
+        },
+        Duration::from_secs(60),
     )
+    .await?
+    {
+        DaemonResponse::Transcript { text, .. } => {
+            println!("{text}");
+            Ok(())
+        }
+        DaemonResponse::Error { message } => bail!("{message}"),
+        other => bail!("unexpected daemon response: {other:?}"),
+    }
 }
 
 const MAX_TRANSCRIBE_WAV_BYTES: u64 = 64 * 1024 * 1024;
@@ -848,7 +861,7 @@ async fn run_voice_loop(
     let socket = socket.unwrap_or_else(PexConfig::socket_path);
     ensure_daemon(&socket, allow_autostart).await?;
     eprintln!(
-        "pex voice loop ready (type text to speak, '/listen' for voice turn, '/interrupt' to barge-in, '/quit' to exit)"
+        "pex voice loop ready (type text to speak, '/listen', '/interrupt', '/mute', '/unmute', '/speed <n>', '/retry', '/quit')"
     );
     let _ = send_request(
         &socket,
@@ -870,6 +883,42 @@ async fn run_voice_loop(
         }
         if trimmed == "/interrupt" {
             let _ = send_simple(Some(socket.clone()), DaemonRequest::Interrupt).await;
+            continue;
+        }
+        if trimmed == "/mute" {
+            let _ = send_simple(
+                Some(socket.clone()),
+                DaemonRequest::SetMicMuted { muted: true },
+            )
+            .await;
+            continue;
+        }
+        if trimmed == "/unmute" {
+            let _ = send_simple(
+                Some(socket.clone()),
+                DaemonRequest::SetMicMuted { muted: false },
+            )
+            .await;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/speed ") {
+            if let Ok(speed) = rest.trim().parse::<f32>() {
+                let _ = send_simple(Some(socket.clone()), DaemonRequest::SetSpeed { speed }).await;
+            } else {
+                eprintln!("invalid speed value: {rest}");
+            }
+            continue;
+        }
+        if trimmed == "/retry" {
+            match pex_daemon::latest_failed_recording() {
+                Some(path) => {
+                    eprintln!("retrying {}", path.display());
+                    if let Err(err) = run_transcribe(&path, test_synth).await {
+                        eprintln!("retry error: {err}");
+                    }
+                }
+                None => eprintln!("no failed recordings saved"),
+            }
             continue;
         }
         if trimmed == "/listen" {
@@ -919,7 +968,14 @@ async fn send_simple(socket: Option<PathBuf>, request: DaemonRequest) -> anyhow:
 }
 
 async fn send_request(socket: &Path, request: DaemonRequest) -> anyhow::Result<DaemonResponse> {
-    const IPC_TIMEOUT: Duration = Duration::from_secs(10);
+    send_request_with_timeout(socket, request, Duration::from_secs(10)).await
+}
+
+async fn send_request_with_timeout(
+    socket: &Path,
+    request: DaemonRequest,
+    timeout: Duration,
+) -> anyhow::Result<DaemonResponse> {
     let mut stream = match UnixStream::connect(socket).await {
         Ok(stream) => stream,
         Err(error)
@@ -938,11 +994,11 @@ async fn send_request(socket: &Path, request: DaemonRequest) -> anyhow::Result<D
                 .with_context(|| format!("connecting to daemon socket {}", socket.display()));
         }
     };
-    tokio::time::timeout(IPC_TIMEOUT, write_json_frame(&mut stream, &request))
+    tokio::time::timeout(timeout, write_json_frame(&mut stream, &request))
         .await
         .context("timed out sending daemon request")?
         .context("sending daemon request")?;
-    tokio::time::timeout(IPC_TIMEOUT, read_json_frame(&mut stream))
+    tokio::time::timeout(timeout, read_json_frame(&mut stream))
         .await
         .context("timed out reading daemon response")?
         .context("reading daemon response")?
