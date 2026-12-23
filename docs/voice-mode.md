@@ -146,4 +146,4 @@ The default `pex-worker-native` build enables `onnx` (Kokoro, Piper, Moonshine, 
 cargo build -p pex-worker-native --release --no-default-features --features moonshine
 ```
 
-Remaining optional roadmap items: Wave 1C native CTC/Whisper decoders (`sensevoice-small`, `paraformer-*`, `dolphin-base`, `omnilingual-300m`, `whisper-*-en-onnx`), `parakeet-unified-en-0.6b` cache-aware streaming partials, mid-decode `Cancel` reader split, and re-evaluating the pinned `anomalyco/rune` dependency graph.
+Remaining optional items requiring real hardware or upstream ecosystem work: `parakeet-unified-en-0.6b` cache-aware streaming execution, physical mic/Bluetooth HFP/A2DP & CUDA/ROCm validation, workspace-level feature-gating of Studio/EPUB/PDF/Python sidecars, and re-evaluating the pinned `anomalyco/rune` dependency graph once upstream releases align.

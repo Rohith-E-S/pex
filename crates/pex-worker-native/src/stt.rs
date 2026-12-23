@@ -598,6 +598,448 @@ impl CohereStt {
     }
 }
 
+/// Native ONNX CTC speech-to-text backend covering sherpa-onnx exported
+/// SenseVoice, Paraformer, Dolphin, and Omnilingual models.
+#[derive(Debug)]
+pub struct SherpaCtcStt {
+    session: Session,
+    tokens: Vec<String>,
+    input_name: String,
+    length_input_name: Option<String>,
+    language_input_name: Option<String>,
+    textnorm_input_name: Option<String>,
+    output_name: String,
+    use_lfr: bool,
+    blank_id: usize,
+    pub backend_label: String,
+}
+
+impl SherpaCtcStt {
+    pub fn load(
+        environment: &Environment,
+        model_id: &str,
+        dir: &Path,
+        threads: usize,
+        use_lfr: bool,
+    ) -> Result<Self, String> {
+        let model_path = ["model.int8.onnx", "model.onnx"]
+            .into_iter()
+            .map(|f| dir.join(f))
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                format!(
+                    "CTC model file missing in {} (expected model.int8.onnx or model.onnx)",
+                    dir.display()
+                )
+            })?;
+        let tokens_path = dir.join("tokens.txt");
+        if !tokens_path.is_file() {
+            return Err(format!("tokens.txt missing in {}", dir.display()));
+        }
+        let tokens = crate::fbank::load_tokens_txt(&tokens_path)?;
+        let blank_id = tokens
+            .iter()
+            .position(|t| t == "<blk>" || t == "<blank>" || t == "<pad>")
+            .unwrap_or(0);
+        let session = build_cpu_session(environment, &model_path, threads)?;
+
+        let input_names: Vec<String> = session
+            .inputs()
+            .iter()
+            .map(|i| i.name().to_string())
+            .collect();
+        let input_name = input_names
+            .iter()
+            .find(|n| matches!(n.as_str(), "x" | "speech" | "audio_signal"))
+            .or_else(|| input_names.first())
+            .cloned()
+            .ok_or_else(|| format!("Model '{model_id}' exposes no ONNX inputs"))?;
+        let length_input_name = input_names
+            .iter()
+            .find(|n| matches!(n.as_str(), "x_length" | "speech_lengths" | "length"))
+            .cloned();
+        let language_input_name = input_names
+            .iter()
+            .find(|n| n.as_str() == "language")
+            .cloned();
+        let textnorm_input_name = input_names
+            .iter()
+            .find(|n| n.as_str() == "textnorm")
+            .cloned();
+        let output_name = session
+            .outputs()
+            .first()
+            .map(|o| o.name().to_string())
+            .ok_or_else(|| format!("Model '{model_id}' exposes no ONNX outputs"))?;
+
+        Ok(Self {
+            session,
+            tokens,
+            input_name,
+            length_input_name,
+            language_input_name,
+            textnorm_input_name,
+            output_name,
+            use_lfr,
+            blank_id,
+            backend_label: format!("onnx-cpu ({model_id})"),
+        })
+    }
+
+    pub fn transcribe(
+        &mut self,
+        samples: &[f32],
+        language: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        if samples.is_empty() {
+            return Err("Empty audio buffer".to_string());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("transcription cancelled".to_string());
+        }
+        let (raw_feats, raw_frames) = crate::fbank::compute_fbank_80(samples);
+        let (feats, n_frames, feat_dim) = if self.use_lfr {
+            let (lfr, lfr_frames) =
+                crate::fbank::apply_lfr(&raw_feats, raw_frames, crate::fbank::N_MELS, 7, 6);
+            (lfr, lfr_frames, 7 * crate::fbank::N_MELS)
+        } else {
+            (raw_feats, raw_frames, crate::fbank::N_MELS)
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err("transcription cancelled".to_string());
+        }
+        let x = Tensor::<f32>::from_array(([1usize, n_frames, feat_dim], feats))
+            .map_err(|e| format!("Failed to build CTC feature tensor: {e}"))?;
+        let mut inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+            vec![(Cow::Borrowed(self.input_name.as_str()), x.into())];
+        if let Some(len_name) = &self.length_input_name {
+            let len_t = Tensor::<i32>::from_array(([1usize], vec![n_frames as i32]))
+                .map_err(|e| format!("Failed to build CTC length tensor: {e}"))?;
+            inputs.push((Cow::Borrowed(len_name.as_str()), len_t.into()));
+        }
+        if let Some(lang_name) = &self.language_input_name {
+            // SenseVoice language IDs: 0=auto, 3=zh, 4=en, 7=yue, 11=ja, 12=ko
+            let lang_id: i32 = match language.unwrap_or("auto") {
+                "zh" => 3,
+                "en" => 4,
+                "yue" => 7,
+                "ja" => 11,
+                "ko" => 12,
+                _ => 0,
+            };
+            let lang_t = Tensor::<i32>::from_array(([1usize], vec![lang_id]))
+                .map_err(|e| format!("Failed to build SenseVoice language tensor: {e}"))?;
+            inputs.push((Cow::Borrowed(lang_name.as_str()), lang_t.into()));
+        }
+        if let Some(norm_name) = &self.textnorm_input_name {
+            // SenseVoice: 14 = with ITN/punctuation, 15 = without ITN.
+            let norm_t = Tensor::<i32>::from_array(([1usize], vec![14i32]))
+                .map_err(|e| format!("Failed to build SenseVoice textnorm tensor: {e}"))?;
+            inputs.push((Cow::Borrowed(norm_name.as_str()), norm_t.into()));
+        }
+
+        let outputs = self
+            .session
+            .run(inputs)
+            .map_err(|e| format!("CTC inference failed ({}): {e}", self.backend_label))?;
+        let logits_val = outputs
+            .get(self.output_name.as_str())
+            .ok_or_else(|| format!("CTC output '{}' missing", self.output_name))?;
+        let (shape, data) = logits_val
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("Failed to extract CTC logits: {e}"))?;
+        let (out_frames, vocab_size) = match shape.len() {
+            3 => (shape[1] as usize, shape[2] as usize),
+            2 => (shape[0] as usize, shape[1] as usize),
+            _ => return Err(format!("Unexpected CTC logits shape: {shape:?}")),
+        };
+        Ok(crate::fbank::ctc_greedy_decode(
+            data,
+            out_frames,
+            vocab_size,
+            &self.tokens,
+            self.blank_id,
+        ))
+    }
+}
+
+/// Native ONNX Whisper encoder-decoder STT engine (`whisper-*-en-onnx`).
+#[derive(Debug)]
+pub struct WhisperOnnxStt {
+    encoder: Session,
+    decoder: Session,
+    tokenizer: Tokenizer,
+    encoder_output_name: String,
+    decoder_kv_inputs: Vec<String>,
+    encoder_kv_inputs: Vec<String>,
+    decoder_kv_outputs: Vec<String>,
+    encoder_kv_outputs: Vec<String>,
+    num_heads: usize,
+    head_dim: usize,
+    sot_token: i64,
+    eos_token: i64,
+    no_timestamps_token: i64,
+    pub backend_label: String,
+}
+
+impl WhisperOnnxStt {
+    pub fn load(
+        environment: &Environment,
+        model_id: &str,
+        dir: &Path,
+        threads: usize,
+    ) -> Result<Self, String> {
+        let (encoder_path, decoder_path) = resolve_moonshine_files(dir)?;
+        let tokenizer_path = dir.join("tokenizer.json");
+        if !tokenizer_path.is_file() {
+            return Err(format!(
+                "Whisper tokenizer.json missing in {}",
+                dir.display()
+            ));
+        }
+        let tokenizer = Tokenizer::from_file(&tokenizer_path)
+            .map_err(|e| format!("Failed to load Whisper tokenizer: {e}"))?;
+        let encoder = build_cpu_session(environment, &encoder_path, threads)?;
+        let decoder = build_cpu_session(environment, &decoder_path, threads)?;
+        let encoder_output_name = encoder
+            .outputs()
+            .first()
+            .map(|o| o.name().to_string())
+            .unwrap_or_else(|| "last_hidden_state".to_string());
+
+        let mut kv_inputs: Vec<String> = decoder
+            .inputs()
+            .iter()
+            .map(|i| i.name().to_string())
+            .filter(|n| n.starts_with("past_key_values"))
+            .collect();
+        kv_inputs.sort();
+        let mut kv_outputs: Vec<String> = decoder
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_string())
+            .filter(|n| n.starts_with("present"))
+            .collect();
+        kv_outputs.sort();
+
+        let decoder_kv_inputs: Vec<String> = kv_inputs
+            .iter()
+            .filter(|n| n.contains(".decoder."))
+            .cloned()
+            .collect();
+        let encoder_kv_inputs: Vec<String> = kv_inputs
+            .iter()
+            .filter(|n| n.contains(".encoder."))
+            .cloned()
+            .collect();
+        let decoder_kv_outputs: Vec<String> = kv_outputs
+            .iter()
+            .filter(|n| n.contains(".decoder."))
+            .cloned()
+            .collect();
+        let encoder_kv_outputs: Vec<String> = kv_outputs
+            .iter()
+            .filter(|n| n.contains(".encoder."))
+            .cloned()
+            .collect();
+        if decoder_kv_inputs.is_empty() || decoder_kv_outputs.is_empty() {
+            return Err(format!(
+                "Whisper decoder {} does not expose expected merged KV-cache slots",
+                decoder_path.display()
+            ));
+        }
+
+        let (num_heads, head_dim) = detect_kv_dims(&decoder, model_id);
+        let sot_token = tokenizer
+            .token_to_id("<|startoftranscript|>")
+            .map(i64::from)
+            .unwrap_or(50257);
+        let eos_token = tokenizer
+            .token_to_id("<|endoftext|>")
+            .map(i64::from)
+            .unwrap_or(50256);
+        let no_timestamps_token = tokenizer
+            .token_to_id("<|notimestamps|>")
+            .map(i64::from)
+            .unwrap_or(50362);
+
+        Ok(Self {
+            encoder,
+            decoder,
+            tokenizer,
+            encoder_output_name,
+            decoder_kv_inputs,
+            encoder_kv_inputs,
+            decoder_kv_outputs,
+            encoder_kv_outputs,
+            num_heads,
+            head_dim,
+            sot_token,
+            eos_token,
+            no_timestamps_token,
+            backend_label: format!("onnx-cpu ({model_id})"),
+        })
+    }
+
+    pub fn transcribe(&mut self, samples: &[f32], cancel: &AtomicBool) -> Result<String, String> {
+        if samples.is_empty() {
+            return Err("Empty audio buffer".to_string());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("transcription cancelled".to_string());
+        }
+        let mel = crate::fbank::compute_whisper_mel_80(samples);
+        let input_features = Tensor::<f32>::from_array((
+            [1usize, crate::fbank::N_MELS, crate::fbank::WHISPER_N_FRAMES],
+            mel,
+        ))
+        .map_err(|e| format!("Failed to build Whisper input_features tensor: {e}"))?;
+        let mut encoder_outputs = self
+            .encoder
+            .run(ort::inputs!["input_features" => input_features])
+            .map_err(|e| format!("Whisper encoder inference failed: {e}"))?;
+        let encoder_hidden = encoder_outputs
+            .remove(&self.encoder_output_name)
+            .ok_or_else(|| "Whisper encoder produced no output".to_string())?;
+        drop(encoder_outputs);
+
+        let mut prompt = vec![self.sot_token, self.no_timestamps_token];
+        if let Some(transcribe_id) = self.tokenizer.token_to_id("<|transcribe|>") {
+            prompt = vec![
+                self.sot_token,
+                i64::from(transcribe_id),
+                self.no_timestamps_token,
+            ];
+        }
+        let prompt_len = prompt.len();
+        let mut generated = prompt;
+        let mut decoder_kv_cache: Vec<DynValue> = Vec::new();
+        let mut encoder_kv_cache: Vec<DynValue> = Vec::new();
+        let dummy_size = self.num_heads * self.head_dim;
+
+        for step in 0..224 {
+            if cancel.load(Ordering::Acquire) {
+                return Err("transcription cancelled".to_string());
+            }
+            let input_ids = if step == 0 {
+                Tensor::<i64>::from_array(([1usize, generated.len()], generated.clone()))
+            } else {
+                let last = *generated.last().unwrap_or(&self.sot_token);
+                Tensor::<i64>::from_array(([1usize, 1usize], vec![last]))
+            }
+            .map_err(|e| format!("Failed to build Whisper input_ids tensor: {e}"))?;
+
+            let mut inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+                Vec::with_capacity(3 + self.decoder_kv_inputs.len() + self.encoder_kv_inputs.len());
+            inputs.push((Cow::Borrowed("input_ids"), input_ids.into()));
+            inputs.push((
+                Cow::Borrowed("encoder_hidden_states"),
+                SessionInputValue::from(&encoder_hidden),
+            ));
+
+            if step == 0 {
+                for kv_name in &self.decoder_kv_inputs {
+                    let dummy = Tensor::<f32>::from_array((
+                        [1usize, self.num_heads, 1usize, self.head_dim],
+                        vec![0.0f32; dummy_size],
+                    ))
+                    .map_err(|e| format!("Failed to build dummy Whisper decoder KV: {e}"))?;
+                    inputs.push((Cow::Borrowed(kv_name.as_str()), dummy.into()));
+                }
+                for kv_name in &self.encoder_kv_inputs {
+                    let dummy = Tensor::<f32>::from_array((
+                        [1usize, self.num_heads, 1usize, self.head_dim],
+                        vec![0.0f32; dummy_size],
+                    ))
+                    .map_err(|e| format!("Failed to build dummy Whisper encoder KV: {e}"))?;
+                    inputs.push((Cow::Borrowed(kv_name.as_str()), dummy.into()));
+                }
+            } else {
+                for (i, kv_name) in self.decoder_kv_inputs.iter().enumerate() {
+                    inputs.push((
+                        Cow::Borrowed(kv_name.as_str()),
+                        SessionInputValue::from(&decoder_kv_cache[i]),
+                    ));
+                }
+                for (i, kv_name) in self.encoder_kv_inputs.iter().enumerate() {
+                    inputs.push((
+                        Cow::Borrowed(kv_name.as_str()),
+                        SessionInputValue::from(&encoder_kv_cache[i]),
+                    ));
+                }
+            }
+
+            let use_cache = Tensor::<bool>::from_array(([1usize], vec![step > 0]))
+                .map_err(|e| format!("Failed to build Whisper use_cache_branch tensor: {e}"))?;
+            inputs.push((Cow::Borrowed("use_cache_branch"), use_cache.into()));
+
+            let mut outputs = self
+                .decoder
+                .run(inputs)
+                .map_err(|e| format!("Whisper decoder failed at step {step}: {e}"))?;
+
+            let next_token = {
+                let logits_val = &outputs["logits"];
+                let (shape, data) = logits_val
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| format!("Failed to extract Whisper logits: {e}"))?;
+                let slice: &[f32] = match shape.len() {
+                    3 => {
+                        let seq_len = shape[1].max(1) as usize;
+                        let vocab = shape[2] as usize;
+                        let offset = (seq_len - 1) * vocab;
+                        data.get(offset..offset + vocab)
+                            .ok_or_else(|| "Whisper logits slice out of bounds".to_string())?
+                    }
+                    2 => {
+                        let vocab = shape[1] as usize;
+                        data.get(..vocab)
+                            .ok_or_else(|| "Whisper logits slice out of bounds".to_string())?
+                    }
+                    _ => return Err(format!("Unexpected Whisper logits shape: {shape:?}")),
+                };
+                argmax(slice).ok_or_else(|| "Empty Whisper logits vector".to_string())?
+            };
+            if next_token == self.eos_token {
+                break;
+            }
+            generated.push(next_token);
+            if is_stuck_repeating(&generated[prompt_len..]) {
+                break;
+            }
+
+            let mut next_decoder_kv = Vec::with_capacity(self.decoder_kv_outputs.len());
+            for name in &self.decoder_kv_outputs {
+                if let Some(val) = outputs.remove(name.as_str()) {
+                    next_decoder_kv.push(val);
+                }
+            }
+            decoder_kv_cache = next_decoder_kv;
+            if step == 0 {
+                let mut enc_kv = Vec::with_capacity(self.encoder_kv_outputs.len());
+                for name in &self.encoder_kv_outputs {
+                    if let Some(val) = outputs.remove(name.as_str()) {
+                        enc_kv.push(val);
+                    }
+                }
+                encoder_kv_cache = enc_kv;
+            }
+        }
+
+        let token_ids: Vec<u32> = generated
+            .iter()
+            .skip(prompt_len)
+            .map(|&id| id as u32)
+            .collect();
+        let text = self
+            .tokenizer
+            .decode(&token_ids, true)
+            .map_err(|e| format!("Whisper tokenizer decode failed: {e}"))?;
+        Ok(text.trim().to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

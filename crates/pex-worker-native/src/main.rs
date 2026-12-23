@@ -1,3 +1,5 @@
+#[cfg(feature = "onnx")]
+mod fbank;
 #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
 mod g2p;
 #[cfg(feature = "onnx")]
@@ -13,6 +15,8 @@ use pex_core::ipc::{
 use std::io;
 #[cfg(feature = "onnx")]
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncWrite, AsyncWriteExt, stdin, stdout};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +41,10 @@ enum Backend {
     Onnx(Box<OnnxBackend>),
     #[cfg(feature = "onnx")]
     Moonshine(Box<MoonshineBackend>),
+    #[cfg(feature = "onnx")]
+    SherpaCtc(Box<SherpaCtcBackend>),
+    #[cfg(feature = "onnx")]
+    Whisper(Box<WhisperBackend>),
     #[cfg(feature = "parakeet")]
     Parakeet(Box<ParakeetBackend>),
     #[cfg(feature = "parakeet")]
@@ -50,6 +58,20 @@ enum Backend {
 struct MoonshineBackend {
     _environment: ort::environment::Environment,
     stt: stt::MoonshineStt,
+}
+
+#[cfg(feature = "onnx")]
+#[derive(Debug)]
+struct SherpaCtcBackend {
+    _environment: ort::environment::Environment,
+    stt: stt::SherpaCtcStt,
+}
+
+#[cfg(feature = "onnx")]
+#[derive(Debug)]
+struct WhisperBackend {
+    _environment: ort::environment::Environment,
+    stt: stt::WhisperOnnxStt,
 }
 
 #[cfg(feature = "parakeet")]
@@ -253,11 +275,36 @@ fn load_model(
             Engine::SenseVoiceOnnx
             | Engine::ParaformerOnnx
             | Engine::DolphinOnnx
-            | Engine::OmnilingualOnnx
-            | Engine::WhisperOnnx => {
-                return Err(format!(
-                    "STT model '{model_id}' ({engine:?}) is cataloged, but its native decoder frontend is planned for Wave 1C; use `moonshine-*`, `parakeet-tdt-*`, or `cohere-transcribe-q4f16` today"
-                ));
+            | Engine::OmnilingualOnnx => {
+                let environment = ort::init()
+                    .build()
+                    .map_err(|e| format!("Cannot create ONNX environment: {e}"))?;
+                let use_lfr = matches!(engine, Engine::SenseVoiceOnnx | Engine::ParaformerOnnx);
+                let stt = stt::SherpaCtcStt::load(&environment, &model_id, dir, threads, use_lfr)?;
+                return Ok(LoadedModel {
+                    id: model_id,
+                    engine,
+                    sample_rate: 16_000,
+                    backend: Backend::SherpaCtc(Box::new(SherpaCtcBackend {
+                        _environment: environment,
+                        stt,
+                    })),
+                });
+            }
+            Engine::WhisperOnnx => {
+                let environment = ort::init()
+                    .build()
+                    .map_err(|e| format!("Cannot create ONNX environment: {e}"))?;
+                let stt = stt::WhisperOnnxStt::load(&environment, &model_id, dir, threads)?;
+                return Ok(LoadedModel {
+                    id: model_id,
+                    engine,
+                    sample_rate: 16_000,
+                    backend: Backend::Whisper(Box::new(WhisperBackend {
+                        _environment: environment,
+                        stt,
+                    })),
+                });
             }
             Engine::Kokoro | Engine::Piper => {}
         }
@@ -807,16 +854,21 @@ fn transcribe_test(samples: &[f32], sample_rate: u32, language: Option<String>) 
     }
 }
 
-async fn handle_request<R, W>(
+struct InboundFrame {
     request: WorkerRequest,
+    raw_pcm: Option<Vec<u8>>,
+}
+
+async fn handle_request<W>(
+    frame: InboundFrame,
     loaded: &mut Option<LoadedModel>,
-    reader: &mut R,
+    cancel_flag: &Arc<AtomicBool>,
     writer: &mut W,
 ) -> io::Result<bool>
 where
-    R: tokio::io::AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let InboundFrame { request, raw_pcm } = frame;
     match request {
         WorkerRequest::LoadModel {
             model_id,
@@ -845,6 +897,10 @@ where
                             Backend::Onnx(backend) => backend.backend_label.clone(),
                             #[cfg(feature = "onnx")]
                             Backend::Moonshine(backend) => backend.stt.backend_label.clone(),
+                            #[cfg(feature = "onnx")]
+                            Backend::SherpaCtc(backend) => backend.stt.backend_label.clone(),
+                            #[cfg(feature = "onnx")]
+                            Backend::Whisper(backend) => backend.stt.backend_label.clone(),
                             #[cfg(feature = "parakeet")]
                             Backend::Parakeet(backend) => backend.stt.backend_label.clone(),
                             #[cfg(feature = "parakeet")]
@@ -892,7 +948,10 @@ where
                 .await
                 .map_err(|e| io::Error::other(format!("synthesize task failed: {e}")))?,
                 #[cfg(feature = "onnx")]
-                Backend::Moonshine(_) | Backend::SileroVad(_) => {
+                Backend::Moonshine(_)
+                | Backend::SherpaCtc(_)
+                | Backend::Whisper(_)
+                | Backend::SileroVad(_) => {
                     let err = format!(
                         "Model '{}' is not a TTS model and cannot synthesize audio",
                         model.id
@@ -958,7 +1017,7 @@ where
                 .await?;
                 return Ok(true);
             }
-            let Some(pcm) = read_raw_frame(reader).await? else {
+            let Some(pcm) = raw_pcm else {
                 return Ok(false);
             };
             if pcm.len() != pcm_f32_le_bytes {
@@ -999,6 +1058,8 @@ where
                     return Ok(true);
                 }
             };
+            // Clear any stale Cancel sent before this request began.
+            cancel_flag.store(false, Ordering::Release);
             let (model, response) = match (&model.backend, model.engine) {
                 (
                     Backend::Test,
@@ -1015,24 +1076,28 @@ where
                     (model, resp)
                 }
                 #[cfg(feature = "onnx")]
-                (Backend::Moonshine(_), Engine::MoonshineOnnx) => {
+                (Backend::Moonshine(_), Engine::MoonshineOnnx)
+                | (Backend::Whisper(_), Engine::WhisperOnnx) => {
                     if sample_rate != 16_000 {
                         let resp = WorkerResponse::Error {
                             message: format!(
-                                "Moonshine requires 16000 Hz mono PCM, got {sample_rate} Hz"
+                                "STT requires 16000 Hz mono PCM, got {sample_rate} Hz"
                             ),
                         };
                         (model, resp)
                     } else {
                         let duration_ms =
                             (samples.len() as u64).saturating_mul(1000) / u64::from(sample_rate);
-                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let cancel = Arc::clone(cancel_flag);
                         let (model, result) = tokio::task::spawn_blocking(move || {
                             let res = match &mut model.backend {
                                 Backend::Moonshine(backend) => {
                                     backend.stt.transcribe(&samples, &cancel)
                                 }
-                                _ => Err("Moonshine backend unexpectedly missing".into()),
+                                Backend::Whisper(backend) => {
+                                    backend.stt.transcribe(&samples, &cancel)
+                                }
+                                _ => Err("STT backend unexpectedly missing".into()),
                             };
                             (model, res)
                         })
@@ -1042,6 +1107,50 @@ where
                             Ok(text) => WorkerResponse::Transcript {
                                 text,
                                 language: language.or_else(|| Some("en".into())),
+                                duration_ms,
+                            },
+                            Err(message) => WorkerResponse::Error { message },
+                        };
+                        (model, resp)
+                    }
+                }
+                #[cfg(feature = "onnx")]
+                (
+                    Backend::SherpaCtc(_),
+                    Engine::SenseVoiceOnnx
+                    | Engine::ParaformerOnnx
+                    | Engine::DolphinOnnx
+                    | Engine::OmnilingualOnnx,
+                ) => {
+                    if sample_rate != 16_000 {
+                        let resp = WorkerResponse::Error {
+                            message: format!(
+                                "STT requires 16000 Hz mono PCM, got {sample_rate} Hz"
+                            ),
+                        };
+                        (model, resp)
+                    } else {
+                        let duration_ms =
+                            (samples.len() as u64).saturating_mul(1000) / u64::from(sample_rate);
+                        let lang_clone = language.clone();
+                        let cancel = Arc::clone(cancel_flag);
+                        let (model, result) = tokio::task::spawn_blocking(move || {
+                            let res = match &mut model.backend {
+                                Backend::SherpaCtc(backend) => {
+                                    backend
+                                        .stt
+                                        .transcribe(&samples, lang_clone.as_deref(), &cancel)
+                                }
+                                _ => Err("CTC backend unexpectedly missing".into()),
+                            };
+                            (model, res)
+                        })
+                        .await
+                        .map_err(|e| io::Error::other(format!("transcribe task failed: {e}")))?;
+                        let resp = match result {
+                            Ok(text) => WorkerResponse::Transcript {
+                                text,
+                                language,
                                 duration_ms,
                             },
                             Err(message) => WorkerResponse::Error { message },
@@ -1112,7 +1221,7 @@ where
                 .await?;
                 return Ok(true);
             }
-            let Some(pcm) = read_raw_frame(reader).await? else {
+            let Some(pcm) = raw_pcm else {
                 return Ok(false);
             };
             if pcm.len() != pcm_f32_le_bytes {
@@ -1186,10 +1295,11 @@ where
             write_json_frame(writer, &response).await?;
         }
         WorkerRequest::Cancel => {
+            cancel_flag.store(true, Ordering::Release);
             write_json_frame(
                 writer,
                 &WorkerResponse::Error {
-                    message: "no active operation to cancel".into(),
+                    message: "cancelled".into(),
                 },
             )
             .await?;
@@ -1208,17 +1318,76 @@ where
     Ok(true)
 }
 
-async fn worker_loop<R, W>(reader: &mut R, writer: &mut W) -> io::Result<()>
+async fn worker_loop<R, W>(mut reader: R, writer: &mut W) -> io::Result<()>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let reader_cancel = Arc::clone(&cancel_flag);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<InboundFrame>>(16);
+
+    // Dedicated reader task keeps stdin drained even while a blocking ONNX
+    // decode runs, so `Cancel` flips `cancel_flag` immediately mid-decode.
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let request = match read_json_frame::<_, WorkerRequest>(&mut reader).await {
+                Ok(Some(req)) => req,
+                Ok(None) => break,
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+            };
+            if matches!(request, WorkerRequest::Cancel) {
+                reader_cancel.store(true, Ordering::Release);
+            }
+            let needs_raw = matches!(
+                request,
+                WorkerRequest::Transcribe {
+                    pcm_f32_le_bytes,
+                    ..
+                } if pcm_f32_le_bytes <= MAX_FRAME_BYTES
+            ) || matches!(
+                request,
+                WorkerRequest::ScoreVad {
+                    pcm_f32_le_bytes,
+                    ..
+                } if pcm_f32_le_bytes <= MAX_FRAME_BYTES
+            );
+            let raw_pcm = if needs_raw {
+                match read_raw_frame(&mut reader).await {
+                    Ok(pcm) => pcm,
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        break;
+                    }
+                }
+            } else {
+                None
+            };
+            let is_shutdown = matches!(request, WorkerRequest::Shutdown);
+            if tx
+                .send(Ok(InboundFrame { request, raw_pcm }))
+                .await
+                .is_err()
+                || is_shutdown
+            {
+                break;
+            }
+        }
+    });
+
     let mut loaded = None;
-    while let Some(request) = read_json_frame::<_, WorkerRequest>(reader).await? {
-        if !handle_request(request, &mut loaded, reader, writer).await? {
+    while let Some(item) = rx.recv().await {
+        let frame = item?;
+        if !handle_request(frame, &mut loaded, &cancel_flag, writer).await? {
+            drop(rx);
+            let _ = reader_task.await;
             return Ok(());
         }
     }
+    let _ = reader_task.await;
     drop(loaded);
     write_json_frame(writer, &WorkerResponse::Bye).await?;
     writer.flush().await
@@ -1231,7 +1400,7 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .finish();
     let _ = tracing::subscriber::set_global_default(subscriber);
-    worker_loop(&mut stdin(), &mut stdout()).await?;
+    worker_loop(stdin(), &mut stdout()).await?;
     Ok(())
 }
 
@@ -1275,9 +1444,9 @@ mod tests {
     #[tokio::test]
     async fn test_request_load_synthesize_and_shutdown_frames() {
         let (mut client, server) = duplex(1 << 20);
-        let (mut worker_reader, mut worker_writer) = tokio::io::split(server);
+        let (worker_reader, mut worker_writer) = tokio::io::split(server);
         let task = tokio::spawn(async move {
-            worker_loop(&mut worker_reader, &mut worker_writer)
+            worker_loop(worker_reader, &mut worker_writer)
                 .await
                 .unwrap();
         });
@@ -1336,9 +1505,9 @@ mod tests {
     #[tokio::test]
     async fn test_request_transcribe_and_unload_frames() {
         let (mut client, server) = duplex(1 << 20);
-        let (mut worker_reader, mut worker_writer) = tokio::io::split(server);
+        let (worker_reader, mut worker_writer) = tokio::io::split(server);
         let task = tokio::spawn(async move {
-            worker_loop(&mut worker_reader, &mut worker_writer)
+            worker_loop(worker_reader, &mut worker_writer)
                 .await
                 .unwrap();
         });
@@ -1407,8 +1576,7 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let (read_half, mut write_half) = tokio::io::split(server);
         let task = tokio::spawn(async move {
-            let mut reader = read_half;
-            worker_loop(&mut reader, &mut write_half).await.unwrap();
+            worker_loop(read_half, &mut write_half).await.unwrap();
         });
         write_json_frame(
             &mut client,
@@ -1442,6 +1610,11 @@ mod tests {
         write_raw_frame(&mut client, &pcm).await.unwrap();
         let score: WorkerResponse = read_json_frame(&mut client).await.unwrap().unwrap();
         assert!(matches!(score, WorkerResponse::VadScore { probability } if probability > 0.1));
+        write_json_frame(&mut client, &WorkerRequest::Cancel)
+            .await
+            .unwrap();
+        let cancelled: WorkerResponse = read_json_frame(&mut client).await.unwrap().unwrap();
+        assert!(matches!(cancelled, WorkerResponse::Error { message } if message == "cancelled"));
         write_json_frame(&mut client, &WorkerRequest::Shutdown)
             .await
             .unwrap();
