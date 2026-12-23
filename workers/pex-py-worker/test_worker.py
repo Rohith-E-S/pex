@@ -170,6 +170,9 @@ class WorkerTests(unittest.TestCase):
             for stream in (process.stdin, process.stdout, process.stderr):
                 if stream is not None:
                     stream.close()
+            import shutil
+
+            shutil.rmtree(stub_dir, ignore_errors=True)
 
     def test_invalid_speed_variants_are_rejected_in_test_mode(self) -> None:
         for bad_speed in ("fast", None, True, 0, -1.0):
@@ -235,6 +238,12 @@ class WorkerTests(unittest.TestCase):
         self.stdin.close()
         self.assertEqual(self.process.wait(timeout=5), 1)
 
+    def test_truncated_header_is_fatal(self) -> None:
+        self.stdin.write(b"\x01\x02")
+        self.stdin.flush()
+        self.stdin.close()
+        self.assertEqual(self.process.wait(timeout=5), 1)
+
     def test_clean_eof_shuts_down(self) -> None:
         self.stdin.close()
         self.assertEqual(self.process.wait(timeout=5), 0)
@@ -244,6 +253,121 @@ class WorkerTests(unittest.TestCase):
         self.stdin.flush()
         self.assertEqual(json.loads(read_frame(self.stdout)), {"type": "bye"})
         self.assertEqual(self.process.wait(timeout=5), 0)
+
+
+class WorkerInternalsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("pex_worker_mod", WORKER)
+        assert spec is not None and spec.loader is not None
+        self.worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.worker)
+
+    def tearDown(self) -> None:
+        self.worker._torch = None
+        self.worker._unload()
+
+    def test_parse_speed_clamps_to_supported_range(self) -> None:
+        self.assertEqual(self.worker._parse_speed({"speed": 0.05}), 0.25)
+        self.assertEqual(self.worker._parse_speed({"speed": 9.0}), 4.0)
+        self.assertEqual(self.worker._parse_speed({"speed": 1.25}), 1.25)
+
+    def test_audio_response_rejects_oversize_pcm_before_framing(self) -> None:
+        resp, pcm = self.worker._audio_response(24000, b"\x00" * (MAX_FRAME_BYTES + 4))
+        self.assertEqual(resp["type"], "error")
+        self.assertIn(str(MAX_FRAME_BYTES), resp["message"])
+        self.assertIsNone(pcm)
+
+    def test_select_device_and_unload_handle_cuda_and_mps(self) -> None:
+        class _Cuda:
+            def __init__(self, avail: bool) -> None:
+                self._avail = avail
+                self.cleared = 0
+
+            def is_available(self) -> bool:
+                return self._avail
+
+            def empty_cache(self) -> None:
+                self.cleared += 1
+
+        class _Mps:
+            def __init__(self, avail: bool) -> None:
+                self._avail = avail
+                self.cleared = 0
+
+            def is_available(self) -> bool:
+                return self._avail
+
+            def empty_cache(self) -> None:
+                self.cleared += 1
+
+        class _Backends:
+            def __init__(self, mps: _Mps) -> None:
+                self.mps = mps
+
+        class _Torch:
+            def __init__(self, cuda: _Cuda, mps: _Mps) -> None:
+                self.cuda = cuda
+                self.mps = mps
+                self.backends = _Backends(mps)
+
+        cuda = _Cuda(True)
+        mps = _Mps(True)
+        self.worker._torch = _Torch(cuda, mps)
+        self.assertEqual(self.worker._select_device(False), "cpu")
+        self.assertEqual(self.worker._select_device(True), "cuda")
+        cuda._avail = False
+        self.assertEqual(self.worker._select_device(True), "mps")
+        self.worker._unload()
+        self.assertEqual(mps.cleared, 1)
+
+    def test_channels_first_downmix_if_numpy_available(self) -> None:
+        try:
+            import numpy as np  # type: ignore
+        except ImportError:
+            self.skipTest("numpy not installed")
+        # Channels-first stereo (2, 100): ch0=0.2, ch1=0.6 -> mean=0.4
+        wav = np.vstack([np.full(100, 0.2, dtype=np.float32), np.full(100, 0.6, dtype=np.float32)])
+        pcm = self.worker._waveform_to_f32_le(wav)
+        self.assertEqual(len(pcm), 100 * 4)
+        sample = struct.unpack("<f", pcm[:4])[0]
+        self.assertAlmostEqual(sample, 0.4, places=5)
+
+    def test_mock_qwen3_dispatch_and_empty_text_guard(self) -> None:
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class _FakeQwen:
+            def generate_custom_voice(self, **kwargs: object) -> tuple[list[list[float]], int]:
+                calls.append(("custom", kwargs))
+                return [[0.1, 0.2, 0.3]], 24000
+
+            def generate_voice_clone(self, **kwargs: object) -> tuple[list[list[float]], int]:
+                calls.append(("clone", kwargs))
+                return [[0.2, 0.3]], 24000
+
+        self.worker._loaded_model = "qwen3-tts-0.6b"
+        self.worker._backend = "qwen3"
+        self.worker._engine_variant = "custom"
+        self.worker._engine = _FakeQwen()
+        resp, pcm = self.worker._synthesize({"text": "   ", "speed": 1.0})
+        self.assertEqual(resp["type"], "error")
+        self.assertIsNone(pcm)
+
+        resp, pcm = self.worker._synthesize({"text": "hi", "voice": "serena", "language": "English"})
+        self.assertEqual(resp["type"], "audio_chunk")
+        assert pcm is not None
+        self.assertEqual(len(pcm), 3 * 4)
+        self.assertEqual(calls[0][0], "custom")
+        self.assertEqual(calls[0][1]["speaker"], "serena")
+
+        with tempfile.NamedTemporaryFile(suffix=".wav") as ref:
+            self.worker._engine_variant = "base"
+            resp, pcm = self.worker._synthesize({"text": "hi", "reference_audio": ref.name, "reference_text": ""})
+            self.assertEqual(resp["type"], "audio_chunk")
+            assert pcm is not None
+            self.assertEqual(calls[1][0], "clone")
+            self.assertTrue(calls[1][1].get("x_vector_only_mode"))
 
 
 if __name__ == "__main__":

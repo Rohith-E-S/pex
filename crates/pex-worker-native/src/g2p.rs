@@ -1,7 +1,11 @@
 use crate::tokenizer::phonemize_english_ipa;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const G2P_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const G2P_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MISAKI_HELPER_SCRIPT: &str = r#"
 import json, sys
@@ -14,7 +18,7 @@ EspeakWrapper.set_data_path(espeakng_loader.get_data_path())
 
 us_g2p = en.G2P(trf=False, british=False, fallback=espeak.EspeakFallback(british=False))
 gb_g2p = None
-piper_us = None
+piper_backends = {}
 
 def get_gb():
     global gb_g2p
@@ -22,13 +26,13 @@ def get_gb():
         gb_g2p = en.G2P(trf=False, british=True, fallback=espeak.EspeakFallback(british=True))
     return gb_g2p
 
-def get_piper():
-    global piper_us
-    if piper_us is None:
-        piper_us = phonemizer.backend.EspeakBackend(
-            language="en-us", preserve_punctuation=True, with_stress=True
+def get_piper(lang):
+    lang = (lang or "en-us").strip() or "en-us"
+    if lang not in piper_backends:
+        piper_backends[lang] = phonemizer.backend.EspeakBackend(
+            language=lang, preserve_punctuation=True, with_stress=True
         )
-    return piper_us
+    return piper_backends[lang]
 
 print(json.dumps({"ready": True}), flush=True)
 
@@ -40,9 +44,10 @@ for line in sys.stdin:
         req = json.loads(line)
         engine = req.get("engine", "kokoro")
         voice = req.get("voice", "")
+        language = req.get("language") or "en-us"
         text = req.get("text", "")
         if engine == "piper":
-            ps = get_piper().phonemize([text])
+            ps = get_piper(language).phonemize([text])
             ipa = ps[0].strip() if ps else ""
         else:
             g2p = get_gb() if voice.startswith(("bf_", "bm_")) else us_g2p
@@ -57,7 +62,7 @@ for line in sys.stdin:
 struct G2pProcess {
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout: Option<BufReader<ChildStdout>>,
 }
 
 impl Drop for G2pProcess {
@@ -84,6 +89,25 @@ impl Drop for PendingG2p {
 #[derive(Debug)]
 pub struct G2pBridge {
     process: Option<G2pProcess>,
+    respawn_failures: u8,
+}
+
+fn read_line_with_timeout(
+    reader: BufReader<ChildStdout>,
+    timeout: Duration,
+) -> Option<(BufReader<ChildStdout>, String)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut r = reader;
+        let mut line = String::new();
+        let res = r.read_line(&mut line).ok().map(|n| (r, n, line));
+        let _ = tx.send(res);
+    });
+    let (r, n, line) = rx.recv_timeout(timeout).ok()??;
+    if n == 0 {
+        return None;
+    }
+    Some((r, line))
 }
 
 impl G2pBridge {
@@ -95,20 +119,7 @@ impl G2pBridge {
             .arg(MISAKI_HELPER_SCRIPT)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // Helper import failures must be diagnosable, not silently
-            // swallowed: inherit goes worker stderr -> daemon stderr/log.
             .stderr(Stdio::inherit());
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: prctl(PR_SET_PDEATHSIG) is async-signal-safe in pre_exec.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                    Ok(())
-                });
-            }
-        }
         cmd.spawn()
             .ok()
             .map(|child| PendingG2p { child: Some(child) })
@@ -116,43 +127,74 @@ impl G2pBridge {
 
     pub fn finish_spawning(pending: Option<PendingG2p>) -> Self {
         let Some(mut pending) = pending else {
-            return Self { process: None };
+            return Self {
+                process: None,
+                respawn_failures: 0,
+            };
         };
         let Some(mut child) = pending.child.take() else {
-            return Self { process: None };
+            return Self {
+                process: None,
+                respawn_failures: 0,
+            };
         };
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
-            return Self { process: None };
+            return Self {
+                process: None,
+                respawn_failures: 1,
+            };
         };
-        let mut reader = BufReader::new(stdout);
-        let mut ready_line = String::new();
-        if reader.read_line(&mut ready_line).is_err() || !ready_line.contains("\"ready\"") {
+        let reader = BufReader::new(stdout);
+        let Some((reader, ready_line)) = read_line_with_timeout(reader, G2P_READY_TIMEOUT) else {
+            tracing::warn!("G2P helper timed out or exited before ready");
             let _ = child.kill();
             let _ = child.wait();
-            return Self { process: None };
+            return Self {
+                process: None,
+                respawn_failures: 1,
+            };
+        };
+        if !ready_line.contains("\"ready\"") {
+            tracing::warn!(
+                "G2P helper sent unexpected ready line: {}",
+                ready_line.trim()
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            return Self {
+                process: None,
+                respawn_failures: 1,
+            };
         }
         Self {
             process: Some(G2pProcess {
                 child,
                 stdin: BufWriter::new(stdin),
-                stdout: reader,
+                stdout: Some(reader),
             }),
+            respawn_failures: 0,
         }
     }
 
-    pub fn phonemize(&mut self, kokoro_mode: bool, voice: &str, text: &str) -> String {
+    pub fn phonemize(
+        &mut self,
+        kokoro_mode: bool,
+        voice: &str,
+        piper_language: Option<&str>,
+        text: &str,
+    ) -> String {
         let normalized = normalize_whitespace(text);
         if normalized.is_empty() {
             return String::new();
         }
-        if let Some(ipa) = self.query_misaki(kokoro_mode, voice, &normalized)
+        if let Some(ipa) = self.query_misaki(kokoro_mode, voice, piper_language, &normalized)
             && !ipa.trim().is_empty()
         {
             return ipa;
         }
-        if let Some(ipa) = query_system_espeak(kokoro_mode, voice, &normalized)
+        if let Some(ipa) = query_system_espeak(kokoro_mode, voice, piper_language, &normalized)
             && !ipa.trim().is_empty()
         {
             return ipa;
@@ -160,24 +202,52 @@ impl G2pBridge {
         phonemize_english_ipa(&normalized, kokoro_mode)
     }
 
-    fn query_misaki(&mut self, kokoro_mode: bool, voice: &str, text: &str) -> Option<String> {
-        let proc = self.process.as_mut()?;
+    fn query_misaki(
+        &mut self,
+        kokoro_mode: bool,
+        voice: &str,
+        piper_language: Option<&str>,
+        text: &str,
+    ) -> Option<String> {
+        // Attempt a bounded number of respawns if a previous helper crashed or timed out.
+        if self.process.is_none() {
+            if self.respawn_failures >= 2 {
+                return None;
+            }
+            let pending = Self::start_spawning()?;
+            let mut next = Self::finish_spawning(Some(pending));
+            next.respawn_failures = if next.process.is_some() {
+                0
+            } else {
+                self.respawn_failures.saturating_add(1)
+            };
+            *self = next;
+        }
+        let mut proc = self.process.take()?;
         let engine = if kokoro_mode { "kokoro" } else { "piper" };
         let req = serde_json::json!({
             "engine": engine,
             "voice": voice,
+            "language": piper_language.unwrap_or("en-us"),
             "text": text,
         });
         if writeln!(proc.stdin, "{req}").is_err() || proc.stdin.flush().is_err() {
-            self.process = None;
+            drop(proc);
             return None;
         }
-        let mut line = String::new();
-        if proc.stdout.read_line(&mut line).is_err() || line.is_empty() {
-            self.process = None;
+        let stdout = proc.stdout.take()?;
+        let Some((stdout, line)) = read_line_with_timeout(stdout, G2P_QUERY_TIMEOUT) else {
+            tracing::warn!("G2P helper timed out or died during phonemize");
+            drop(proc);
             return None;
-        }
+        };
+        proc.stdout = Some(stdout);
+        self.process = Some(proc);
         let parsed: serde_json::Value = serde_json::from_str(&line).ok()?;
+        if let Some(err) = parsed.get("error").and_then(serde_json::Value::as_str) {
+            tracing::warn!("G2P helper error: {err}");
+            return None;
+        }
         parsed
             .get("ipa")
             .and_then(serde_json::Value::as_str)
@@ -195,9 +265,6 @@ fn find_g2p_python() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Ordered search list for the g2p venv interpreter: explicit
-/// `PEX_G2P_PYTHON` override, then the provisioned venv under
-/// `venvs_dir()/g2p-venv`, then the legacy `data_dir()/g2p-venv` location.
 fn g2p_python_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("PEX_G2P_PYTHON") {
@@ -213,14 +280,19 @@ fn g2p_python_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-fn query_system_espeak(kokoro_mode: bool, voice: &str, text: &str) -> Option<String> {
-    let lang = if voice.starts_with("bf_") || voice.starts_with("bm_") {
+fn query_system_espeak(
+    kokoro_mode: bool,
+    voice: &str,
+    piper_language: Option<&str>,
+    text: &str,
+) -> Option<String> {
+    let lang = if !kokoro_mode {
+        piper_language.unwrap_or("en-us")
+    } else if voice.starts_with("bf_") || voice.starts_with("bm_") {
         "en-gb"
     } else {
         "en-us"
     };
-    // Text goes on stdin, never argv: chunk text starting with `-` would
-    // otherwise be parsed as a flag by espeak-ng.
     let mut child = Command::new("espeak-ng")
         .args(["-q", "-v", lang, "--ipa"])
         .stdin(Stdio::piped())
@@ -228,16 +300,41 @@ fn query_system_espeak(kokoro_mode: bool, voice: &str, text: &str) -> Option<Str
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    {
-        use std::io::Write as _;
-        let mut stdin = child.stdin.take()?;
-        stdin.write_all(text.as_bytes()).ok()?;
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout)
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+    let text_bytes = text.as_bytes().to_vec();
+    let deadline = Instant::now() + G2P_QUERY_TIMEOUT;
+    let out_bytes = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let _ = stdin.write_all(&text_bytes);
+        });
+        let reader = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let _ = writer.join();
+        let bytes = reader.join().ok()?;
+        if status.is_some_and(|s| s.success()) {
+            Some(bytes)
+        } else {
+            None
+        }
+    })?;
+    let raw = String::from_utf8_lossy(&out_bytes)
         .replace('\n', " ")
         .trim()
         .to_string();
@@ -249,14 +346,19 @@ fn query_system_espeak(kokoro_mode: bool, voice: &str, text: &str) -> Option<Str
 }
 
 fn espeak_ipa_to_kokoro(ipa: &str) -> String {
-    ipa.replace("aɪ", "I")
+    ipa.replace("d\u{0361}ʒ", "ʤ")
+        .replace("t\u{0361}ʃ", "ʧ")
+        .replace("aɪ", "I")
         .replace("aʊ", "W")
         .replace("eɪ", "A")
         .replace("oʊ", "O")
+        .replace("əʊ", "Q")
         .replace("ɔɪ", "Y")
         .replace("dʒ", "ʤ")
         .replace("tʃ", "ʧ")
-        .replace("ɾ", "T")
+        .replace('ɝ', "ɜɹ")
+        .replace('g', "ɡ")
+        .replace('ɾ', "T")
 }
 
 #[cfg(test)]
@@ -266,6 +368,10 @@ mod tests {
     #[test]
     fn converts_espeak_diphthongs_to_kokoro_shorthands() {
         assert_eq!(espeak_ipa_to_kokoro("haɪ tʃeɪndʒ"), "hI ʧAnʤ");
+        assert_eq!(
+            espeak_ipa_to_kokoro("ɡoʊ əʊ d\u{0361}ʒ t\u{0361}ʃ gɝ"),
+            "ɡO Q ʤ ʧ ɡɜɹ"
+        );
     }
 
     #[test]
