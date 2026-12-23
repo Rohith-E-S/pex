@@ -641,46 +641,7 @@ mod tests {
         }
     }
 
-    /// Speed clicks persist to the real config.toml; serialize those tests
-    /// and restore the file afterwards (same pattern as the Studio tests).
-    static SPEED_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct SpeedConfigGuard {
-        path: std::path::PathBuf,
-        previous: Option<Vec<u8>>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl SpeedConfigGuard {
-        fn new() -> Self {
-            let lock = SPEED_CONFIG_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let path = pex_core::config::PexConfig::config_path();
-            let previous = std::fs::read(&path).ok();
-            Self {
-                path,
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for SpeedConfigGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(bytes) => {
-                    if let Some(parent) = self.path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&self.path, bytes);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&self.path);
-                }
-            }
-        }
-    }
+    type SpeedConfigGuard = crate::tests::ConfigGuard;
 
     fn runtime(state: UiState) -> Runtime<UiState> {
         Runtime::new(

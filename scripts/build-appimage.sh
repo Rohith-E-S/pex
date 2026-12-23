@@ -36,22 +36,28 @@ appdir="$dist/Pex.AppDir"
 tools="${XDG_CACHE_HOME:-$HOME/.cache}/pex-appimage"
 mkdir -p "$dist" "$tools"
 
-fetch() { # fetch <url> <dest>
-    # The tools only ship as rolling `continuous` builds upstream, so there
-    # is no release checksum to pin against; download to a temp file and
-    # rename so a partial download is never cached as if complete.
+fetch() { # fetch <url> <dest> <expected_sha256_or_empty>
     if [ ! -x "$2" ]; then
         echo "downloading $(basename "$2")"
         curl -fsSL --retry 3 "$1" -o "$2.tmp.$$"
+        if [ -n "${3:-}" ]; then
+            echo "$3  $2.tmp.$$" | sha256sum -c -
+        elif [ "${PEX_REQUIRE_TOOL_CHECKSUMS:-0}" = "1" ]; then
+            rm -f "$2.tmp.$$"
+            echo "refusing unverified download for $(basename "$2") (set checksum env)" >&2
+            exit 1
+        fi
         chmod +x "$2.tmp.$$"
         mv "$2.tmp.$$" "$2"
+    elif [ -n "${3:-}" ]; then
+        echo "$3  $2" | sha256sum -c -
     fi
 }
 
 linuxdeploy="$tools/linuxdeploy-$arch.AppImage"
 appimagetool="$tools/appimagetool-$arch.AppImage"
-fetch "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage" "$linuxdeploy"
-fetch "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$arch.AppImage" "$appimagetool"
+fetch "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage" "$linuxdeploy" "${LINUXDEPLOY_SHA256:-}"
+fetch "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$arch.AppImage" "$appimagetool" "${APPIMAGETOOL_SHA256:-}"
 
 echo "assembling AppDir"
 rm -rf "$appdir"
@@ -66,9 +72,9 @@ install -Dm644 "$root/packaging/pex.svg" "$appdir/usr/share/icons/hicolor/scalab
 install -Dm644 "$root/packaging/pex.appdata.xml" "$appdir/usr/share/metainfo/pex.appdata.xml"
 cp "$root/packaging/pex.png" "$appdir/.DirIcon"
 
-# Bundle userland libraries but keep the graphics/audio stack system-provided:
-# Mesa, Vulkan loaders, GPU drivers, Wayland/X11 client libs and ALSA must come
-# from the host (ALSA also resolves its plugin directory from the system libdir).
+# Bundle userland libraries but keep the graphics/audio/input stack system-provided:
+# Mesa, Vulkan loaders, GPU drivers, Wayland/X11 client libs, xkb, fonts, udev,
+# and ALSA must come from the host (ALSA also resolves plugins from host libdir).
 echo "bundling libraries"
 export APPIMAGE_EXTRACT_AND_RUN=1
 ARCH="$arch" "$linuxdeploy" \
@@ -90,6 +96,14 @@ ARCH="$arch" "$linuxdeploy" \
     --exclude-library 'libwayland-*.so*' \
     --exclude-library 'libX11*.so*' \
     --exclude-library 'libxcb*.so*' \
+    --exclude-library 'libXcursor*.so*' \
+    --exclude-library 'libXi*.so*' \
+    --exclude-library 'libXrandr*.so*' \
+    --exclude-library 'libXfixes*.so*' \
+    --exclude-library 'libxkbcommon*.so*' \
+    --exclude-library 'libfontconfig*.so*' \
+    --exclude-library 'libfreetype*.so*' \
+    --exclude-library 'libudev*.so*' \
     --exclude-library 'libnvidia-*.so*'
 
 output="$dist/Pex-$version-$arch.AppImage"
