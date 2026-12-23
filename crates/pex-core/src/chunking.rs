@@ -2,6 +2,15 @@ use crate::config::CodeBlockMode;
 use crate::config::HygieneConfig;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChunkProfile {
+    #[default]
+    Document,
+    /// Low-latency conversational voice mode: cuts the first utterance early
+    /// (40-160 chars) so TTS starts speaking within the first clause/sentence.
+    Conversational,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeechChunk {
     pub index: usize,
@@ -23,12 +32,24 @@ pub struct BurstPlan {
     pub windows: Vec<Vec<SpeechChunk>>,
 }
 
+fn parse_fence(trimmed: &str) -> Option<(char, usize, &str)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count >= 3 {
+        Some((first, count, &trimmed[count * first.len_utf8()..]))
+    } else {
+        None
+    }
+}
+
 /// Zero-config text hygiene before custom rules: strips Markdown, collapses URLs, handles code fences.
 pub fn apply_default_hygiene(input: &str, cfg: &HygieneConfig) -> String {
     let mut out = String::with_capacity(input.len());
-    // The fence character that opened the current block (` or ~), if any:
-    // only a fence of the same character closes it.
-    let mut fence_char: Option<char> = None;
+    // Track opening fence char and length so nested shorter fences don't close early.
+    let mut open_fence: Option<(char, usize)> = None;
     let mut fence_lang = String::new();
 
     for line in input.lines() {
@@ -39,39 +60,40 @@ pub fn apply_default_hygiene(input: &str, cfg: &HygieneConfig) -> String {
             }
             continue;
         }
-        let fence_marker = trimmed
-            .strip_prefix("```")
-            .map(|rest| ('`', rest.to_string()))
-            .or_else(|| {
-                trimmed
-                    .strip_prefix("~~~")
-                    .map(|rest| ('~', rest.to_string()))
-            });
-        if let Some((marker, rest)) = fence_marker
-            && fence_char.is_none_or(|open| open == marker)
-        {
-            if fence_char.is_none() {
-                fence_char = Some(marker);
-                fence_lang = rest.trim().to_string();
-            } else {
-                fence_char = None;
-                match cfg.code_block_mode {
-                    CodeBlockMode::Skip => {}
-                    CodeBlockMode::Summarize => {
-                        if fence_lang.is_empty() {
-                            out.push_str("Code block skipped.\n");
-                        } else {
-                            out.push_str(&format!("{fence_lang} code block skipped.\n"));
-                        }
-                    }
-                    CodeBlockMode::Read => {}
+        if let Some((marker, len, rest)) = parse_fence(trimmed) {
+            match open_fence {
+                None => {
+                    open_fence = Some((marker, len));
+                    fence_lang = rest.trim().to_string();
+                    continue;
                 }
-                fence_lang.clear();
+                Some((open_char, open_len))
+                    if marker == open_char && len >= open_len && rest.trim().is_empty() =>
+                {
+                    open_fence = None;
+                    match cfg.code_block_mode {
+                        CodeBlockMode::Skip => {}
+                        CodeBlockMode::Summarize => {
+                            if fence_lang.is_empty() {
+                                out.push_str("Code block skipped.\n");
+                            } else {
+                                out.push_str(&format!("{fence_lang} code block skipped.\n"));
+                            }
+                        }
+                        CodeBlockMode::Read => {}
+                    }
+                    fence_lang.clear();
+                    continue;
+                }
+                Some(_) => {}
             }
-            continue;
         }
 
-        if fence_char.is_some() && cfg.code_block_mode != CodeBlockMode::Read {
+        if open_fence.is_some() {
+            if cfg.code_block_mode == CodeBlockMode::Read {
+                out.push_str(trimmed);
+                out.push('\n');
+            }
             continue;
         }
 
@@ -92,6 +114,23 @@ pub fn apply_default_hygiene(input: &str, cfg: &HygieneConfig) -> String {
     out.trim().to_string()
 }
 
+fn find_matching_paren(chars: &[char], open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, &ch) in chars[open_idx..].iter().enumerate() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open_idx + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn strip_markdown_inline(line: &str) -> String {
     let mut s = line.trim_start();
     // Strip ATX heading hashes
@@ -107,22 +146,26 @@ fn strip_markdown_inline(line: &str) -> String {
         s = rest;
     }
 
-    // Replace Markdown links [label](url) -> label
+    // Replace Markdown images ![alt](url) -> alt and links [label](url) -> label (supports nested parens).
     let mut result = String::with_capacity(s.len());
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '['
-            && let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']')
+        let is_image = chars[i] == '!' && chars.get(i + 1) == Some(&'[');
+        let bracket_start = if is_image { i + 1 } else { i };
+        if (is_image || chars[i] == '[')
+            && let Some(close_rel) = chars[bracket_start + 1..].iter().position(|&c| c == ']')
         {
-            let label_end = i + 1 + close_bracket;
+            let label_end = bracket_start + 1 + close_rel;
             if label_end + 1 < chars.len()
                 && chars[label_end + 1] == '('
-                && let Some(close_paren) = chars[label_end + 2..].iter().position(|&c| c == ')')
+                && let Some(close_paren) = find_matching_paren(&chars, label_end + 1)
             {
-                let label: String = chars[i + 1..label_end].iter().collect();
-                result.push_str(&label);
-                i = label_end + 2 + close_paren + 1;
+                let label: String = chars[bracket_start + 1..label_end].iter().collect();
+                if !label.trim().is_empty() {
+                    result.push_str(&label);
+                }
+                i = close_paren + 1;
                 continue;
             }
         }
@@ -174,49 +217,80 @@ fn collapse_urls(line: &str) -> String {
 
 /// Paragraphs longer than this are split before synthesis bursts are formed.
 pub const MAX_CHUNK_CHARS: usize = 1200;
+/// Conversational voice-mode limits for snappy time-to-first-audio.
+pub const CONVERSATIONAL_FIRST_CHUNK_MIN: usize = 20;
+pub const CONVERSATIONAL_FIRST_CHUNK_MAX: usize = 160;
+pub const CONVERSATIONAL_CHUNK_MAX: usize = 320;
 
-/// Split a paragraph longer than `max_chars` at sentence boundaries
-/// (`.`, `!`, `?` followed by whitespace/end), falling back to word
-/// boundaries. Pieces are trimmed and in order; every piece is at most
-/// `max_chars` unless it is a single word longer than the limit.
+const ABBREVIATIONS: &[&str] = &[
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "e.g", "i.e", "no", "fig",
+    "al", "inc", "ltd",
+];
+
+fn ends_with_abbreviation(before_dot: &str) -> bool {
+    let token = before_dot
+        .split_whitespace()
+        .next_back()
+        .unwrap_or("")
+        .trim_start_matches(['(', '[', '"', '\'', '“', '‘']);
+    let lower = token.to_ascii_lowercase();
+    ABBREVIATIONS.contains(&lower.as_str())
+}
+
+fn char_to_byte_limit(s: &str, max_chars: usize) -> usize {
+    s.char_indices()
+        .nth(max_chars)
+        .map_or(s.len(), |(idx, _)| idx)
+}
+
+fn advance_closing_punct(s: &str, mut byte_idx: usize) -> usize {
+    while let Some(ch) = s[byte_idx..].chars().next() {
+        if matches!(ch, '"' | '\'' | '”' | '’' | ')' | ']') {
+            byte_idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    byte_idx
+}
+
+/// Split a paragraph longer than `max_chars` (Unicode scalar count) at sentence
+/// boundaries (respecting abbreviations and trailing quotes/parens), falling
+/// back to word boundaries.
 fn split_long_paragraph(text: &str, max_chars: usize) -> Vec<String> {
-    if text.len() <= max_chars {
+    if text.chars().count() <= max_chars {
         return vec![text.to_string()];
     }
     let mut pieces = Vec::new();
     let mut rest = text;
     while !rest.trim().is_empty() {
         rest = rest.trim_start();
-        if rest.len() <= max_chars {
+        if rest.chars().count() <= max_chars {
             pieces.push(rest.trim_end().to_string());
             break;
         }
-        // Largest char boundary at or below the limit.
-        let mut window_end = max_chars.min(rest.len());
-        while window_end > 0 && !rest.is_char_boundary(window_end) {
-            window_end -= 1;
-        }
+        let window_end = char_to_byte_limit(rest, max_chars);
         let window = &rest[..window_end];
-        // Last sentence boundary inside the window: punctuation at `i`
-        // whose following byte is whitespace (or the window end, which is
-        // only a sentence end when it is the end of `rest` -- excluded
-        // here since `rest` is longer than the window -- so require
-        // whitespace or a following char in `rest`).
         let mut cut: Option<usize> = None;
         for (i, ch) in window.char_indices() {
             if matches!(ch, '.' | '!' | '?') {
-                let after = i + ch.len_utf8();
-                let is_boundary = rest[after..]
+                if ch == '.' && ends_with_abbreviation(&rest[..i]) {
+                    continue;
+                }
+                let after_punct = advance_closing_punct(rest, i + ch.len_utf8());
+                if after_punct > window_end {
+                    continue;
+                }
+                let is_boundary = rest[after_punct..]
                     .chars()
                     .next()
-                    .is_some_and(|next| next.is_whitespace());
+                    .is_some_and(char::is_whitespace);
                 if is_boundary {
-                    cut = Some(after);
+                    cut = Some(after_punct);
                 }
             }
         }
         if cut.is_none() {
-            // Fall back to the last whitespace inside the window.
             cut = window
                 .char_indices()
                 .filter(|(_, ch)| ch.is_whitespace())
@@ -225,15 +299,10 @@ fn split_long_paragraph(text: &str, max_chars: usize) -> Vec<String> {
         }
         let cut = match cut {
             Some(cut) if cut > 0 => cut,
-            _ => {
-                // A single word longer than the limit (or no boundary in
-                // the window): take everything up to the next whitespace
-                // after the window, or the whole remainder.
-                match rest[window_end..].find(|ch: char| ch.is_whitespace()) {
-                    Some(offset) => window_end + offset,
-                    None => rest.len(),
-                }
-            }
+            _ => match rest[window_end..].find(char::is_whitespace) {
+                Some(offset) => window_end + offset,
+                None => rest.len(),
+            },
         };
         let piece = rest[..cut].trim();
         if !piece.is_empty() {
@@ -248,9 +317,73 @@ fn split_long_paragraph(text: &str, max_chars: usize) -> Vec<String> {
     }
 }
 
+fn split_conversational_first(text: &str) -> Vec<String> {
+    let total = text.chars().count();
+    if total <= CONVERSATIONAL_FIRST_CHUNK_MAX {
+        return vec![text.to_string()];
+    }
+    let window_end = char_to_byte_limit(text, CONVERSATIONAL_FIRST_CHUNK_MAX);
+    let window = &text[..window_end];
+    let mut first_sentence: Option<usize> = None;
+    let mut first_clause: Option<usize> = None;
+    for (i, ch) in window.char_indices() {
+        let chars_so_far = window[..i].chars().count() + 1;
+        if chars_so_far < CONVERSATIONAL_FIRST_CHUNK_MIN {
+            continue;
+        }
+        if matches!(ch, '.' | '!' | '?') {
+            if ch == '.' && ends_with_abbreviation(&text[..i]) {
+                continue;
+            }
+            let after = advance_closing_punct(text, i + ch.len_utf8());
+            if text[after..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+            {
+                first_sentence = Some(after);
+                break;
+            }
+        } else if first_clause.is_none()
+            && matches!(ch, ';' | ':' | ',' | '—')
+            && text[i + ch.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            first_clause = Some(i + ch.len_utf8());
+        }
+    }
+    let cut = first_sentence.or(first_clause);
+    if let Some(idx) = cut {
+        let head = text[..idx].trim();
+        let tail = text[idx..].trim();
+        if !head.is_empty() && !tail.is_empty() {
+            let mut out = vec![head.to_string()];
+            out.extend(split_long_paragraph(tail, CONVERSATIONAL_CHUNK_MAX));
+            return out;
+        }
+    }
+    split_long_paragraph(text, CONVERSATIONAL_CHUNK_MAX)
+}
+
 /// Keeps paragraphs intact for synthesis, then groups them into adaptive bursts.
 pub fn plan_chunks_and_bursts(
     cleaned_text: &str,
+    short_max_chars: usize,
+    long_window_chars: usize,
+) -> BurstPlan {
+    plan_chunks_with_profile(
+        cleaned_text,
+        ChunkProfile::Document,
+        short_max_chars,
+        long_window_chars,
+    )
+}
+
+pub fn plan_chunks_with_profile(
+    cleaned_text: &str,
+    profile: ChunkProfile,
     short_max_chars: usize,
     long_window_chars: usize,
 ) -> BurstPlan {
@@ -270,7 +403,12 @@ pub fn plan_chunks_and_bursts(
 
     let mut chunks: Vec<SpeechChunk> = Vec::new();
     for (paragraph_index, text) in paragraphs.into_iter().enumerate() {
-        for piece in split_long_paragraph(&text, MAX_CHUNK_CHARS) {
+        let pieces = match profile {
+            ChunkProfile::Document => split_long_paragraph(&text, MAX_CHUNK_CHARS),
+            ChunkProfile::Conversational if chunks.is_empty() => split_conversational_first(&text),
+            ChunkProfile::Conversational => split_long_paragraph(&text, CONVERSATIONAL_CHUNK_MAX),
+        };
+        for piece in pieces {
             let index = chunks.len();
             chunks.push(SpeechChunk {
                 index,
@@ -280,7 +418,7 @@ pub fn plan_chunks_and_bursts(
         }
     }
 
-    let total_chars: usize = chunks.iter().map(|c| c.text.len()).sum();
+    let total_chars: usize = chunks.iter().map(|c| c.text.chars().count()).sum();
     if total_chars <= short_max_chars {
         return BurstPlan {
             strategy: BurstStrategy::SingleBurst,
@@ -292,7 +430,7 @@ pub fn plan_chunks_and_bursts(
     let mut current = Vec::new();
     let mut current_chars = 0;
     for chunk in chunks {
-        let len = chunk.text.len();
+        let len = chunk.text.chars().count();
         if !current.is_empty() && current_chars + len > long_window_chars {
             windows.push(current);
             current = Vec::new();
@@ -449,5 +587,30 @@ mod tests {
         assert_eq!(chunks[1].text, "Short one.");
         assert_eq!(chunks[1].paragraph_index, 1);
         assert_eq!(chunks[1].index, 1);
+    }
+
+    #[test]
+    fn conversational_profile_splits_first_chunk_early_for_low_ttfa() {
+        let text = "Okay, let's check the logs right now. After that we can isolate the slow step in the worker loop and make sure audio playback stays smooth without any underruns or pauses during normal conversation.";
+        let plan = plan_chunks_with_profile(text, ChunkProfile::Conversational, 1800, 4500);
+        let chunks = &plan.windows[0];
+        assert!(chunks.len() >= 2);
+        let first_len = chunks[0].text.chars().count();
+        assert!(
+            (CONVERSATIONAL_FIRST_CHUNK_MIN..=CONVERSATIONAL_FIRST_CHUNK_MAX).contains(&first_len),
+            "unexpected first chunk length: {first_len} ({:?})",
+            chunks[0].text
+        );
+    }
+
+    #[test]
+    fn hygiene_handles_images_nested_parens_and_exact_fence_lengths() {
+        let cfg = HygieneConfig::default();
+        let src = "See ![logo](https://example.com/a_(b).png) and [docs](https://en.wikipedia.org/wiki/Rust_(programming_language)).\n````md\n```rust\nfn nested() {}\n```\n````\nAfter.";
+        let cleaned = apply_default_hygiene(src, &cfg);
+        assert!(cleaned.contains("See logo and docs."));
+        assert!(!cleaned.contains("nested()"));
+        assert!(cleaned.contains("md code block skipped."));
+        assert!(cleaned.contains("After."));
     }
 }

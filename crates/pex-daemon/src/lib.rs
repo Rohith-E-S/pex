@@ -22,8 +22,9 @@ use pex_core::{
     download::JobRegistry,
     hardware::{HardwareProfile, LoadFitDecision},
     ipc::{
-        DaemonPhase, DaemonRequest, DaemonResponse, DaemonStatus, WorkerRequest, WorkerResponse,
-        le_bytes_to_f32_vec, read_json_frame, read_raw_frame, write_json_frame,
+        DaemonPhase, DaemonRequest, DaemonResponse, DaemonStatus, VoiceEvent, VoiceSessionState,
+        WorkerRequest, WorkerResponse, le_bytes_to_f32_vec, read_json_frame, read_raw_frame,
+        write_json_frame,
     },
     lifecycle::{ModelBackendLifecycle, ModelLifecycleManager, ModelState},
     voices::{VoiceProfile, VoiceStore},
@@ -36,7 +37,7 @@ use tokio::{
     io::BufReader,
     net::UnixListener,
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{Mutex, watch},
+    sync::{Mutex, broadcast, watch},
     task::JoinHandle,
 };
 
@@ -740,6 +741,11 @@ pub struct PexDaemon {
     /// Bumped whenever a pause timer should be abandoned (resume, stop, new speech).
     pause_generation: AtomicU64,
     pause_unload_timeout: Duration,
+    voice_state: Mutex<VoiceSessionState>,
+    mic_rms: Mutex<f32>,
+    ducked: AtomicBool,
+    events_tx: broadcast::Sender<VoiceEvent>,
+    test_synth: bool,
     shutdown_tx: watch::Sender<bool>,
     // Kept alive so `request_shutdown` still records the flag before the
     // serve loop subscribes.
@@ -785,6 +791,7 @@ impl PexDaemon {
         };
         let default_speed = config.default_speed;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (events_tx, _) = broadcast::channel(64);
         Arc::new(Self {
             config,
             active_speed: Mutex::new(default_speed),
@@ -799,9 +806,96 @@ impl PexDaemon {
             speak_lock: Mutex::new(()),
             pause_generation: AtomicU64::new(0),
             pause_unload_timeout,
+            voice_state: Mutex::new(VoiceSessionState::Idle),
+            mic_rms: Mutex::new(0.0),
+            ducked: AtomicBool::new(false),
+            events_tx,
+            test_synth,
             shutdown_tx,
             _shutdown_rx: shutdown_rx,
         })
+    }
+
+    /// Subscribe to real-time conversational voice events emitted by the daemon.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<VoiceEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Emit a voice state transition event to all active subscribers.
+    async fn set_voice_state(&self, state: VoiceSessionState, mic_rms: Option<f32>) {
+        *self.voice_state.lock().await = state;
+        let rms = if let Some(v) = mic_rms {
+            let clean = if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            *self.mic_rms.lock().await = clean;
+            clean
+        } else {
+            *self.mic_rms.lock().await
+        };
+        let phase = self
+            .phase
+            .lock()
+            .await
+            .explicit
+            .clone()
+            .unwrap_or(DaemonPhase::Idle);
+        let _ = self.events_tx.send(VoiceEvent::StateChanged {
+            voice_state: state,
+            phase,
+            mic_rms: rms,
+        });
+    }
+
+    /// Transcribe mono f32 PCM samples using the configured local STT backend.
+    /// In `test_synth` mode returns a deterministic transcript so the full
+    /// voice-mode loop can be tested without external model weights.
+    pub async fn transcribe_pcm(
+        &self,
+        sample_rate: u32,
+        samples: &[f32],
+        language: Option<String>,
+    ) -> Result<(String, Option<String>, u64)> {
+        if samples.is_empty() {
+            return Err(PexError::Config("audio input must not be empty".into()));
+        }
+        let sr = sample_rate.max(1) as u64;
+        let duration_ms = (samples.len() as u64).saturating_mul(1000) / sr;
+        self.set_voice_state(VoiceSessionState::Transcribing, None)
+            .await;
+        if self.test_synth {
+            let text = format!(
+                "test transcript ({duration_ms}ms, {} samples)",
+                samples.len()
+            );
+            let lang = language.or_else(|| Some("en".into()));
+            let _ = self.events_tx.send(VoiceEvent::Transcript {
+                text: text.clone(),
+                duration_ms,
+            });
+            self.set_voice_state(VoiceSessionState::Idle, None).await;
+            return Ok((text, lang, duration_ms));
+        }
+        let root = PexConfig::models_dir();
+        let stt_models =
+            pex_core::catalog::installed_models_of_kind(&root, pex_core::catalog::ModelKind::Stt);
+        self.set_voice_state(VoiceSessionState::Idle, None).await;
+        let Some(model) = stt_models.into_iter().next() else {
+            return Err(PexError::ModelNotInstalled(
+                "no local STT model is installed (run `pex models install moonshine-tiny-onnx` or `whisper-tiny-en-onnx`)".into(),
+            ));
+        };
+        Err(PexError::Worker(format!(
+            "local STT model '{}' is installed, but native ONNX mel/decoder execution is not yet enabled; start daemon with --test-synth for synthetic loop tests",
+            model.id
+        )))
+    }
+
+    /// Reference playback buffer for echo-suppressed VAD comparison.
+    pub fn reference_buffer(&self) -> Arc<pex_audio::RefRingBuffer> {
+        self.audio.reference_buffer()
     }
 
     /// Cancellable download/export jobs registered by daemon callers.
@@ -1318,11 +1412,39 @@ impl PexDaemon {
                 }
             }
             DaemonRequest::Duck => {
-                // Use the unified pause state machine so synthesis pauses,
-                // phase stays in sync, pause-unload arms, and Resume reloads.
-                self.pause_speech().await;
+                // Smooth gain ducking instead of hard-pausing keeps playback
+                // responsive while the user speaks or dictates.
+                self.ducked.store(true, Ordering::SeqCst);
+                self.audio.set_gain(0.20);
                 DaemonResponse::Ok {
                     message: "ducked".into(),
+                }
+            }
+            DaemonRequest::Unduck => {
+                self.ducked.store(false, Ordering::SeqCst);
+                self.audio.set_gain(1.0);
+                DaemonResponse::Ok {
+                    message: "unducked".into(),
+                }
+            }
+            DaemonRequest::Interrupt => {
+                let _speak_guard = self.speak_lock.lock().await;
+                self.set_voice_state(VoiceSessionState::Interrupting, None)
+                    .await;
+                self.cancel_speech().await;
+                self.ducked.store(false, Ordering::SeqCst);
+                self.audio.set_gain(1.0);
+                self.reset_phase().await;
+                self.set_voice_state(VoiceSessionState::Listening, None)
+                    .await;
+                DaemonResponse::Ok {
+                    message: "interrupted".into(),
+                }
+            }
+            DaemonRequest::SetVoiceState { state, mic_rms } => {
+                self.set_voice_state(state, mic_rms).await;
+                DaemonResponse::Ok {
+                    message: state.to_string(),
                 }
             }
             DaemonRequest::Pause => {
@@ -1342,7 +1464,10 @@ impl PexDaemon {
             DaemonRequest::Stop => {
                 let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
+                self.ducked.store(false, Ordering::SeqCst);
+                self.audio.set_gain(1.0);
                 self.reset_phase().await;
+                self.set_voice_state(VoiceSessionState::Idle, None).await;
                 DaemonResponse::Ok {
                     message: "stopped".into(),
                 }
@@ -1501,6 +1626,8 @@ impl PexDaemon {
                 };
                 let worker_rss_mb = lifecycle.worker_pid.and_then(Self::process_rss_mb);
                 let unload_in_secs = lifecycle.unload_in_secs();
+                let voice_state = *self.voice_state.lock().await;
+                let mic_rms = *self.mic_rms.lock().await;
                 DaemonResponse::Status(Box::new(DaemonStatus {
                     pid: std::process::id(),
                     loaded_model: lifecycle.loaded_model,
@@ -1519,6 +1646,8 @@ impl PexDaemon {
                     unload_in_secs,
                     worker_rss_mb,
                     speed: *self.active_speed.lock().await,
+                    voice_state,
+                    mic_rms,
                 }))
             }
             DaemonRequest::ShutdownDaemon => {
@@ -2636,6 +2765,63 @@ mod tests {
             "body: {body}"
         );
         assert_eq!(body["error"]["code"], "model_not_found");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn voice_duck_interrupt_and_http_transcriptions() {
+        use axum::http::StatusCode;
+        let daemon = daemon();
+        assert!(matches!(
+            daemon.handle_request(DaemonRequest::Duck).await,
+            DaemonResponse::Ok { .. }
+        ));
+        assert!((daemon.audio.gain() - 0.20).abs() < 1e-4);
+        assert!(matches!(
+            daemon.handle_request(DaemonRequest::Unduck).await,
+            DaemonResponse::Ok { .. }
+        ));
+        assert!((daemon.audio.gain() - 1.0).abs() < 1e-4);
+
+        assert!(matches!(
+            daemon.handle_request(DaemonRequest::Interrupt).await,
+            DaemonResponse::Ok { .. }
+        ));
+        let st = status_of(&daemon).await;
+        assert_eq!(st.voice_state, VoiceSessionState::Listening);
+
+        let app = crate::http::router(Arc::clone(&daemon));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        // Raw 16 kHz s16le PCM -> 100 ms = 1600 samples = 3200 bytes.
+        let pcm = vec![0u8; 3200];
+        let resp = client
+            .post(format!("http://{addr}/v1/audio/transcriptions"))
+            .header("content-type", "audio/pcm")
+            .body(pcm)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = resp.text().await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            body["text"].as_str().unwrap_or_default().contains("100ms"),
+            "body: {body}"
+        );
+
+        let ev_resp = client
+            .get(format!("http://{addr}/v1/voice/events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ev_resp.status(), StatusCode::OK);
+        let ev_text = ev_resp.text().await.unwrap();
+        let ev_body: serde_json::Value = serde_json::from_str(&ev_text).unwrap();
+        assert_eq!(ev_body["voice_state"], "idle");
         srv.abort();
     }
 }

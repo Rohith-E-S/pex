@@ -21,6 +21,18 @@ pub enum DaemonRequest {
     Pause,
     Resume,
     Duck,
+    /// Restore playback gain after `Duck`.
+    Unduck,
+    /// Barge-in interrupt: fade/cancel current speech immediately and switch
+    /// the voice session state to `Listening`.
+    Interrupt,
+    /// Update the daemon's conversational voice-mode state (used by `pex voice`,
+    /// `pex listen`, and MCP `converse`).
+    SetVoiceState {
+        state: VoiceSessionState,
+        #[serde(default)]
+        mic_rms: Option<f32>,
+    },
     Stop,
     NextSentence,
     PrevSentence,
@@ -47,15 +59,70 @@ pub enum DaemonRequest {
     ShutdownDaemon,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceSessionState {
+    #[default]
+    Idle,
+    Listening,
+    Transcribing,
+    WaitingForAgent,
+    Speaking,
+    Interrupting,
+}
+
+impl std::fmt::Display for VoiceSessionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Idle => "idle",
+            Self::Listening => "listening",
+            Self::Transcribing => "transcribing",
+            Self::WaitingForAgent => "waiting_for_agent",
+            Self::Speaking => "speaking",
+            Self::Interrupting => "interrupting",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum VoiceEvent {
+    StateChanged {
+        voice_state: VoiceSessionState,
+        phase: DaemonPhase,
+        #[serde(default)]
+        mic_rms: f32,
+    },
+    Transcript {
+        text: String,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    Error {
+        message: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
-    Ok { message: String },
+    Ok {
+        message: String,
+    },
     // Boxed: DaemonStatus is >200 bytes and this enum is returned by value
     // on every daemon reply (clippy::large_enum_variant). Serde treats Box
     // transparently, so the wire format is unchanged.
     Status(Box<DaemonStatus>),
-    Error { message: String },
+    Transcript {
+        text: String,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// What the daemon is doing right now, surfaced in [`DaemonStatus`].
@@ -163,6 +230,12 @@ pub struct DaemonStatus {
     /// truth every surface displays and cycles from.
     #[serde(default = "default_status_speed")]
     pub speed: f32,
+    /// Current conversational voice-mode state machine position.
+    #[serde(default)]
+    pub voice_state: VoiceSessionState,
+    /// Latest microphone RMS energy meter reading (0.0 when inactive).
+    #[serde(default)]
+    pub mic_rms: f32,
 }
 
 impl Default for DaemonStatus {
@@ -185,6 +258,8 @@ impl Default for DaemonStatus {
             unload_in_secs: None,
             worker_rss_mb: None,
             speed: default_status_speed(),
+            voice_state: VoiceSessionState::default(),
+            mic_rms: 0.0,
         }
     }
 }

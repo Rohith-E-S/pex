@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 dirs.workspace = true
+hound.workspace = true
 pex-core = { path = "../pex-core" }
 pex-daemon = { path = "../pex-daemon" }
 pex-mcp = { path = "../pex-mcp" }

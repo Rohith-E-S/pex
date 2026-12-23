@@ -71,6 +71,8 @@ pub fn router(daemon: Arc<PexDaemon>) -> Router {
         .route("/health", get(health_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/audio/speech", post(speech_handler))
+        .route("/v1/audio/transcriptions", post(transcriptions_handler))
+        .route("/v1/voice/events", get(voice_events_handler))
         .with_state(state)
 }
 
@@ -119,6 +121,7 @@ async fn health_handler(State(state): State<Arc<HttpState>>) -> impl IntoRespons
             message,
         ),
         DaemonResponse::Ok { message } => (StatusCode::OK, message).into_response(),
+        DaemonResponse::Transcript { text, .. } => (StatusCode::OK, text).into_response(),
     }
 }
 
@@ -422,4 +425,164 @@ async fn speech_handler(
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn decode_wav_to_mono_f32(bytes: &[u8]) -> Result<(u32, Vec<f32>), String> {
+    let mut reader = hound::WavReader::new(Cursor::new(bytes))
+        .map_err(|e| format!("invalid WAV payload: {e}"))?;
+    let spec = reader.spec();
+    let channels = spec.channels.max(1) as usize;
+    let raw: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to read WAV float samples: {e}"))?,
+        hound::SampleFormat::Int => {
+            let max_val = match spec.bits_per_sample {
+                8 => i8::MAX as f32,
+                16 => i16::MAX as f32,
+                24 => 8_388_607.0f32,
+                _ => i32::MAX as f32,
+            };
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| (v as f32 / max_val).clamp(-1.0, 1.0)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("failed to read WAV int samples: {e}"))?
+        }
+    };
+    let mono = if channels == 1 {
+        raw
+    } else {
+        raw.chunks(channels)
+            .map(|frame| frame.iter().copied().sum::<f32>() / frame.len().max(1) as f32)
+            .collect()
+    };
+    Ok((spec.sample_rate.max(1), mono))
+}
+
+/// OpenAI-compatible local transcription endpoint.
+/// Accepts raw `audio/wav` (mono or multi-channel) or raw `audio/pcm`
+/// (`s16le` @ 16 kHz mono) request bodies capped at 16 MiB.
+async fn transcriptions_handler(
+    State(state): State<Arc<HttpState>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    const MAX_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+    if body.is_empty() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "empty_audio",
+            "audio body must not be empty",
+        );
+    }
+    if body.len() > MAX_UPLOAD_BYTES {
+        return openai_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            "audio_too_large",
+            "audio upload exceeds 16 MiB limit",
+        );
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let decoded = if content_type.contains("pcm") {
+        if !body.len().is_multiple_of(2) {
+            Err("raw PCM s16le byte length must be even".to_string())
+        } else {
+            let samples = body
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32)
+                .collect::<Vec<_>>();
+            Ok((16_000u32, samples))
+        }
+    } else {
+        let bytes = body.to_vec();
+        tokio::task::spawn_blocking(move || decode_wav_to_mono_f32(&bytes))
+            .await
+            .unwrap_or_else(|e| Err(format!("WAV decode task failed: {e}")))
+    };
+    let (sample_rate, samples) = match decoded {
+        Ok(res) => res,
+        Err(msg) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_audio",
+                msg,
+            );
+        }
+    };
+    match state
+        .daemon
+        .transcribe_pcm(sample_rate, &samples, None)
+        .await
+    {
+        Ok((text, language, duration_ms)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "text": text,
+                "language": language.unwrap_or_else(|| "en".into()),
+                "duration": (duration_ms as f64) / 1000.0,
+            })),
+        )
+            .into_response(),
+        Err(pex_core::PexError::ModelNotInstalled(msg)) => openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "stt_model_not_installed",
+            msg,
+        ),
+        Err(pex_core::PexError::Config(msg)) => openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_audio",
+            msg,
+        ),
+        Err(err) => openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "transcription_unavailable",
+            err.to_string(),
+        ),
+    }
+}
+
+/// Long-poll the next conversational voice event (or return the current snapshot
+/// after 250 ms) so HUD/agent clients stay responsive without extra stream deps.
+async fn voice_events_handler(State(state): State<Arc<HttpState>>) -> Response {
+    let mut rx = state.daemon.subscribe_events();
+    let event = match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+        Ok(Ok(ev)) => Some(ev),
+        _ => None,
+    };
+    match state.daemon.handle_request(DaemonRequest::Status).await {
+        DaemonResponse::Status(status) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "event": event,
+                "voice_state": status.voice_state,
+                "phase": status.phase,
+                "mic_rms": status.mic_rms,
+                "playback_state": status.playback_state,
+            })),
+        )
+            .into_response(),
+        DaemonResponse::Error { message } => openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "status_error",
+            message,
+        ),
+        DaemonResponse::Ok { message } => (StatusCode::OK, message).into_response(),
+        DaemonResponse::Transcript { text, .. } => (StatusCode::OK, text).into_response(),
+    }
 }
