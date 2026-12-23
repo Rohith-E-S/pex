@@ -231,15 +231,29 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                             } else {
                                 s.loading_model.clone()
                             };
+                            let toast_expired = s
+                                .speed_toast_until
+                                .is_some_and(|until| std::time::Instant::now() >= until);
+                            let next_transcript = status
+                                .last_transcript
+                                .clone()
+                                .or_else(|| s.last_transcript.clone());
                             if s.status == *status
                                 && s.error == next_error
                                 && s.loading_model == next_loading_model
+                                && s.last_transcript == next_transcript
+                                && !toast_expired
                             {
                                 return false;
                             }
                             s.status = *status;
                             s.error = next_error;
                             s.loading_model = next_loading_model;
+                            s.last_transcript = next_transcript;
+                            if toast_expired {
+                                s.speed_toast = None;
+                                s.speed_toast_until = None;
+                            }
                             tx.animated();
                             true
                         });
@@ -254,7 +268,17 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                             true
                         });
                     }
-                    Ok(DaemonResponse::Ok { .. } | DaemonResponse::Transcript { .. }) => {}
+                    Ok(DaemonResponse::Transcript { text, .. }) => {
+                        pill_poll.update_if(move |s, tx| {
+                            if s.last_transcript.as_deref() == Some(text.as_str()) {
+                                return false;
+                            }
+                            s.last_transcript = Some(text);
+                            tx.animated();
+                            true
+                        });
+                    }
+                    Ok(DaemonResponse::Ok { .. }) => {}
                     Err(_) => {
                         failures += 1;
                         if failures >= 12 {

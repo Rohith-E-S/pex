@@ -251,6 +251,9 @@ pub struct DaemonStatus {
     /// Whether microphone capture is muted for voice mode.
     #[serde(default)]
     pub mic_muted: bool,
+    /// Most recent local STT transcript produced by the daemon.
+    #[serde(default)]
+    pub last_transcript: Option<String>,
 }
 
 impl Default for DaemonStatus {
@@ -276,6 +279,7 @@ impl Default for DaemonStatus {
             voice_state: VoiceSessionState::default(),
             mic_rms: 0.0,
             mic_muted: false,
+            last_transcript: None,
         }
     }
 }

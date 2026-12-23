@@ -13,7 +13,7 @@ use rune::{
 
 pub mod run;
 
-pub const MINI_SIZE: (f32, f32) = (560.0, 126.0);
+pub const MINI_SIZE: (f32, f32) = (620.0, 126.0);
 /// Characters kept in the one-line captured-text preview.
 pub const PREVIEW_CHARS: usize = 60;
 
@@ -24,6 +24,12 @@ pub struct UiState {
     pub error: Option<String>,
     /// Full text of the last capture/spoken request, kept for the Studio handoff.
     pub last_text: Option<String>,
+    /// Most recent user STT transcript caption (`"You: ..."`).
+    pub last_transcript: Option<String>,
+    /// Transient speed feedback label after pressing `[` or `]`.
+    pub speed_toast: Option<String>,
+    /// When [`speed_toast`](Self::speed_toast) should automatically clear.
+    pub speed_toast_until: Option<std::time::Instant>,
     pub action_tx: Option<Sender<DaemonRequest>>,
     pub read_sel_tx: Option<Sender<()>>,
     pub quit_tx: Option<Sender<()>>,
@@ -41,6 +47,9 @@ impl Default for UiState {
             loading_model: None,
             error: None,
             last_text: None,
+            last_transcript: None,
+            speed_toast: None,
+            speed_toast_until: None,
             action_tx: None,
             read_sel_tx: None,
             quit_tx: None,
@@ -169,6 +178,15 @@ fn state_label(s: &UiState, phase_label: &str) -> String {
     {
         return phase_label.to_string();
     }
+    if s.status.mic_muted
+        && matches!(
+            s.status.voice_state,
+            pex_core::ipc::VoiceSessionState::Idle | pex_core::ipc::VoiceSessionState::Listening
+        )
+        && !s.status.playback_state.eq_ignore_ascii_case("playing")
+    {
+        return "Mic muted · Press m to unmute".to_string();
+    }
     match s.status.voice_state {
         pex_core::ipc::VoiceSessionState::Listening => {
             if s.status.mic_rms > 0.001 {
@@ -201,6 +219,9 @@ fn state_label(s: &UiState, phase_label: &str) -> String {
 }
 
 fn chapter_label(s: &UiState) -> String {
+    if let Some(toast) = s.speed_toast.as_deref() {
+        return toast.to_string();
+    }
     if s.status.total_chunks > 0 {
         format!(
             "Chunk {} / {}",
@@ -225,6 +246,11 @@ fn phase_animating(s: &UiState) -> bool {
         || matches!(
             s.status.phase,
             DaemonPhase::Capturing | DaemonPhase::LoadingModel | DaemonPhase::Synthesizing
+        )
+        || matches!(
+            s.status.voice_state,
+            pex_core::ipc::VoiceSessionState::Transcribing
+                | pex_core::ipc::VoiceSessionState::WaitingForAgent
         )
 }
 
@@ -406,6 +432,31 @@ fn cycle_speed(s: &mut UiState) {
     }
 }
 
+/// Toggle microphone mute state optimistically and notify the daemon.
+fn toggle_mute(s: &mut UiState) {
+    let muted = !s.status.mic_muted;
+    s.status.mic_muted = muted;
+    s.send_action(DaemonRequest::SetMicMuted { muted });
+}
+
+/// Step playback speed by `delta` (clamped to 0.5–2.5×, rounded to 0.1×),
+/// showing a transient speed toast and persisting the default.
+fn step_speed(s: &mut UiState, delta: f32) {
+    let next = ((s.status.speed + delta).clamp(0.5, 2.5) * 10.0).round() / 10.0;
+    s.status.speed = next;
+    s.speed_toast = Some(format!("Speed {next:.1}×"));
+    s.speed_toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    s.send_action(DaemonRequest::SetSpeed { speed: next });
+    match crate::daemon::persist_default_speed(next) {
+        Ok(()) => s.error = None,
+        Err(error) => {
+            s.error = Some(format!(
+                "Speed is {next:.1}x but could not be saved: {error}"
+            ))
+        }
+    }
+}
+
 /// Stop current speech (the synthesis task is aborted and queued audio
 /// dropped by the daemon) while keeping the overlay open for another read.
 fn stop_playback(s: &mut UiState) {
@@ -424,7 +475,8 @@ fn close_overlay(s: &mut UiState, tx: &mut Tx) {
 
 /// App-level keys: they arrive while nothing has focus, and never steal focus themselves.
 ///
-/// Space play/pause, `s` stop, `i` interrupt (barge-in), Escape/`q` close overlay.
+/// Space play/pause, `s` stop, `i` interrupt (barge-in), `m` mute/unmute mic,
+/// `[`/`]` speed ±0.1×, Escape/`q` close overlay.
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
@@ -448,6 +500,18 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.send_action(DaemonRequest::Interrupt);
                 true
             }
+            "m" => {
+                toggle_mute(s);
+                true
+            }
+            "[" => {
+                step_speed(s, -0.1);
+                true
+            }
+            "]" => {
+                step_speed(s, 0.1);
+                true
+            }
             "q" => {
                 close_overlay(s, tx);
                 true
@@ -458,19 +522,54 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+fn preview_line_text(s: &UiState) -> String {
+    if let Some(error) = s.error.as_deref() {
+        return truncate_preview(error);
+    }
+    if matches!(
+        s.status.voice_state,
+        pex_core::ipc::VoiceSessionState::Listening
+            | pex_core::ipc::VoiceSessionState::Transcribing
+            | pex_core::ipc::VoiceSessionState::WaitingForAgent
+    ) && let Some(transcript) = s
+        .last_transcript
+        .as_deref()
+        .or(s.status.last_transcript.as_deref())
+        .filter(|t| !t.trim().is_empty())
+    {
+        return format!("You: {}", truncate_preview(transcript));
+    }
+    let preview = active_text_ref(s).map(truncate_preview).unwrap_or_default();
+    if preview.is_empty() {
+        "No captured text yet".to_string()
+    } else {
+        preview
+    }
+}
+
+fn bar_fraction(s: &UiState, phase: &PhaseProgress) -> Option<f32> {
+    if s.status.voice_state == pex_core::ipc::VoiceSessionState::Listening && !s.status.mic_muted {
+        return Some(s.status.mic_rms.clamp(0.0, 1.0));
+    }
+    phase.fraction
+}
+
 fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
     let st = dark_theme();
     let phase = phase_progress(s);
-    let preview = match s.error.as_deref() {
-        Some(error) => truncate_preview(error),
-        None => active_text_ref(s).map(truncate_preview).unwrap_or_default(),
-    };
+    let preview = preview_line_text(s);
     let play_label =
         if pex_core::ipc::transport_action(&s.status) == pex_core::ipc::TransportAction::Pause {
             "Pause"
         } else {
             "Play"
         };
+    let mute_label = if s.status.mic_muted { "Unmute" } else { "Mute" };
+    let mute_aria = if s.status.mic_muted {
+        "Unmute microphone"
+    } else {
+        "Mute microphone"
+    };
 
     let header = row()
         .w_full()
@@ -511,16 +610,12 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
                 ),
         );
 
-    let preview_line = text(if preview.is_empty() {
-        "No captured text yet".to_string()
-    } else {
-        preview
-    })
-    .key("preview-text")
-    .w_full()
-    .truncate()
-    .font(TextStyle::new(12.0, 400.0))
-    .color(hex(0xffffff, if s.error.is_some() { 0.55 } else { 0.74 }));
+    let preview_line = text(preview)
+        .key("preview-text")
+        .w_full()
+        .truncate()
+        .font(TextStyle::new(12.0, 400.0))
+        .color(hex(0xffffff, if s.error.is_some() { 0.55 } else { 0.74 }));
 
     let controls = row()
         .w_full()
@@ -543,6 +638,9 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         }))
         .child(chip("stop", "Stop", "Stop playback", false, |s, _| {
             stop_playback(s);
+        }))
+        .child(chip("mute", mute_label, mute_aria, false, |s, _| {
+            toggle_mute(s);
         }))
         .child(chip(
             "interrupt",
@@ -592,7 +690,7 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         .border(1.0, st.border_subtle)
         .child(header)
         .child(preview_line)
-        .child(progress_bar(phase.fraction, phase_animating(s)))
+        .child(progress_bar(bar_fraction(s, &phase), phase_animating(s)))
         .child(controls)
 }
 
@@ -964,8 +1062,80 @@ mod tests {
         s.status.voice_state = pex_core::ipc::VoiceSessionState::Listening;
         s.status.mic_rms = 0.25;
         assert_eq!(state_label(&s, "Idle"), "Listening · mic 25%");
+        s.status.mic_muted = true;
+        assert_eq!(state_label(&s, "Idle"), "Mic muted · Press m to unmute");
+        s.status.mic_muted = false;
         s.status.voice_state = pex_core::ipc::VoiceSessionState::Transcribing;
         assert_eq!(state_label(&s, "Idle"), "Transcribing...");
+    }
+
+    #[test]
+    fn voice_hud_mute_speed_captions_and_mic_meter() {
+        let _config = SpeedConfigGuard::new();
+        let (tx, rx) = mpsc::channel();
+        let mut state = test_state();
+        state.action_tx = Some(tx);
+        state.status.phase = DaemonPhase::Idle;
+        state.status.playback_state = "idle".into();
+        state.status.voice_state = pex_core::ipc::VoiceSessionState::Listening;
+        state.status.mic_rms = 0.42;
+        state.status.last_transcript = Some("hello local agent".into());
+
+        assert_eq!(preview_line_text(&state), "You: hello local agent");
+        let phase = phase_progress(&state);
+        assert_eq!(bar_fraction(&state, &phase), Some(0.42));
+
+        let mut rt = runtime(state);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        // `m` toggles mute optimistically and dispatches SetMicMuted.
+        rt.key(KeyEvent {
+            key: Key::Text("m".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.status.mic_muted);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DaemonRequest::SetMicMuted { muted: true })
+        ));
+        let muted_phase = phase_progress(&rt.state);
+        assert_eq!(bar_fraction(&rt.state, &muted_phase), None);
+
+        // Mute chip click unmutes back.
+        let (mx, my) = rt.find("mute").expect("mute chip");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.status.mic_muted);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DaemonRequest::SetMicMuted { muted: false })
+        ));
+
+        // `[` and `]` step speed by 0.1 and set speed_toast.
+        rt.key(KeyEvent {
+            key: Key::Text("]".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::SetSpeed { speed }) if (speed - 1.1).abs() < 1e-4)
+        );
+        assert_eq!(rt.state.speed_toast.as_deref(), Some("Speed 1.1×"));
+        assert_eq!(chapter_label(&rt.state), "Speed 1.1×");
+
+        rt.key(KeyEvent {
+            key: Key::Text("[".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::SetSpeed { speed }) if (speed - 1.0).abs() < 1e-4)
+        );
+        assert_eq!(rt.state.speed_toast.as_deref(), Some("Speed 1.0×"));
+        assert!(rt.state.speed_toast_until.is_some());
     }
 
     #[test]
