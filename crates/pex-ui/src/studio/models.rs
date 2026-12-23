@@ -115,7 +115,15 @@ fn engine_rank(model: &ModelSpec) -> u8 {
         EngineKind::Piper => 1,
         EngineKind::Kokoro => 3,
         EngineKind::F5Tts | EngineKind::Chatterbox | EngineKind::Qwen3Tts => 2,
-        EngineKind::SileroVad | EngineKind::WhisperOnnx | EngineKind::MoonshineOnnx => 0,
+        EngineKind::SileroVad
+        | EngineKind::WhisperOnnx
+        | EngineKind::MoonshineOnnx
+        | EngineKind::ParakeetOnnx
+        | EngineKind::SenseVoiceOnnx
+        | EngineKind::ParaformerOnnx
+        | EngineKind::DolphinOnnx
+        | EngineKind::OmnilingualOnnx
+        | EngineKind::CohereOnnx => 0,
     }
 }
 

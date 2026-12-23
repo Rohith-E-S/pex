@@ -1,5 +1,7 @@
 #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
 mod g2p;
+#[cfg(feature = "onnx")]
+mod stt;
 #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
 mod tokenizer;
 
@@ -19,6 +21,12 @@ enum Engine {
     Piper,
     WhisperOnnx,
     MoonshineOnnx,
+    ParakeetOnnx,
+    SenseVoiceOnnx,
+    ParaformerOnnx,
+    DolphinOnnx,
+    OmnilingualOnnx,
+    CohereOnnx,
     SileroVad,
 }
 
@@ -27,6 +35,24 @@ enum Backend {
     Test,
     #[cfg(feature = "onnx")]
     Onnx(Box<OnnxBackend>),
+    #[cfg(feature = "onnx")]
+    Moonshine(Box<MoonshineBackend>),
+    #[cfg(feature = "onnx")]
+    SileroVad(Box<SileroVadBackend>),
+}
+
+#[cfg(feature = "onnx")]
+#[derive(Debug)]
+struct MoonshineBackend {
+    _environment: ort::environment::Environment,
+    stt: stt::MoonshineStt,
+}
+
+#[cfg(feature = "onnx")]
+#[derive(Debug)]
+struct SileroVadBackend {
+    _environment: ort::environment::Environment,
+    vad: stt::SileroVadOnnx,
 }
 
 #[derive(Debug)]
@@ -63,11 +89,23 @@ fn engine_for_id(model_id: &str) -> Result<Engine, String> {
         Ok(Engine::WhisperOnnx)
     } else if model_id.starts_with("moonshine-") {
         Ok(Engine::MoonshineOnnx)
+    } else if model_id.starts_with("parakeet-") {
+        Ok(Engine::ParakeetOnnx)
+    } else if model_id.starts_with("sensevoice-") {
+        Ok(Engine::SenseVoiceOnnx)
+    } else if model_id.starts_with("paraformer-") {
+        Ok(Engine::ParaformerOnnx)
+    } else if model_id.starts_with("dolphin-") {
+        Ok(Engine::DolphinOnnx)
+    } else if model_id.starts_with("omnilingual-") {
+        Ok(Engine::OmnilingualOnnx)
+    } else if model_id.starts_with("cohere-") {
+        Ok(Engine::CohereOnnx)
     } else if model_id.starts_with("silero-vad") {
         Ok(Engine::SileroVad)
     } else {
         Err(format!(
-            "Unsupported native model id '{model_id}'; expected kokoro-*, piper-*, whisper-*, moonshine-*, or silero-vad*"
+            "Unsupported native model id '{model_id}'; expected kokoro-*, piper-*, moonshine-*, parakeet-*, sensevoice-*, paraformer-*, dolphin-*, omnilingual-*, cohere-*, whisper-*, or silero-vad*"
         ))
     }
 }
@@ -76,7 +114,15 @@ fn sample_rate(engine: Engine) -> u32 {
     match engine {
         Engine::Kokoro => 24_000,
         Engine::Piper => 22_050,
-        Engine::WhisperOnnx | Engine::MoonshineOnnx | Engine::SileroVad => 16_000,
+        Engine::WhisperOnnx
+        | Engine::MoonshineOnnx
+        | Engine::ParakeetOnnx
+        | Engine::SenseVoiceOnnx
+        | Engine::ParaformerOnnx
+        | Engine::DolphinOnnx
+        | Engine::OmnilingualOnnx
+        | Engine::CohereOnnx
+        | Engine::SileroVad => 16_000,
     }
 }
 
@@ -103,8 +149,65 @@ fn load_model(
     }
     #[cfg(feature = "onnx")]
     {
-        let (backend, resolved_rate) =
-            load_onnx(&model_id, engine, Path::new(&model_dir), use_gpu, threads)?;
+        let dir = Path::new(&model_dir);
+        if !dir.is_dir() {
+            return Err(format!("Model directory does not exist: {}", dir.display()));
+        }
+        match engine {
+            Engine::MoonshineOnnx => {
+                let environment = ort::init()
+                    .build()
+                    .map_err(|e| format!("Cannot create ONNX environment: {e}"))?;
+                let stt = stt::MoonshineStt::load(&environment, &model_id, dir, threads)?;
+                return Ok(LoadedModel {
+                    id: model_id,
+                    engine,
+                    sample_rate: 16_000,
+                    backend: Backend::Moonshine(Box::new(MoonshineBackend {
+                        _environment: environment,
+                        stt,
+                    })),
+                });
+            }
+            Engine::SileroVad => {
+                let model_path = ["silero_vad.onnx", "model.onnx"]
+                    .into_iter()
+                    .map(|f| dir.join(f))
+                    .find(|p| p.is_file())
+                    .ok_or_else(|| {
+                        format!(
+                            "Silero VAD model missing in {} (expected silero_vad.onnx)",
+                            dir.display()
+                        )
+                    })?;
+                let environment = ort::init()
+                    .build()
+                    .map_err(|e| format!("Cannot create ONNX environment: {e}"))?;
+                let vad = stt::SileroVadOnnx::load(&environment, &model_path, threads)?;
+                return Ok(LoadedModel {
+                    id: model_id,
+                    engine,
+                    sample_rate: 16_000,
+                    backend: Backend::SileroVad(Box::new(SileroVadBackend {
+                        _environment: environment,
+                        vad,
+                    })),
+                });
+            }
+            Engine::ParakeetOnnx
+            | Engine::SenseVoiceOnnx
+            | Engine::ParaformerOnnx
+            | Engine::DolphinOnnx
+            | Engine::OmnilingualOnnx
+            | Engine::CohereOnnx
+            | Engine::WhisperOnnx => {
+                return Err(format!(
+                    "STT model '{model_id}' ({engine:?}) is cataloged, but its native decoder frontend is planned for Wave 1B/1C; use `moonshine-tiny-onnx` or `moonshine-base-onnx` today"
+                ));
+            }
+            Engine::Kokoro | Engine::Piper => {}
+        }
+        let (backend, resolved_rate) = load_onnx(&model_id, engine, dir, use_gpu, threads)?;
         Ok(LoadedModel {
             id: model_id,
             engine,
@@ -201,52 +304,8 @@ fn load_onnx(
                 .map(|r| r as u32);
             (model, None, Some(config), rate)
         }
-        Engine::WhisperOnnx | Engine::MoonshineOnnx => {
-            let encoder = [
-                "encoder_model_quantized.onnx",
-                "encoder_model_fp16.onnx",
-                "encoder_model.onnx",
-            ]
-            .into_iter()
-            .map(|f| dir.join(f))
-            .find(|p| p.is_file())
-            .ok_or_else(|| {
-                format!(
-                    "STT encoder model missing in {} (expected encoder_model_quantized.onnx)",
-                    dir.display()
-                )
-            })?;
-            let decoder_exists = [
-                "decoder_model_merged_quantized.onnx",
-                "decoder_model_merged.onnx",
-                "decoder_model_quantized.onnx",
-                "decoder_model.onnx",
-            ]
-            .into_iter()
-            .any(|f| dir.join(f).is_file());
-            if !decoder_exists {
-                return Err(format!(
-                    "STT decoder model missing in {} (expected decoder_model_merged_quantized.onnx)",
-                    dir.display()
-                ));
-            }
-            if !dir.join("tokenizer.json").is_file() {
-                return Err(format!("STT tokenizer.json missing in {}", dir.display()));
-            }
-            (encoder, None, None, Some(16_000))
-        }
-        Engine::SileroVad => {
-            let model = ["silero_vad.onnx", "model.onnx"]
-                .into_iter()
-                .map(|f| dir.join(f))
-                .find(|p| p.is_file())
-                .ok_or_else(|| {
-                    format!(
-                        "Silero VAD model missing in {} (expected silero_vad.onnx)",
-                        dir.display()
-                    )
-                })?;
-            (model, None, None, Some(16_000))
+        _ => {
+            return Err(format!("Model '{model_id}' is not a TTS ONNX model"));
         }
     };
     let pending_g2p = if matches!(engine, Engine::Kokoro | Engine::Piper) {
@@ -638,7 +697,15 @@ fn synthesize_onnx(
             }
             samples
         }
-        Engine::WhisperOnnx | Engine::MoonshineOnnx | Engine::SileroVad => {
+        Engine::WhisperOnnx
+        | Engine::MoonshineOnnx
+        | Engine::ParakeetOnnx
+        | Engine::SenseVoiceOnnx
+        | Engine::ParaformerOnnx
+        | Engine::DolphinOnnx
+        | Engine::OmnilingualOnnx
+        | Engine::CohereOnnx
+        | Engine::SileroVad => {
             return Err(format!(
                 "Model '{}' is not a TTS model and cannot synthesize audio",
                 model.id
@@ -722,6 +789,10 @@ where
                             Backend::Test => "test".into(),
                             #[cfg(feature = "onnx")]
                             Backend::Onnx(backend) => backend.backend_label.clone(),
+                            #[cfg(feature = "onnx")]
+                            Backend::Moonshine(backend) => backend.stt.backend_label.clone(),
+                            #[cfg(feature = "onnx")]
+                            Backend::SileroVad(backend) => backend.vad.backend_label.clone(),
                         },
                     };
                     *loaded = Some(model);
@@ -761,6 +832,14 @@ where
                 })
                 .await
                 .map_err(|e| io::Error::other(format!("synthesize task failed: {e}")))?,
+                #[cfg(feature = "onnx")]
+                Backend::Moonshine(_) | Backend::SileroVad(_) => {
+                    let err = format!(
+                        "Model '{}' is not a TTS model and cannot synthesize audio",
+                        model.id
+                    );
+                    (model, Err(err))
+                }
             };
             let sample_rate = model.sample_rate;
             *loaded = Some(model);
@@ -828,7 +907,7 @@ where
                 .await?;
                 return Ok(true);
             }
-            let Some(model) = loaded.as_ref() else {
+            let Some(mut model) = loaded.take() else {
                 write_json_frame(
                     writer,
                     &WorkerResponse::Error {
@@ -841,6 +920,7 @@ where
             let samples = match le_bytes_to_f32_vec_checked(&pcm) {
                 Ok(samples) => samples,
                 Err(e) => {
+                    *loaded = Some(model);
                     write_json_frame(
                         writer,
                         &WorkerResponse::Error {
@@ -851,23 +931,64 @@ where
                     return Ok(true);
                 }
             };
-            let response = match (&model.backend, model.engine) {
-                (Backend::Test, Engine::WhisperOnnx | Engine::MoonshineOnnx) => {
-                    transcribe_test(&samples, sample_rate, language)
+            let (model, response) = match (&model.backend, model.engine) {
+                (
+                    Backend::Test,
+                    Engine::WhisperOnnx
+                    | Engine::MoonshineOnnx
+                    | Engine::ParakeetOnnx
+                    | Engine::SenseVoiceOnnx
+                    | Engine::ParaformerOnnx
+                    | Engine::DolphinOnnx
+                    | Engine::OmnilingualOnnx
+                    | Engine::CohereOnnx,
+                ) => {
+                    let resp = transcribe_test(&samples, sample_rate, language);
+                    (model, resp)
                 }
                 #[cfg(feature = "onnx")]
-                (Backend::Onnx(_), Engine::WhisperOnnx | Engine::MoonshineOnnx) => {
-                    WorkerResponse::Error {
-                        message: format!(
-                            "ONNX STT model '{}' loaded and verified, but native mel-spectrogram/beam decoder execution is not yet implemented",
-                            model.id
-                        ),
+                (Backend::Moonshine(_), Engine::MoonshineOnnx) => {
+                    if sample_rate != 16_000 {
+                        let resp = WorkerResponse::Error {
+                            message: format!(
+                                "Moonshine requires 16000 Hz mono PCM, got {sample_rate} Hz"
+                            ),
+                        };
+                        (model, resp)
+                    } else {
+                        let duration_ms =
+                            (samples.len() as u64).saturating_mul(1000) / u64::from(sample_rate);
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let (model, result) = tokio::task::spawn_blocking(move || {
+                            let res = match &mut model.backend {
+                                Backend::Moonshine(backend) => {
+                                    backend.stt.transcribe(&samples, &cancel)
+                                }
+                                _ => Err("Moonshine backend unexpectedly missing".into()),
+                            };
+                            (model, res)
+                        })
+                        .await
+                        .map_err(|e| io::Error::other(format!("transcribe task failed: {e}")))?;
+                        let resp = match result {
+                            Ok(text) => WorkerResponse::Transcript {
+                                text,
+                                language: language.or_else(|| Some("en".into())),
+                                duration_ms,
+                            },
+                            Err(message) => WorkerResponse::Error { message },
+                        };
+                        (model, resp)
                     }
                 }
-                _ => WorkerResponse::Error {
-                    message: format!("Model '{}' is not an STT model", model.id),
-                },
+                _ => {
+                    let resp = WorkerResponse::Error {
+                        message: format!("Model '{}' is not an STT model", model.id),
+                    };
+                    (model, resp)
+                }
             };
+            *loaded = Some(model);
             write_json_frame(writer, &response).await?;
         }
         WorkerRequest::Cancel => {

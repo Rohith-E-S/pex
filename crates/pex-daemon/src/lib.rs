@@ -22,9 +22,9 @@ use pex_core::{
     download::JobRegistry,
     hardware::{HardwareProfile, LoadFitDecision},
     ipc::{
-        DaemonPhase, DaemonRequest, DaemonResponse, DaemonStatus, VoiceEvent, VoiceSessionState,
-        WorkerRequest, WorkerResponse, le_bytes_to_f32_vec, read_json_frame, read_raw_frame,
-        write_json_frame,
+        DaemonPhase, DaemonRequest, DaemonResponse, DaemonStatus, MAX_FRAME_BYTES, VoiceEvent,
+        VoiceSessionState, WorkerRequest, WorkerResponse, f32_slice_to_le_bytes,
+        le_bytes_to_f32_vec, read_json_frame, read_raw_frame, write_json_frame, write_raw_frame,
     },
     lifecycle::{ModelBackendLifecycle, ModelLifecycleManager, ModelState},
     voices::{VoiceProfile, VoiceStore},
@@ -51,8 +51,16 @@ struct WorkerHandle {
     supports_native_speed: bool,
 }
 
+struct SttWorkerHandle {
+    model_id: String,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
 const WORKER_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const WORKER_SYNTH_TIMEOUT: Duration = Duration::from_secs(600);
+const WORKER_TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
 /// A paused speech unloads its model after this long; resume reloads it.
 const PAUSE_UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Max segments allowed to queue ahead of playback before synthesis pauses.
@@ -745,6 +753,7 @@ pub struct PexDaemon {
     mic_rms: Mutex<f32>,
     ducked: AtomicBool,
     events_tx: broadcast::Sender<VoiceEvent>,
+    stt_worker: Mutex<Option<SttWorkerHandle>>,
     test_synth: bool,
     shutdown_tx: watch::Sender<bool>,
     // Kept alive so `request_shutdown` still records the flag before the
@@ -810,6 +819,7 @@ impl PexDaemon {
             mic_rms: Mutex::new(0.0),
             ducked: AtomicBool::new(false),
             events_tx,
+            stt_worker: Mutex::new(None),
             test_synth,
             shutdown_tx,
             _shutdown_rx: shutdown_rx,
@@ -849,6 +859,112 @@ impl PexDaemon {
         });
     }
 
+    async fn stop_stt_worker(&self) {
+        let mut guard = self.stt_worker.lock().await;
+        let Some(mut worker) = guard.take() else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let _ = write_json_frame(&mut worker.stdin, &WorkerRequest::Shutdown).await;
+        if tokio::time::timeout_at(
+            deadline,
+            read_json_frame::<_, WorkerResponse>(&mut worker.stdout),
+        )
+        .await
+        .is_ok_and(|res| matches!(res, Ok(Some(WorkerResponse::Bye))))
+        {
+            let _ = tokio::time::timeout_at(deadline, worker.child.wait()).await;
+        }
+        if worker.child.try_wait().ok().flatten().is_none() {
+            signal_process_group(worker.child.id(), libc::SIGTERM);
+            if tokio::time::timeout(Duration::from_millis(500), worker.child.wait())
+                .await
+                .is_err()
+            {
+                signal_process_group(worker.child.id(), libc::SIGKILL);
+                let _ = worker.child.wait().await;
+            }
+        }
+    }
+
+    async fn poison_stt_worker(guard: &mut Option<SttWorkerHandle>) {
+        if let Some(mut worker) = guard.take() {
+            signal_process_group(worker.child.id(), libc::SIGKILL);
+            let _ = tokio::time::timeout(Duration::from_millis(500), worker.child.wait()).await;
+        }
+    }
+
+    async fn spawn_stt_worker(
+        &self,
+        model: &pex_core::catalog::ModelSpec,
+        root: &Path,
+    ) -> Result<SttWorkerHandle> {
+        let worker_bin = WorkerProcessBackend::worker_path();
+        if !worker_bin.is_file() {
+            return Err(PexError::Worker(format!(
+                "native worker binary not found at {}",
+                worker_bin.display()
+            )));
+        }
+        let mut cmd = Command::new(&worker_bin);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| PexError::Worker(format!("failed to spawn STT worker: {e}")))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| PexError::Worker("STT worker missing stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| PexError::Worker("STT worker missing stdout".into()))?;
+        let mut stdout = BufReader::new(stdout);
+        let threads = self
+            .config
+            .max_cpu_threads
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get().min(4)));
+        let req = WorkerRequest::LoadModel {
+            model_id: model.id.clone(),
+            model_dir: model.model_dir(root).to_string_lossy().into_owned(),
+            use_gpu: false,
+            threads,
+        };
+        write_json_frame(&mut stdin, &req)
+            .await
+            .map_err(WorkerProcessBackend::map_worker_io)?;
+        let resp: WorkerResponse =
+            tokio::time::timeout(WORKER_LOAD_TIMEOUT, read_json_frame(&mut stdout))
+                .await
+                .map_err(|_| PexError::Worker("STT worker timed out while loading model".into()))?
+                .map_err(WorkerProcessBackend::map_worker_io)?
+                .ok_or_else(|| PexError::Worker("STT worker exited during model load".into()))?;
+        match resp {
+            WorkerResponse::Loaded { .. } => Ok(SttWorkerHandle {
+                model_id: model.id.clone(),
+                child,
+                stdin,
+                stdout,
+            }),
+            WorkerResponse::Error { message } => {
+                signal_process_group(child.id(), libc::SIGKILL);
+                let _ = child.wait().await;
+                Err(PexError::Worker(message))
+            }
+            other => {
+                signal_process_group(child.id(), libc::SIGKILL);
+                let _ = child.wait().await;
+                Err(PexError::Worker(format!(
+                    "unexpected STT worker load response: {other:?}"
+                )))
+            }
+        }
+    }
+
     /// Transcribe mono f32 PCM samples using the configured local STT backend.
     /// In `test_synth` mode returns a deterministic transcript so the full
     /// voice-mode loop can be tested without external model weights.
@@ -881,16 +997,107 @@ impl PexDaemon {
         let root = PexConfig::models_dir();
         let stt_models =
             pex_core::catalog::installed_models_of_kind(&root, pex_core::catalog::ModelKind::Stt);
-        self.set_voice_state(VoiceSessionState::Idle, None).await;
-        let Some(model) = stt_models.into_iter().next() else {
+        if stt_models.is_empty() {
+            self.set_voice_state(VoiceSessionState::Idle, None).await;
             return Err(PexError::ModelNotInstalled(
-                "no local STT model is installed (run `pex models install moonshine-tiny-onnx` or `whisper-tiny-en-onnx`)".into(),
+                "no local STT model is installed — run `pex models pull moonshine-tiny-onnx` (fast EN, ~32 MB), `moonshine-base-onnx` (balanced EN, ~251 MB), `parakeet-tdt-0.6b-v3-int8` (EU+punct), or `dolphin-base` (40+ langs incl. hi/ar)".into(),
             ));
+        }
+        let model = stt_models
+            .iter()
+            .find(|m| m.engine == EngineKind::MoonshineOnnx)
+            .unwrap_or(&stt_models[0]);
+        if model.engine != EngineKind::MoonshineOnnx {
+            self.set_voice_state(VoiceSessionState::Idle, None).await;
+            return Err(PexError::Worker(format!(
+                "local STT model '{}' ({}) is installed, but Wave 1A executes Moonshine ONNX natively; install `moonshine-tiny-onnx` or wait for Waves 1B/1C",
+                model.id, model.engine
+            )));
+        }
+
+        let pcm_16k: std::borrow::Cow<'_, [f32]> = if sample_rate == 16_000 {
+            std::borrow::Cow::Borrowed(samples)
+        } else {
+            let owned = samples.to_vec();
+            let resampled = tokio::task::spawn_blocking(move || {
+                pex_audio::resample_mono(&owned, sample_rate, 16_000)
+            })
+            .await
+            .map_err(|e| PexError::Worker(format!("resample task failed: {e}")))?;
+            std::borrow::Cow::Owned(resampled)
         };
-        Err(PexError::Worker(format!(
-            "local STT model '{}' is installed, but native ONNX mel/decoder execution is not yet enabled; start daemon with --test-synth for synthetic loop tests",
-            model.id
-        )))
+        let bytes = f32_slice_to_le_bytes(&pcm_16k);
+        if bytes.len() > MAX_FRAME_BYTES {
+            self.set_voice_state(VoiceSessionState::Idle, None).await;
+            return Err(PexError::Config(format!(
+                "audio payload too large for local STT ({} bytes > {MAX_FRAME_BYTES} max)",
+                bytes.len()
+            )));
+        }
+
+        let mut guard = self.stt_worker.lock().await;
+        if guard.as_ref().is_some_and(|w| w.model_id != model.id) {
+            Self::poison_stt_worker(&mut guard).await;
+        }
+        if guard.is_none() {
+            match self.spawn_stt_worker(model, &root).await {
+                Ok(worker) => *guard = Some(worker),
+                Err(err) => {
+                    self.set_voice_state(VoiceSessionState::Idle, None).await;
+                    return Err(err);
+                }
+            }
+        }
+        let worker = guard.as_mut().expect("stt worker initialized");
+        let req = WorkerRequest::Transcribe {
+            sample_rate: 16_000,
+            pcm_f32_le_bytes: bytes.len(),
+            language: language.clone(),
+        };
+        let mut framed_error = false;
+        let result: Result<(String, Option<String>, u64)> = async {
+            write_json_frame(&mut worker.stdin, &req)
+                .await
+                .map_err(WorkerProcessBackend::map_worker_io)?;
+            write_raw_frame(&mut worker.stdin, &bytes)
+                .await
+                .map_err(WorkerProcessBackend::map_worker_io)?;
+            let resp: WorkerResponse = tokio::time::timeout(
+                WORKER_TRANSCRIBE_TIMEOUT,
+                read_json_frame(&mut worker.stdout),
+            )
+            .await
+            .map_err(|_| PexError::Worker("STT worker timed out while transcribing".into()))?
+            .map_err(WorkerProcessBackend::map_worker_io)?
+            .ok_or_else(|| PexError::Worker("STT worker exited during transcription".into()))?;
+            match resp {
+                WorkerResponse::Transcript {
+                    text,
+                    language,
+                    duration_ms,
+                } => Ok((text, language, duration_ms)),
+                WorkerResponse::Error { message } => {
+                    framed_error = true;
+                    Err(PexError::Worker(message))
+                }
+                other => Err(PexError::Worker(format!(
+                    "unexpected STT worker response: {other:?}"
+                ))),
+            }
+        }
+        .await;
+        if result.is_err() && !framed_error {
+            Self::poison_stt_worker(&mut guard).await;
+        }
+        drop(guard);
+        self.set_voice_state(VoiceSessionState::Idle, None).await;
+        if let Ok((ref text, _, ms)) = result {
+            let _ = self.events_tx.send(VoiceEvent::Transcript {
+                text: text.clone(),
+                duration_ms: ms,
+            });
+        }
+        result
     }
 
     /// Reference playback buffer for echo-suppressed VAD comparison.
@@ -1547,6 +1754,7 @@ impl PexDaemon {
                 let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
                 self.reset_phase().await;
+                self.stop_stt_worker().await;
                 match self.lifecycle.force_unload().await {
                     Ok(()) => DaemonResponse::Ok {
                         message: "model unloaded".into(),
@@ -1560,6 +1768,7 @@ impl PexDaemon {
                 let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
                 self.reset_phase().await;
+                self.stop_stt_worker().await;
                 match self.lifecycle.unload_now().await {
                     Ok(()) => DaemonResponse::Ok {
                         message: "worker unloaded immediately".into(),
@@ -1654,6 +1863,7 @@ impl PexDaemon {
                 let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
                 self.reset_phase().await;
+                self.stop_stt_worker().await;
                 let _ = self.lifecycle.force_unload().await;
                 DaemonResponse::Ok {
                     message: "daemon shutdown requested".into(),

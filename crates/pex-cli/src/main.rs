@@ -775,16 +775,28 @@ async fn run_listen(
     .await;
     if stt.is_empty() {
         bail!(
-            "no local STT model installed; run `pex models pull moonshine-tiny-onnx` (or use `--test-synth` for synthetic voice-loop testing)"
+            "no local STT model installed. Pick one:\n  pex models pull moonshine-tiny-onnx       # fastest EN (~32 MB, MIT)\n  pex models pull moonshine-base-onnx       # balanced EN (~251 MB, MIT)\n  pex models pull parakeet-tdt-0.6b-v3-int8 # best EN/EU + punctuation (Wave 1B)\n  pex models pull dolphin-base              # 40+ langs incl. hi/ar (Wave 1C)\n  pex models pull sensevoice-small          # zh/en/ja/ko/yue + ITN (Wave 1C)"
         );
     }
     bail!(
-        "STT model '{}' is installed, but native ONNX mel/decoder execution is not yet enabled (use `--test-synth` for synthetic voice-loop testing)",
+        "STT model '{}' is installed; live mic capture loop ships in Milestone 2 (use `pex transcribe <wav>` or `--test-synth` today)",
         stt[0].id
     )
 }
 
+const MAX_TRANSCRIBE_WAV_BYTES: u64 = 64 * 1024 * 1024;
+
 async fn run_transcribe(path: &Path, test_synth: bool) -> anyhow::Result<()> {
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("stat audio file {}", path.display()))?;
+    if meta.len() > MAX_TRANSCRIBE_WAV_BYTES {
+        bail!(
+            "audio file {} is {} bytes, exceeding the {} MiB limit",
+            path.display(),
+            meta.len(),
+            MAX_TRANSCRIBE_WAV_BYTES / (1024 * 1024)
+        );
+    }
     let bytes =
         std::fs::read(path).with_context(|| format!("reading audio file {}", path.display()))?;
     let mut reader = hound::WavReader::new(std::io::Cursor::new(&bytes))
@@ -823,6 +835,7 @@ async fn run_transcribe(path: &Path, test_synth: bool) -> anyhow::Result<()> {
         .transcribe_pcm(spec.sample_rate.max(1), &mono, None)
         .await
         .context("transcribing audio")?;
+    let _ = daemon.handle_request(DaemonRequest::ShutdownDaemon).await;
     println!("{text}");
     Ok(())
 }
@@ -1528,18 +1541,19 @@ fn handle_rules(command: RulesCommand) -> anyhow::Result<()> {
 
 fn print_models() {
     println!(
-        "{:<22} {:<13} {:>8} {:>8}  {:<9} {:<8} NAME",
-        "ID", "TIER", "RAM MB", "VRAM MB", "INSTALLED", "DEFAULT"
+        "{:<4} {:<27} {:<11} {:>7}  {:<9} {:<7} NAME",
+        "KIND", "ID", "TIER", "RAM MB", "INSTALLED", "DEFAULT"
     );
     let config = PexConfig::load_or_default().unwrap_or_else(|error| {
         eprintln!("warning: could not load config ({error}); showing built-in defaults");
         PexConfig::default()
     });
     for model in curated_catalog() {
-        let vram = model
-            .estimated_vram_mb
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "—".into());
+        let kind = match model.kind {
+            pex_core::catalog::ModelKind::Tts => "TTS",
+            pex_core::catalog::ModelKind::Stt => "STT",
+            pex_core::catalog::ModelKind::Vad => "VAD",
+        };
         let installed = if model.is_installed(&PexConfig::models_dir()) {
             "yes"
         } else {
@@ -1550,15 +1564,35 @@ fn print_models() {
         } else {
             ""
         };
+        let mut tags = Vec::new();
+        if model.has_punctuation {
+            tags.push("punct");
+        }
+        if model.amd_cpu_only {
+            tags.push("CPU on AMD GPU");
+        }
+        if model
+            .license
+            .as_deref()
+            .is_some_and(|l| l.contains("non-commercial"))
+        {
+            tags.push("non-commercial");
+        }
+        let suffix = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(", "))
+        };
         println!(
-            "{:<22} {:<13} {:>8} {:>8}  {:<9} {:<8} {}",
+            "{:<4} {:<27} {:<11} {:>7}  {:<9} {:<7} {}{}",
+            kind,
             model.id,
             tier_short(model.min_tier),
             model.estimated_ram_mb,
-            vram,
             installed,
             is_default,
-            model.display_name
+            model.display_name,
+            suffix
         );
     }
 }

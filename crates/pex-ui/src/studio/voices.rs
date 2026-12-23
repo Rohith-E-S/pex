@@ -20,13 +20,16 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     let catalog = cached_catalog();
     let selected_clone = selected_cloned_profile(catalog, &s.cloned_voices, &s.config);
     let installed = super::models::installed_model_ids();
-    // Show only voices this machine can use by default; uninstalled models
-    // are one toggle away so the list never starts as a wall of dead choices.
-    let show_all = s.voices_show_all || installed.is_empty();
     let tts_models: Vec<&ModelSpec> = catalog
         .iter()
         .filter(|model| model.kind == pex_core::catalog::ModelKind::Tts)
         .collect();
+    // Show only voices this machine can use by default; uninstalled models
+    // are one toggle away so the list never starts as a wall of dead choices.
+    // Ignore installed STT/VAD models so installing voice input never empties
+    // the Voices tab.
+    let has_installed_tts = tts_models.iter().any(|model| installed.contains(&model.id));
+    let show_all = s.voices_show_all || !has_installed_tts;
     let shown_models: Vec<&ModelSpec> = tts_models
         .iter()
         .copied()
