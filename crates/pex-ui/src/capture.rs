@@ -8,12 +8,26 @@ pub fn usable_text(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+use std::sync::OnceLock;
+
+const MAX_FALLBACK_BYTES: usize = 4 * 1024 * 1024;
+
+fn capture_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    match RT.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(err) => Err(err.clone()),
+    }
+}
+
 /// Returns the captured text and, when known, the app it came from.
 pub fn capture_selected_text() -> Result<Option<(String, Option<String>)>, String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let rt = capture_runtime()?;
     let captured = rt
         .block_on(pex_platform::capture_selected_text())
         .map_err(|e| e.to_string())?;
@@ -28,9 +42,8 @@ pub fn capture_selected_text() -> Result<Option<(String, Option<String>)>, Strin
     Ok(None)
 }
 
-/// `wl-paste` with a deadline: a hung clipboard helper must not hang the
-/// capture thread. Output is drained on a reader thread so a large
-/// selection cannot deadlock against a full pipe buffer.
+/// `wl-paste` with a deadline and 4 MiB read cap: a hung or huge clipboard
+/// helper must not hang or OOM the capture thread.
 fn wl_paste_fallback() -> Option<String> {
     use std::io::Read as _;
     let mut child = std::process::Command::new("wl-paste")
@@ -40,10 +53,11 @@ fn wl_paste_fallback() -> Option<String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
+        let mut limited = stdout.take((MAX_FALLBACK_BYTES + 1) as u64);
+        let _ = limited.read_to_end(&mut bytes);
         bytes
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -55,6 +69,7 @@ fn wl_paste_fallback() -> Option<String> {
             }
             _ => {
                 let _ = child.kill();
+                let _ = child.wait();
                 break None;
             }
         }
@@ -63,6 +78,9 @@ fn wl_paste_fallback() -> Option<String> {
         return None;
     }
     let bytes = reader.join().ok()?;
+    if bytes.len() > MAX_FALLBACK_BYTES {
+        return None;
+    }
     usable_text(&String::from_utf8_lossy(&bytes))
 }
 

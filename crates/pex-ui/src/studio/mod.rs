@@ -138,9 +138,10 @@ impl StudioState {
                 load_warnings.push(format!("voices.json could not be loaded ({error})"));
                 Vec::new()
             });
-        let has_installed_model = curated_catalog()
-            .iter()
-            .any(|model| model.is_installed(&PexConfig::models_dir()));
+        let has_installed_model = curated_catalog().iter().any(|model| {
+            model.kind == pex_core::catalog::ModelKind::Tts
+                && model.is_installed(&PexConfig::models_dir())
+        });
         let mut status = crate::player::UiState::default().status;
         if config_override.default_speed.is_finite() && config_override.default_speed > 0.0 {
             status.speed = config_override.default_speed;
@@ -740,7 +741,7 @@ mod tests {
             .expect("voices-scroll has a layout")
             .0;
         let seventh = rt
-            .presented("curated-voice-kokoro-82m-fp32-am_michael")
+            .presented("curated-voice-kokoro-82m-int8-bf_emma")
             .expect("the 7th curated voice has a layout")
             .0;
         (card, scroll, seventh)
