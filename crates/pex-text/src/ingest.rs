@@ -336,13 +336,31 @@ fn read_capped_text(path: &Path) -> Result<String> {
     read_capped_file(path, MAX_LOCAL_BYTES)
 }
 
-/// Reject literal-IP targets in loopback/private/link-local ranges and
-/// `localhost` hostnames. This covers the initial URL and every redirect;
-/// a public hostname that *resolves* to a private address (DNS rebinding)
-/// is a residual risk reqwest's sync redirect policy cannot fully close.
+fn is_blocked_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    let is_this_net = octets[0] == 0;
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_cgnat
+        || is_this_net
+}
+
+/// Reject literal-IP targets in loopback/private/link-local/CGNAT/unspecified
+/// ranges (including IPv4-mapped IPv6) and `localhost` hostnames (with or
+/// without trailing dot). Covers the initial URL and every redirect.
 fn validate_http_url(url: &reqwest::Url) -> Result<()> {
-    let host = url.host_str().unwrap_or_default();
-    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(PexError::Config(format!(
+            "refusing unsupported URL scheme: {url}"
+        )));
+    }
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
         return Err(PexError::Config(format!(
             "refusing to fetch local address: {url}"
         )));
@@ -353,17 +371,20 @@ fn validate_http_url(url: &reqwest::Url) -> Result<()> {
         .parse::<std::net::IpAddr>()
     {
         let local = match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-            }
+            std::net::IpAddr::V4(v4) => is_blocked_ipv4(v4),
             std::net::IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unique_local()
-                    || v6.is_unicast_link_local()
-                    || v6.is_unspecified()
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    is_blocked_ipv4(mapped)
+                } else {
+                    v6.is_loopback()
+                        || v6.is_unique_local()
+                        || v6.is_unicast_link_local()
+                        || v6.is_unspecified()
+                        || v6.is_multicast()
+                }
             }
         };
-        if local || ip.is_multicast() {
+        if local {
             return Err(PexError::Config(format!(
                 "refusing to fetch local address: {url}"
             )));
@@ -391,7 +412,7 @@ async fn fetch_http_text(target: &str) -> Result<String> {
         .build()
         .map_err(|e| PexError::Config(format!("building HTTP client failed: {e}")))?;
     let mut response = client
-        .get(target)
+        .get(initial)
         .send()
         .await
         .map_err(|e| PexError::Config(format!("fetch failed: {e}")))?;
@@ -403,12 +424,21 @@ async fn fetch_http_text(target: &str) -> Result<String> {
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        && !content_type.to_ascii_lowercase().contains("html")
-        && !content_type.to_ascii_lowercase().starts_with("text/")
     {
-        return Err(PexError::Config(format!(
-            "refusing non-text response (Content-Type: {content_type})"
-        )));
+        let media = content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !media.starts_with("text/")
+            && media != "application/xhtml+xml"
+            && media != "application/xml"
+        {
+            return Err(PexError::Config(format!(
+                "refusing non-text response (Content-Type: {content_type})"
+            )));
+        }
     }
     if let Some(len) = response.content_length()
         && len > MAX_HTTP_BYTES as u64
@@ -433,8 +463,13 @@ async fn fetch_http_text(target: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+fn is_http_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 pub async fn ingest_target(target: &str) -> Result<Document> {
-    if target.starts_with("http://") || target.starts_with("https://") {
+    if is_http_target(target) {
         let html = fetch_http_text(target).await?;
         let (found_title, text) = extract_html_text(&html);
         let title = found_title.unwrap_or_else(|| target.to_string());
@@ -449,6 +484,13 @@ pub async fn ingest_target(target: &str) -> Result<Document> {
             chapters: vec![Chapter::new(title, text)],
         });
     }
+    let target_owned = target.to_string();
+    tokio::task::spawn_blocking(move || ingest_local_sync(&target_owned))
+        .await
+        .map_err(|e| PexError::Config(format!("document ingest task failed: {e}")))?
+}
+
+fn ingest_local_sync(target: &str) -> Result<Document> {
     let path = Path::new(target);
     let extension = path
         .extension()
@@ -577,12 +619,22 @@ fn split_paragraphs(text: &str, limit: usize) -> Vec<String> {
 /// Split `text` into pieces of at most `limit` bytes, preferring the last
 /// whitespace boundary inside the limit and falling back to a char boundary.
 fn split_oversized(text: &str, limit: usize) -> Vec<&str> {
+    if limit == 0 {
+        return if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![text.trim()]
+        };
+    }
     let mut pieces = Vec::new();
     let mut rest = text;
     while rest.len() > limit {
         let mut end = limit;
         while end > 0 && !rest.is_char_boundary(end) {
             end -= 1;
+        }
+        if end == 0 {
+            end = rest.chars().next().map_or(rest.len(), char::len_utf8);
         }
         let window = &rest[..end];
         let boundary = window

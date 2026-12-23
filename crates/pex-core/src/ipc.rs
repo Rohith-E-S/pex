@@ -260,6 +260,12 @@ pub async fn write_raw_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     bytes: &[u8],
 ) -> std::io::Result<()> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("frame exceeds {MAX_FRAME_BYTES} bytes"),
+        ));
+    }
     let len = u32::try_from(bytes.len())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
     writer.write_all(&len.to_le_bytes()).await?;
@@ -271,11 +277,11 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let first = reader.read(&mut len_buf[..1]).await?;
+    if first == 0 {
+        return Ok(None);
     }
+    reader.read_exact(&mut len_buf[1..]).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_FRAME_BYTES {
         return Err(std::io::Error::new(
@@ -283,8 +289,18 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(
             format!("frame exceeds {MAX_FRAME_BYTES} bytes"),
         ));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
+    let mut buf = Vec::with_capacity(len.min(1024 * 1024));
+    let mut limited = reader.take(len as u64);
+    limited.read_to_end(&mut buf).await?;
+    if buf.len() != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "truncated frame payload: expected {len} bytes, got {}",
+                buf.len()
+            ),
+        ));
+    }
     Ok(Some(buf))
 }
 
@@ -296,6 +312,12 @@ where
 {
     let payload = serde_json::to_vec(msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("frame exceeds {MAX_FRAME_BYTES} bytes"),
+        ));
+    }
     let len = u32::try_from(payload.len())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
     writer.write_all(&len.to_le_bytes())?;
@@ -309,12 +331,13 @@ where
     R: std::io::Read + ?Sized,
     T: for<'de> Deserialize<'de>,
 {
+    use std::io::Read as _;
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let first = reader.read(&mut len_buf[..1])?;
+    if first == 0 {
+        return Ok(None);
     }
+    reader.read_exact(&mut len_buf[1..])?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_FRAME_BYTES {
         return Err(std::io::Error::new(
@@ -322,8 +345,17 @@ where
             format!("frame exceeds {MAX_FRAME_BYTES} bytes"),
         ));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    let mut buf = Vec::with_capacity(len.min(1024 * 1024));
+    reader.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "truncated frame payload: expected {len} bytes, got {}",
+                buf.len()
+            ),
+        ));
+    }
     let val = serde_json::from_slice(&buf)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(Some(val))
@@ -344,6 +376,17 @@ pub fn le_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
         .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+/// Strict conversion that rejects trailing non-aligned bytes.
+pub fn le_bytes_to_f32_vec_checked(bytes: &[u8]) -> std::io::Result<Vec<f32>> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("PCM f32 byte length {} is not a multiple of 4", bytes.len()),
+        ));
+    }
+    Ok(le_bytes_to_f32_vec(bytes))
 }
 
 #[cfg(test)]

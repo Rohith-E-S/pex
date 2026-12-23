@@ -281,14 +281,38 @@ impl WorkerProcessBackend {
         // speed 1.0 and their audio is time-stretched below, instead of the
         // requested speed being silently ignored.
         let request_speed = if supports_native_speed { speed } else { 1.0 };
-        // A well-framed worker `Error` reply leaves the stream in sync, so
-        // the worker stays usable; only IO errors, timeouts, and frame
-        // mismatches poison it.
-        let framed_error = std::sync::atomic::AtomicBool::new(false);
+
+        // Drop guard: if this future is aborted/cancelled at ANY await point
+        // after writing Synthesize (barge-in, stop, HTTP disconnect), kill
+        // the worker process group synchronously so stale PCM can never leak
+        // into the next request.
+        struct InFlightGuard<'a> {
+            worker: &'a mut Option<WorkerHandle>,
+            armed: bool,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed
+                    && let Some(mut handle) = self.worker.take()
+                {
+                    signal_process_group(handle.child.id(), libc::SIGKILL);
+                    let _ = handle.child.start_kill();
+                }
+            }
+        }
+
+        let mut in_flight = InFlightGuard {
+            worker: &mut worker_guard,
+            armed: false,
+        };
+        let mut framed_error = false;
         let result = async {
-            let worker = worker_guard
+            let worker = in_flight
+                .worker
                 .as_mut()
                 .ok_or_else(|| PexError::Worker("worker is not running".into()))?;
+            // Arm before writing: even a partial write could desync the stream.
+            in_flight.armed = true;
             write_json_frame(
                 &mut worker.stdin,
                 &WorkerRequest::Synthesize {
@@ -330,7 +354,10 @@ impl WorkerProcessBackend {
                     })?
                     .map_err(Self::map_worker_io)?
                     .ok_or_else(|| PexError::Worker("worker omitted audio frame".into()))?;
+                    in_flight.armed = false;
                     if bytes.len() != pcm_f32_le_bytes {
+                        // Frame mismatch: re-arm poison so we don't reuse bad stream.
+                        in_flight.armed = true;
                         Err(PexError::Worker(format!(
                             "worker announced {pcm_f32_le_bytes} audio bytes but sent {}",
                             bytes.len()
@@ -340,7 +367,9 @@ impl WorkerProcessBackend {
                     }
                 }
                 WorkerResponse::Error { message } => {
-                    framed_error.store(true, std::sync::atomic::Ordering::Relaxed);
+                    // Well-framed Error leaves stream in sync.
+                    in_flight.armed = false;
+                    framed_error = true;
                     Err(PexError::Worker(message))
                 }
                 other => Err(PexError::Worker(format!(
@@ -349,18 +378,22 @@ impl WorkerProcessBackend {
             }
         }
         .await;
+        drop(in_flight);
         match result {
-            Ok((sample_rate, samples)) => Ok((
-                sample_rate,
-                if supports_native_speed {
+            Ok((sample_rate, samples)) => {
+                let stretched = if supports_native_speed {
                     samples
                 } else {
-                    wsola_time_stretch(&samples, sample_rate, speed)
-                },
-            )),
+                    tokio::task::spawn_blocking(move || {
+                        wsola_time_stretch(&samples, sample_rate, speed)
+                    })
+                    .await
+                    .map_err(|e| PexError::Worker(format!("time-stretch task failed: {e}")))?
+                };
+                Ok((sample_rate, stretched))
+            }
             Err(error) => {
-                if !framed_error.load(std::sync::atomic::Ordering::Relaxed) {
-                    // Never leave a half-consumed frame stream as the live worker.
+                if !framed_error {
                     poison_worker(&mut worker_guard).await;
                 }
                 Err(error)
@@ -578,11 +611,13 @@ impl ModelBackendLifecycle for WorkerProcessBackend {
                     Ok(pid)
                 }
                 WorkerResponse::Error { message } => {
+                    signal_process_group(handle.child.id(), libc::SIGKILL);
                     let _ = handle.child.start_kill();
                     let _ = handle.child.wait().await;
                     Err(PexError::Worker(message))
                 }
                 other => {
+                    signal_process_group(handle.child.id(), libc::SIGKILL);
                     let _ = handle.child.start_kill();
                     let _ = handle.child.wait().await;
                     Err(PexError::Worker(format!(
@@ -605,6 +640,7 @@ impl Drop for WorkerProcessBackend {
         if let Some(mut worker) = self.worker.get_mut().take() {
             signal_process_group(worker.child.id(), libc::SIGKILL);
             let _ = worker.child.start_kill();
+            let _ = worker.child.try_wait();
         }
     }
 }
@@ -698,6 +734,9 @@ pub struct PexDaemon {
     paused: AtomicBool,
     /// Serializes synthesis with forced pause-time unloads.
     synthesis_gate: Arc<Mutex<()>>,
+    /// Serializes speak/cancel/stop pre-spawn transitions so concurrent calls
+    /// cannot orphan tasks or drop a pause/stop issued before `speech` is set.
+    speak_lock: Mutex<()>,
     /// Bumped whenever a pause timer should be abandoned (resume, stop, new speech).
     pause_generation: AtomicU64,
     pause_unload_timeout: Duration,
@@ -757,6 +796,7 @@ impl PexDaemon {
             jobs: JobRegistry::new(),
             paused: AtomicBool::new(false),
             synthesis_gate: Arc::new(Mutex::new(())),
+            speak_lock: Mutex::new(()),
             pause_generation: AtomicU64::new(0),
             pause_unload_timeout,
             shutdown_tx,
@@ -792,11 +832,13 @@ impl PexDaemon {
         self.pause_generation.fetch_add(1, Ordering::SeqCst);
         if let Some(active) = self.speech.lock().await.take() {
             active.handle.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), active.handle).await;
         }
         self.audio.stop().await;
     }
 
     async fn pause_speech(self: &Arc<Self>) {
+        let _speak_guard = self.speak_lock.lock().await;
         let snapshot = self.audio.snapshot().await;
         let speech_running = self.speech_running().await;
         let has_speech = speech_running || snapshot.playback_state != PlaybackState::Idle;
@@ -838,6 +880,7 @@ impl PexDaemon {
     }
 
     async fn resume_speech(self: &Arc<Self>) -> Result<()> {
+        let _speak_guard = self.speak_lock.lock().await;
         let was_paused = self.paused.swap(false, Ordering::SeqCst);
         self.pause_generation.fetch_add(1, Ordering::SeqCst);
         if was_paused {
@@ -1018,6 +1061,7 @@ impl PexDaemon {
         app_id: Option<String>,
         start_chunk: Option<usize>,
     ) -> Result<SpeakDisposition> {
+        let _speak_guard = self.speak_lock.lock().await;
         let config = self.refresh_runtime_config().await;
         self.cancel_speech().await;
         {
@@ -1025,31 +1069,45 @@ impl PexDaemon {
             tracker.reset();
             tracker.explicit = Some(DaemonPhase::Capturing);
         }
-        let rules = RulesConfig::load_or_default().unwrap_or_else(|error| {
-            tracing::warn!(
-                "loading rules.toml failed ({error}); speaking without pronunciation rules"
+        let active_speed = *self.active_speed.lock().await;
+        let config_for_prep = config.clone();
+        let app_id_for_prep = app_id.clone();
+        let (prepared, base_model_opt) = tokio::task::spawn_blocking(move || {
+            let rules = RulesConfig::load_or_default().unwrap_or_else(|error| {
+                tracing::warn!(
+                    "loading rules.toml failed ({error}); speaking without pronunciation rules"
+                );
+                RulesConfig::default()
+            });
+            let prepared = prepare_speech(
+                &text,
+                app_id_for_prep.as_deref(),
+                &config_for_prep.hygiene,
+                &rules,
             );
-            RulesConfig::default()
-        });
-        let prepared = prepare_speech(&text, app_id.as_deref(), &config.hygiene, &rules);
-        let base_model = self
-            .choose_model(&config, model_id.or(prepared.model_id))
-            .await;
+            let m = model_id.or_else(|| prepared.model_id.clone());
+            (prepared, m)
+        })
+        .await
+        .map_err(|e| PexError::Worker(format!("text preparation task failed: {e}")))?;
+
+        let base_model = self.choose_model(&config, base_model_opt).await;
         let base_voice = voice
             .or(prepared.voice)
             .unwrap_or_else(|| config.default_voice.clone());
-        let active_speed = *self.active_speed.lock().await;
         let base_speed = speed.or(prepared.speed).unwrap_or(active_speed);
-        let hook = maybe_run_before_speak(
-            &prepared.cleaned_text,
-            &SpeakHookContext {
-                app_id,
-                source: "daemon".into(),
-                voice: base_voice.clone(),
-                model_id: base_model.clone(),
-                speed: base_speed,
-            },
-        );
+        let hook_text = prepared.cleaned_text;
+        let hook_ctx = SpeakHookContext {
+            app_id,
+            source: "daemon".into(),
+            voice: base_voice.clone(),
+            model_id: base_model.clone(),
+            speed: base_speed,
+        };
+        let hook =
+            tokio::task::spawn_blocking(move || maybe_run_before_speak(&hook_text, &hook_ctx))
+                .await
+                .map_err(|e| PexError::Worker(format!("before-speak hook task failed: {e}")))?;
         if hook.skip {
             self.reset_phase().await;
             return Ok(SpeakDisposition::Skipped);
@@ -1057,7 +1115,10 @@ impl PexDaemon {
         let cleaned = hook.text;
         let model_id = hook.model_id.unwrap_or(base_model);
         let voice = resolve_supported_voice(&model_id, hook.voice.unwrap_or(base_voice));
-        let speed = clamp_speed(hook.speed.unwrap_or(base_speed), active_speed);
+        let requested_speed = clamp_speed(hook.speed.unwrap_or(base_speed), active_speed);
+        // Sync active_speed & audio bridge_speed with the utterance's initial speed.
+        *self.active_speed.lock().await = requested_speed;
+        self.audio.set_bridge_speed(requested_speed).await;
         let synthetic =
             self.worker.test_synth || std::env::var("PEX_WORKER_TEST_SYNTH").as_deref() == Ok("1");
         if !synthetic {
@@ -1131,8 +1192,6 @@ impl PexDaemon {
         let speech_model = model_id.clone();
         let task = tokio::spawn(async move {
             let mut first_chunk = true;
-            let mut startup_buffer = Vec::new();
-            let mut startup_seconds = 0.0;
             let mut chunk_index = 0usize;
             for window in plan.windows {
                 let mut lease = None;
@@ -1141,20 +1200,19 @@ impl PexDaemon {
                     daemon.phase.lock().await.synth_chunk = chunk_base + chunk_index;
                     // Pause-aware backpressure: while paused, release the model
                     // lease (so the pause timer can unload it) and wait before
-                    // synthesizing the next chunk. Plain sleeps keep the loop
-                    // cancellable via task abort.
+                    // synthesizing the next chunk.
                     let synthesis_guard = loop {
                         if daemon.paused.load(Ordering::SeqCst) {
                             drop(lease.take());
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                             continue;
                         }
                         if !first_chunk {
                             let snapshot = audio.snapshot().await;
                             let queued_ahead =
                                 snapshot.total_chunks.saturating_sub(snapshot.current_chunk);
-                            if queued_ahead > MAX_QUEUED_AHEAD {
-                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            if queued_ahead >= MAX_QUEUED_AHEAD {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 continue;
                             }
                         }
@@ -1169,11 +1227,6 @@ impl PexDaemon {
                         lease = Some(match lifecycle.acquire_lease(&model_id).await {
                             Ok(lease) => lease,
                             Err(error) => {
-                                if first_chunk && !startup_buffer.is_empty() {
-                                    let _ = audio
-                                        .enqueue_segments(std::mem::take(&mut startup_buffer), true)
-                                        .await;
-                                }
                                 tracing::error!("speech model acquisition failed: {error}");
                                 daemon
                                     .note_error(format!("speech model acquisition failed: {error}"))
@@ -1187,16 +1240,13 @@ impl PexDaemon {
                         drop(lease.take());
                         continue;
                     }
-                    let synthesis = worker.synthesize(&chunk.text, &voice, speed).await;
+                    // Read live speed for each chunk so SetSpeed mid-speech stays in sync.
+                    let current_speed = *daemon.active_speed.lock().await;
+                    let synthesis = worker.synthesize(&chunk.text, &voice, current_speed).await;
                     drop(synthesis_guard);
                     let (sample_rate, samples) = match synthesis {
                         Ok(audio) => audio,
                         Err(error) => {
-                            if first_chunk && !startup_buffer.is_empty() {
-                                let _ = audio
-                                    .enqueue_segments(std::mem::take(&mut startup_buffer), true)
-                                    .await;
-                            }
                             tracing::error!("speech synthesis failed: {error}");
                             daemon
                                 .note_error(format!("speech synthesis failed: {error}"))
@@ -1209,35 +1259,18 @@ impl PexDaemon {
                         sample_rate,
                         samples,
                     };
-                    if first_chunk {
-                        startup_seconds +=
-                            segment.samples.len() as f64 / f64::from(segment.sample_rate.max(1));
-                        startup_buffer.push(segment);
-                        if startup_seconds < 6.0 {
-                            continue;
-                        }
-                        if let Err(error) = audio
-                            .enqueue_segments(std::mem::take(&mut startup_buffer), true)
-                            .await
-                        {
-                            tracing::error!("audio enqueue failed: {error}");
-                            return;
-                        }
-                        first_chunk = false;
-                        continue;
-                    }
-                    if let Err(error) = audio.enqueue_segments(vec![segment], false).await {
+                    // Stream immediately — no artificial 6.0-second startup buffer!
+                    let replace = first_chunk;
+                    first_chunk = false;
+                    if let Err(error) = audio.enqueue_segments(vec![segment], replace).await {
                         tracing::error!("audio enqueue failed: {error}");
+                        daemon
+                            .note_error(format!("audio enqueue failed: {error}"))
+                            .await;
                         return;
                     }
                 }
                 drop(lease);
-            }
-            if first_chunk
-                && !startup_buffer.is_empty()
-                && let Err(error) = audio.enqueue_segments(startup_buffer, true).await
-            {
-                tracing::error!("audio enqueue failed: {error}");
             }
         });
         *self.speech.lock().await = Some(ActiveSpeech {
@@ -1255,23 +1288,39 @@ impl PexDaemon {
                 voice,
                 speed,
                 app_id,
-                coalesce: _,
+                coalesce,
                 start_chunk,
-            } => match self
-                .speak(text, model_id, voice, speed, app_id, start_chunk)
-                .await
-            {
-                Ok(disposition) => DaemonResponse::Ok {
-                    message: disposition.message().into(),
-                },
-                Err(error) => {
-                    let message = error.to_string();
-                    self.note_error(message.clone()).await;
-                    DaemonResponse::Error { message }
+            } => {
+                if coalesce {
+                    // Wait briefly for any active turn to finish instead of clobbering it.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                    while tokio::time::Instant::now() < deadline {
+                        let audio = self.audio.snapshot().await;
+                        let running = self.speech_running().await;
+                        if !running && audio.playback_state == PlaybackState::Idle {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                 }
-            },
+                match self
+                    .speak(text, model_id, voice, speed, app_id, start_chunk)
+                    .await
+                {
+                    Ok(disposition) => DaemonResponse::Ok {
+                        message: disposition.message().into(),
+                    },
+                    Err(error) => {
+                        let message = error.to_string();
+                        self.note_error(message.clone()).await;
+                        DaemonResponse::Error { message }
+                    }
+                }
+            }
             DaemonRequest::Duck => {
-                self.audio.pause().await;
+                // Use the unified pause state machine so synthesis pauses,
+                // phase stays in sync, pause-unload arms, and Resume reloads.
+                self.pause_speech().await;
                 DaemonResponse::Ok {
                     message: "ducked".into(),
                 }
@@ -1291,6 +1340,7 @@ impl PexDaemon {
                 },
             },
             DaemonRequest::Stop => {
+                let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
                 self.reset_phase().await;
                 DaemonResponse::Ok {
@@ -1369,6 +1419,7 @@ impl PexDaemon {
                 }
             }
             DaemonRequest::UnloadModel => {
+                let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
                 self.reset_phase().await;
                 match self.lifecycle.force_unload().await {
@@ -1381,6 +1432,7 @@ impl PexDaemon {
                 }
             }
             DaemonRequest::UnloadNow => {
+                let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
                 self.reset_phase().await;
                 match self.lifecycle.unload_now().await {
@@ -1396,6 +1448,7 @@ impl PexDaemon {
                 let cancelled_job = self.jobs.cancel(&job_id);
                 let is_speech_job = job_id == "speech" || job_id == "playback";
                 if is_speech_job {
+                    let _speak_guard = self.speak_lock.lock().await;
                     self.cancel_speech().await;
                     self.reset_phase().await;
                 }
@@ -1417,11 +1470,14 @@ impl PexDaemon {
                     .effective_phase(&lifecycle.state, audio.playback_state, speech_running)
                     .await;
                 let (preview_text, synth_chunk, synth_total, chunk_base) = {
-                    let tracker = self.phase.lock().await;
-                    // Keep the chunk offset while queued audio is still
-                    // playing after the synthesis task finished, otherwise
-                    // status reverts to 1/N relative to the remaining queue.
+                    let mut tracker = self.phase.lock().await;
                     let keep_base = speech_running || audio.total_chunks > 0;
+                    if !speech_running
+                        && audio.playback_state == PlaybackState::Idle
+                        && tracker.explicit.is_none()
+                    {
+                        tracker.preview_text = None;
+                    }
                     (
                         tracker.preview_text.clone(),
                         if speech_running {
@@ -1466,12 +1522,10 @@ impl PexDaemon {
                 }))
             }
             DaemonRequest::ShutdownDaemon => {
+                let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
                 self.reset_phase().await;
                 let _ = self.lifecycle.force_unload().await;
-                // The shutdown signal is fired by the serve loop only after
-                // this response has been written to the client, so the
-                // caller reliably receives the Ok before the loop exits.
                 DaemonResponse::Ok {
                     message: "daemon shutdown requested".into(),
                 }
@@ -1500,44 +1554,64 @@ impl PexDaemon {
         speed: Option<f32>,
     ) -> Result<(u32, Vec<f32>)> {
         let config = self.refresh_runtime_config().await;
-        let rules = RulesConfig::load_or_default().unwrap_or_else(|error| {
-            tracing::warn!(
-                "loading rules.toml failed ({error}); speaking without pronunciation rules"
-            );
-            RulesConfig::default()
-        });
-        let prepared = prepare_speech(text, None, &config.hygiene, &rules);
-        let chosen_model = self
-            .choose_model(&config, model_id.or(prepared.model_id))
-            .await;
+        let active_speed = *self.active_speed.lock().await;
+        let text_owned = text.to_owned();
+        let config_for_prep = config.clone();
+        let (prepared, model_opt) = tokio::task::spawn_blocking(move || {
+            let rules = RulesConfig::load_or_default().unwrap_or_else(|error| {
+                tracing::warn!(
+                    "loading rules.toml failed ({error}); speaking without pronunciation rules"
+                );
+                RulesConfig::default()
+            });
+            let prepared = prepare_speech(&text_owned, None, &config_for_prep.hygiene, &rules);
+            let m = model_id.or_else(|| prepared.model_id.clone());
+            (prepared, m)
+        })
+        .await
+        .map_err(|e| PexError::Worker(format!("text preparation task failed: {e}")))?;
+
+        let chosen_model = self.choose_model(&config, model_opt).await;
         let chosen_voice = resolve_supported_voice(
             &chosen_model,
             voice
                 .or(prepared.voice)
                 .unwrap_or_else(|| config.default_voice.clone()),
         );
-        let raw_speed = speed.or(prepared.speed).unwrap_or(config.default_speed);
-        let chosen_speed = clamp_speed(raw_speed, config.default_speed);
+        let raw_speed = speed.or(prepared.speed).unwrap_or(active_speed);
+        let chosen_speed = clamp_speed(raw_speed, active_speed);
         let plan = plan_chunks_and_bursts(
             &prepared.cleaned_text,
             config.burst_short_max_chars,
             config.burst_long_window_chars,
         );
+        if plan.windows.is_empty() {
+            return Ok((24_000, Vec::new()));
+        }
         let mut samples = Vec::new();
-        let mut sample_rate = 24_000;
+        let mut sample_rate: Option<u32> = None;
+        let _lease = self.lifecycle.acquire_lease(&chosen_model).await?;
         for window in plan.windows {
-            let _synthesis_guard = self.synthesis_gate.lock().await;
-            let _lease = self.lifecycle.acquire_lease(&chosen_model).await?;
             for chunk in window {
+                // Lock synthesis_gate per chunk so interactive speech can interleave.
+                let _synthesis_guard = self.synthesis_gate.lock().await;
                 let (rate, chunk_pcm) = self
                     .worker
                     .synthesize(&chunk.text, &chosen_voice, chosen_speed)
                     .await?;
-                sample_rate = rate;
+                drop(_synthesis_guard);
+                if let Some(expected) = sample_rate
+                    && expected != rate
+                {
+                    return Err(PexError::Audio(format!(
+                        "chunk synthesized at {rate} Hz but earlier chunks used {expected} Hz"
+                    )));
+                }
+                sample_rate = Some(rate);
                 samples.extend(chunk_pcm);
             }
         }
-        Ok((sample_rate, samples))
+        Ok((sample_rate.unwrap_or(24_000), samples))
     }
 
     pub async fn synthesize_chapters(
@@ -1549,10 +1623,20 @@ impl PexDaemon {
         speed: Option<f32>,
         out_path: &Path,
     ) -> Result<()> {
-        // Synthesize one chapter at a time, spilling each to a temp WAV so
-        // the whole book's samples are never resident at once. Spills are
-        // removed on every path below.
-        let mut spills: Vec<SpilledChapter> = Vec::with_capacity(chapters.len());
+        struct SpillGuard {
+            spills: Vec<SpilledChapter>,
+        }
+        impl Drop for SpillGuard {
+            fn drop(&mut self) {
+                for spill in &self.spills {
+                    let _ = std::fs::remove_file(&spill.path);
+                }
+            }
+        }
+
+        let mut guard = SpillGuard {
+            spills: Vec::with_capacity(chapters.len()),
+        };
         let mut sample_rate: Option<u32> = None;
         let mut result: Result<()> = Ok(());
         for chapter in chapters {
@@ -1575,8 +1659,12 @@ impl PexDaemon {
             }
             sample_rate = Some(rate);
             let sample_count = samples.len();
-            match create_spill_wav(rate, &samples) {
-                Ok(path) => spills.push(SpilledChapter {
+            let spill_res = tokio::task::spawn_blocking(move || create_spill_wav(rate, &samples))
+                .await
+                .map_err(|e| PexError::Audio(format!("spill task failed: {e}")))
+                .and_then(|r| r);
+            match spill_res {
+                Ok(path) => guard.spills.push(SpilledChapter {
                     title: chapter.title.clone(),
                     path,
                     sample_count,
@@ -1588,15 +1676,16 @@ impl PexDaemon {
             }
         }
         if result.is_ok() {
-            result = export_spilled_chapters(
-                out_path,
-                sample_rate.unwrap_or(24_000),
-                &spills,
-                book_title,
-            );
-        }
-        for spill in &spills {
-            let _ = std::fs::remove_file(&spill.path);
+            let out_owned = out_path.to_path_buf();
+            let title_owned = book_title.map(str::to_owned);
+            let rate = sample_rate.unwrap_or(24_000);
+            let spills = guard.spills.clone();
+            result = tokio::task::spawn_blocking(move || {
+                export_spilled_chapters(&out_owned, rate, &spills, title_owned.as_deref())
+            })
+            .await
+            .map_err(|e| PexError::Audio(format!("export task failed: {e}")))
+            .and_then(|r| r);
         }
         result
     }
@@ -1604,15 +1693,11 @@ impl PexDaemon {
     pub async fn serve_unix_socket(self: Arc<Self>, socket_path: &Path) -> Result<()> {
         if let Some(parent) = socket_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
-            // Tighten the runtime dir to owner-only. The shared system temp
-            // dir itself (a socket placed directly in it) is left untouched.
             if parent != std::env::temp_dir().as_path() {
                 chmod_best_effort(parent, 0o700);
             }
         }
         if std::fs::symlink_metadata(socket_path).is_ok() {
-            // Single instance: a live socket answers a connect probe, a stale
-            // file does not and may be removed.
             if tokio::net::UnixStream::connect(socket_path).await.is_ok() {
                 return Err(PexError::Worker(format!(
                     "daemon already running: socket {} is already in use",
@@ -1627,6 +1712,18 @@ impl PexDaemon {
         }
         let listener = UnixListener::bind(socket_path)?;
         chmod_best_effort(socket_path, 0o600);
+        struct SocketGuard {
+            path: PathBuf,
+        }
+        impl Drop for SocketGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        let _socket_guard = SocketGuard {
+            path: socket_path.to_path_buf(),
+        };
+
         let mpris_socket = socket_path.to_path_buf();
         tokio::spawn(async move {
             if let Err(err) = pex_platform::mpris::serve_mpris_at(&mpris_socket).await {
@@ -1644,7 +1741,14 @@ impl PexDaemon {
                     return Ok(());
                 }
                 accepted = listener.accept() => {
-                    let (mut stream, _) = accepted?;
+                    let (mut stream, _) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!("transient unix socket accept error: {err}");
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            continue;
+                        }
+                    };
                     let daemon = Arc::clone(&self);
                     tokio::spawn(async move {
                         loop {
@@ -1884,9 +1988,13 @@ mod tests {
 
     #[test]
     fn unsupported_voice_falls_back_unless_cloned() {
-        // kokoro-82m-int8 ships only af_heart after the catalog trim.
+        // kokoro-82m-int8 now ships all 8 Kokoro voices.
         assert_eq!(
             fallback_unsupported_voice("kokoro-82m-int8", "bf_emma".into(), false),
+            "bf_emma"
+        );
+        assert_eq!(
+            fallback_unsupported_voice("kokoro-82m-int8", "nonexistent_voice".into(), false),
             "af_heart"
         );
         assert_eq!(
@@ -2517,9 +2625,17 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let body = resp.text().await.unwrap();
-        assert!(body.contains("unknown model id"), "body: {body}");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let text = resp.text().await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unknown model id"),
+            "body: {body}"
+        );
+        assert_eq!(body["error"]["code"], "model_not_found");
         srv.abort();
     }
 }

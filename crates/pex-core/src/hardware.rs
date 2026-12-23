@@ -97,11 +97,14 @@ impl HardwareProfile {
         if let Some(t) = override_threads {
             return t.max(1);
         }
-        if self.cpu_cores > 2 {
+        // ONNX Runtime spin-wait overhead grows rapidly past ~8 intra-op threads
+        // for small speech models (Kokoro 82M / Piper).
+        let auto = if self.cpu_cores > 2 {
             self.cpu_cores - 2
         } else {
             self.cpu_cores.max(1)
-        }
+        };
+        auto.clamp(1, 8)
     }
 
     pub fn check_model_fit(
@@ -114,11 +117,17 @@ impl HardwareProfile {
         let live_avail_ram = read_proc_meminfo()
             .map(|(_, a)| a)
             .unwrap_or(self.available_ram_mb);
-        self.check_model_fit_with_available(
+        let live_free_vram = if !self.unified_memory && required_vram_mb.is_some() {
+            query_live_free_vram_mb(self.gpu_backend).or(self.free_vram_mb)
+        } else {
+            self.free_vram_mb
+        };
+        self.check_model_fit_with_available_and_vram(
             required_ram_mb,
             required_vram_mb,
             unified_floor_mb,
             live_avail_ram,
+            live_free_vram,
         )
     }
 
@@ -132,11 +141,29 @@ impl HardwareProfile {
         unified_floor_mb: u64,
         live_avail_ram: u64,
     ) -> LoadFitDecision {
+        self.check_model_fit_with_available_and_vram(
+            required_ram_mb,
+            required_vram_mb,
+            unified_floor_mb,
+            live_avail_ram,
+            self.free_vram_mb,
+        )
+    }
+
+    /// Hermetic fit check taking both live available RAM and live free VRAM.
+    pub fn check_model_fit_with_available_and_vram(
+        &self,
+        required_ram_mb: u64,
+        required_vram_mb: Option<u64>,
+        unified_floor_mb: u64,
+        live_avail_ram: u64,
+        live_free_vram: Option<u64>,
+    ) -> LoadFitDecision {
         if self.unified_memory {
             let needed_with_floor = required_vram_mb
                 .unwrap_or(required_ram_mb)
                 .saturating_add(unified_floor_mb);
-            if live_avail_ram >= needed_with_floor {
+            if required_vram_mb.is_some() && live_avail_ram >= needed_with_floor {
                 return match self.gpu_backend {
                     GpuBackend::None => LoadFitDecision::FallbackCpu {
                         reason: "CPU execution selected on unified memory".to_string(),
@@ -144,7 +171,7 @@ impl HardwareProfile {
                     _ => LoadFitDecision::FitsGpu,
                 };
             }
-            // If GPU path + floor doesn't fit, allow lightweight Tier-0 CPU models above a 512 MB floor.
+            // If GPU path + floor doesn't fit (or model is CPU-only), allow CPU execution above floor.
             let cpu_floor = if required_ram_mb <= 800 {
                 unified_floor_mb.min(512)
             } else {
@@ -152,9 +179,13 @@ impl HardwareProfile {
             };
             if live_avail_ram >= required_ram_mb.saturating_add(cpu_floor) {
                 return LoadFitDecision::FallbackCpu {
-                    reason: format!(
-                        "unified memory tight ({live_avail_ram} MB free < {needed_with_floor} MB needed with floor)"
-                    ),
+                    reason: if required_vram_mb.is_none() {
+                        "model runs on CPU".to_string()
+                    } else {
+                        format!(
+                            "unified memory tight ({live_avail_ram} MB free < {needed_with_floor} MB needed with floor)"
+                        )
+                    },
                 };
             }
             return LoadFitDecision::InsufficientMemory {
@@ -164,10 +195,10 @@ impl HardwareProfile {
         }
 
         // Discrete GPU or CPU-only host
-        if let (Some(need_vram), Some(free_vram)) = (required_vram_mb, self.free_vram_mb) {
+        if let (Some(need_vram), Some(free_vram)) = (required_vram_mb, live_free_vram) {
             if self.gpu_backend != GpuBackend::None
                 && free_vram >= need_vram.saturating_add(256)
-                && live_avail_ram >= required_ram_mb.min(1024).saturating_add(512)
+                && live_avail_ram >= required_ram_mb.saturating_add(512)
             {
                 return LoadFitDecision::FitsGpu;
             }
@@ -225,26 +256,88 @@ fn read_proc_meminfo() -> Option<(u64, u64)> {
     parse_proc_meminfo(&raw)
 }
 
+fn query_live_free_vram_mb(backend: GpuBackend) -> Option<u64> {
+    match backend {
+        GpuBackend::Cuda => nvidia_smi_query().and_then(|txt| {
+            txt.lines()
+                .filter_map(|line| {
+                    let mut parts = line.split(',').map(str::trim);
+                    let _total = parts.next()?.parse::<u64>().ok()?;
+                    parts.next()?.parse::<u64>().ok()
+                })
+                .max()
+        }),
+        GpuBackend::Rocm => read_best_rocm_card().map(|(_, free, _)| free),
+        _ => None,
+    }
+}
+
+fn read_best_rocm_card() -> Option<(u64, u64, bool)> {
+    let entries = fs::read_dir("/sys/class/drm").ok()?;
+    let mut best: Option<(u64, u64, bool)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let dev_dir = entry.path().join("device");
+        let vram_total_path = dev_dir.join("mem_info_vram_total");
+        let vram_used_path = dev_dir.join("mem_info_vram_used");
+        let Ok(total_bytes) = fs::read_to_string(&vram_total_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or(())
+        else {
+            continue;
+        };
+        let total_mb = total_bytes / (1024 * 1024);
+        let used_mb = fs::read_to_string(&vram_used_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|b| b / (1024 * 1024))
+            .unwrap_or(0);
+        let free_mb = total_mb.saturating_sub(used_mb);
+        // Check vendor/product heuristic for UMA/APU vs discrete GPU.
+        let is_apu = total_mb <= 4096
+            && fs::read_to_string(dev_dir.join("mem_info_gtt_total"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .is_some_and(|gtt| gtt > total_bytes.saturating_mul(2));
+        if best.is_none_or(|(b_total, _, _)| total_mb > b_total) {
+            best = Some((total_mb, free_mb, is_apu));
+        }
+    }
+    best
+}
+
 fn detect_gpu_and_unified(
     cpuinfo: &str,
     total_ram_mb: u64,
 ) -> (GpuBackend, Option<u64>, Option<u64>, bool) {
-    // 1. Check NVIDIA via nvidia-smi (bounded: a hung driver helper must
-    // not hang hardware detection/startup forever).
+    // 1. Check NVIDIA via nvidia-smi (bounded). Pick GPU with most total VRAM.
     if let Some(txt) = nvidia_smi_query()
-        && let Some(line) = txt.lines().next()
+        && let Some((total, free)) = txt
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split(',').map(str::trim);
+                let total = parts.next()?.parse::<u64>().ok()?;
+                let free = parts.next()?.parse::<u64>().ok()?;
+                Some((total, free))
+            })
+            .max_by_key(|(total, _)| *total)
     {
-        let parts: Vec<_> = line.split(',').map(|s| s.trim()).collect();
-        if parts.len() == 2
-            && let (Ok(total), Ok(free)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>())
-        {
-            return (GpuBackend::Cuda, Some(total), Some(free), false);
-        }
+        return (GpuBackend::Cuda, Some(total), Some(free), false);
+    }
+
+    // 2. Check DRM sysfs for discrete/APU AMD cards before falling back to Apple/iGPU.
+    if let Some((total_mb, free_mb, is_apu)) = read_best_rocm_card() {
+        return (GpuBackend::Rocm, Some(total_mb), Some(free_mb), is_apu);
     }
 
     let apple_cpu = is_apple_cpu(cpuinfo);
-
-    // 2. Check DRM sysfs for AMD / Intel / Apple Silicon Asahi
+    let mut has_apple_drm = false;
+    let mut has_real_gpu_render_node = false;
     if let Ok(entries) = fs::read_dir("/sys/class/drm") {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -253,37 +346,31 @@ fn detect_gpu_and_unified(
                 continue;
             }
             let dev_dir = entry.path().join("device");
-            let vram_total_path = dev_dir.join("mem_info_vram_total");
-            let vram_used_path = dev_dir.join("mem_info_vram_used");
-            if vram_total_path.exists()
-                && let Ok(total_bytes) = fs::read_to_string(&vram_total_path)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .ok_or(())
-            {
-                let total_mb = total_bytes / (1024 * 1024);
-                let used_mb = fs::read_to_string(&vram_used_path)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .map(|b| b / (1024 * 1024))
-                    .unwrap_or(0);
-                let free_mb = total_mb.saturating_sub(used_mb);
-                // Small carved-out UMA (<= 2048 MB) or AMD APU often shares system RAM
-                let is_apu = total_mb <= 2048 && total_ram_mb <= 32768;
-                return (GpuBackend::Rocm, Some(total_mb), Some(free_mb), is_apu);
+            if is_apple_drm(&dev_dir) {
+                has_apple_drm = true;
             }
-            if is_apple_drm(&dev_dir) || apple_cpu {
-                return (
-                    GpuBackend::AppleSiliconLinux,
-                    Some(total_ram_mb),
-                    None,
-                    true,
-                );
+            if let Ok(uevent) = fs::read_to_string(dev_dir.join("uevent")) {
+                let lower = uevent.to_ascii_lowercase();
+                // Ignore virtual/software render nodes (virtio, vmwgfx, qxl, bochs, vgem, simpledrm).
+                let is_virtual = lower.contains("virtio")
+                    || lower.contains("vmwgfx")
+                    || lower.contains("qxl")
+                    || lower.contains("bochs")
+                    || lower.contains("vgem")
+                    || lower.contains("simpledrm")
+                    || lower.contains("evdi");
+                if !is_virtual
+                    && (lower.contains("driver=i915")
+                        || lower.contains("driver=xe")
+                        || lower.contains("driver=amdgpu"))
+                {
+                    has_real_gpu_render_node = true;
+                }
             }
         }
     }
 
-    if apple_cpu {
+    if has_apple_drm || apple_cpu {
         return (
             GpuBackend::AppleSiliconLinux,
             Some(total_ram_mb),
@@ -292,8 +379,8 @@ fn detect_gpu_and_unified(
         );
     }
 
-    // Check Intel/AMD iGPU presence without dedicated VRAM sysfs
-    if Path::new("/dev/dri/renderD128").exists() {
+    // Real Intel/AMD integrated GPU without dedicated VRAM sysfs: conservative Tier1 max via Vulkan.
+    if has_real_gpu_render_node && Path::new("/dev/dri/renderD128").exists() {
         return (GpuBackend::Vulkan, None, None, true);
     }
 
@@ -330,11 +417,14 @@ fn nvidia_smi_query() -> Option<String> {
             }
             _ => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
                 return None;
             }
         }
     };
     if !status.success() {
+        let _ = reader.join();
         return None;
     }
     let bytes = reader.join().ok()?;

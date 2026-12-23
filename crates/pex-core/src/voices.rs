@@ -72,12 +72,18 @@ impl VoiceStore {
 const REFERENCE_AUDIO_EXTS: &[&str] = &["wav", "mp3", "flac", "ogg", "m4a"];
 
 pub fn voice_slug(name: &str) -> String {
-    name.to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_string()
+    let mut slug = String::with_capacity(name.len());
+    let mut prev_dash = true;
+    for c in name.to_ascii_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    slug.trim_end_matches('-').to_string()
 }
 
 /// Validate a cloned-voice submission and construct a [`VoiceProfile`].
@@ -90,6 +96,11 @@ pub fn build_cloned_profile(
     engine: EngineKind,
     created_unix_secs: u64,
 ) -> Result<VoiceProfile> {
+    if engine.worker_slug().is_none() {
+        return Err(PexError::Config(format!(
+            "engine '{engine}' does not support voice cloning"
+        )));
+    }
     let name = name.trim();
     if name.is_empty() {
         return Err(PexError::Config("voice name must not be empty".into()));

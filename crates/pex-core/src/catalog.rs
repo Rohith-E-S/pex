@@ -19,6 +19,15 @@ pub enum EngineKind {
     Qwen3Tts,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKind {
+    #[default]
+    Tts,
+    Stt,
+    Vad,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelArtifact {
     pub filename: String,
@@ -49,7 +58,18 @@ impl ModelSpec {
     pub fn is_installed(&self, models_root: &Path) -> bool {
         let dir = self.model_dir(models_root);
         if self.artifacts.is_empty() {
-            return dir.exists();
+            // Python sidecar engines require a real directory AND a provisioned
+            // venv (not merely an empty folder or regular file).
+            if !dir.is_dir() {
+                return false;
+            }
+            if let Some(slug) = self.engine.worker_slug()
+                && let Some(data_dir) = models_root.parent()
+            {
+                let venv_python = data_dir.join("venvs").join(slug).join("bin/python");
+                return venv_python.is_file();
+            }
+            return dir.read_dir().is_ok_and(|mut it| it.next().is_some());
         }
         self.artifacts
             .iter()
@@ -81,6 +101,66 @@ impl std::fmt::Display for EngineKind {
     }
 }
 
+const KOKORO_VOICES: &[(&str, &str)] = &[
+    (
+        "af_heart",
+        "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b",
+    ),
+    (
+        "af_bella",
+        "e219f941ba4ee32d1882fa2a4470104a35fd78f3f1fd60ae6862263a20b37904",
+    ),
+    (
+        "af_nova",
+        "18778272caa0d0eebaea251c35fd635f038434f9eee5e691d02a174bd328414f",
+    ),
+    (
+        "af_sky",
+        "4435255c9744f3f31659e0d714ab7689bf65d9e77ec1cce060f083912614f0b9",
+    ),
+    (
+        "am_michael",
+        "c3cb357f5b6721e8510a736083912120e5fd4ab3d7a6fccb37453beff9e7d51e",
+    ),
+    (
+        "am_adam",
+        "162b035ed91cfc48b6046982184c645f72edcdd1b82843347f605d7bf7b15716",
+    ),
+    (
+        "bf_emma",
+        "669fe0647f9dd04fcab92f1439a40eeb4c8b4ab1f82e4996fe3d918ce4a63b73",
+    ),
+    (
+        "bm_george",
+        "b52ea778aac084afde71fd74f70219348c0008bbdeff727223af42d061454bc5",
+    ),
+];
+
+const KOKORO_HF_BASE: &str = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231";
+
+fn kokoro_voices() -> Vec<String> {
+    KOKORO_VOICES
+        .iter()
+        .map(|(id, _)| (*id).to_string())
+        .collect()
+}
+
+fn kokoro_artifacts(onnx_filename: &str, onnx_sha256: &str) -> Vec<ModelArtifact> {
+    let mut artifacts = vec![ModelArtifact {
+        filename: onnx_filename.to_string(),
+        url: format!("{KOKORO_HF_BASE}/onnx/{onnx_filename}"),
+        sha256: Some(onnx_sha256.to_string()),
+    }];
+    for (voice, sha) in KOKORO_VOICES {
+        artifacts.push(ModelArtifact {
+            filename: format!("voices/{voice}.bin"),
+            url: format!("{KOKORO_HF_BASE}/voices/{voice}.bin"),
+            sha256: Some((*sha).to_string()),
+        });
+    }
+    artifacts
+}
+
 pub fn curated_catalog() -> Vec<ModelSpec> {
     vec![
         ModelSpec {
@@ -93,24 +173,11 @@ pub fn curated_catalog() -> Vec<ModelSpec> {
             estimated_vram_mb: None,
             sample_rate: 24000,
             supports_native_speed: true,
-            voices: vec!["af_heart".into()],
-            artifacts: vec![
-                ModelArtifact {
-                    filename: "model_quantized.onnx".into(),
-                    url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/onnx/model_quantized.onnx".into(),
-                    // LFS oid (= sha256 of the file bytes) from the HF tree API.
-                    sha256: Some(
-                        "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478".into(),
-                    ),
-                },
-                ModelArtifact {
-                    filename: "voices/af_heart.bin".into(),
-                    url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_heart.bin".into(),
-                    sha256: Some(
-                        "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b".into(),
-                    ),
-                },
-            ],
+            voices: kokoro_voices(),
+            artifacts: kokoro_artifacts(
+                "model_quantized.onnx",
+                "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478",
+            ),
         },
         ModelSpec {
             id: "kokoro-82m-fp16".to_string(),
@@ -122,23 +189,11 @@ pub fn curated_catalog() -> Vec<ModelSpec> {
             estimated_vram_mb: Some(750),
             sample_rate: 24000,
             supports_native_speed: true,
-            voices: vec!["af_heart".into()],
-            artifacts: vec![
-                ModelArtifact {
-                    filename: "model_fp16.onnx".into(),
-                    url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/onnx/model_fp16.onnx".into(),
-                    sha256: Some(
-                        "ba4527a874b42b21e35f468c10d326fdff3c7fc8cac1f85e9eb6c0dfc35c334a".into(),
-                    ),
-                },
-                ModelArtifact {
-                    filename: "voices/af_heart.bin".into(),
-                    url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_heart.bin".into(),
-                    sha256: Some(
-                        "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b".into(),
-                    ),
-                },
-            ],
+            voices: kokoro_voices(),
+            artifacts: kokoro_artifacts(
+                "model_fp16.onnx",
+                "ba4527a874b42b21e35f468c10d326fdff3c7fc8cac1f85e9eb6c0dfc35c334a",
+            ),
         },
         ModelSpec {
             id: "kokoro-82m-fp32".to_string(),
@@ -150,34 +205,11 @@ pub fn curated_catalog() -> Vec<ModelSpec> {
             estimated_vram_mb: None,
             sample_rate: 24000,
             supports_native_speed: true,
-            voices: vec![
-                "af_heart".into(),
-                "af_bella".into(),
-                "af_nova".into(),
-                "af_sky".into(),
-                "am_michael".into(),
-                "am_adam".into(),
-                "bf_emma".into(),
-                "bm_george".into(),
-            ],
-            artifacts: [
-                ("model.onnx", "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/onnx/model.onnx", "8fbea51ea711f2af382e88c833d9e288c6dc82ce5e98421ea61c058ce21a34cb"),
-                ("voices/af_heart.bin", "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_heart.bin", "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b"),
-                ("voices/af_bella.bin", "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_bella.bin", "e219f941ba4ee32d1882fa2a4470104a35fd78f3f1fd60ae6862263a20b37904"),
-                ("voices/af_nova.bin", "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_nova.bin", "18778272caa0d0eebaea251c35fd635f038434f9eee5e691d02a174bd328414f"),
-                ("voices/af_sky.bin", "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_sky.bin", "4435255c9744f3f31659e0d714ab7689bf65d9e77ec1cce060f083912614f0b9"),
-                ("voices/am_michael.bin", "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_michael.bin", "c3cb357f5b6721e8510a736083912120e5fd4ab3d7a6fccb37453beff9e7d51e"),
-                ("voices/am_adam.bin", "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_adam.bin", "162b035ed91cfc48b6046982184c645f72edcdd1b82843347f605d7bf7b15716"),
-                ("voices/bf_emma.bin", "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/bf_emma.bin", "669fe0647f9dd04fcab92f1439a40eeb4c8b4ab1f82e4996fe3d918ce4a63b73"),
-                ("voices/bm_george.bin", "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/bm_george.bin", "b52ea778aac084afde71fd74f70219348c0008bbdeff727223af42d061454bc5"),
-            ]
-            .into_iter()
-            .map(|(filename, url, sha256)| ModelArtifact {
-                filename: filename.to_string(),
-                url: url.to_string(),
-                sha256: Some(sha256.to_string()),
-            })
-            .collect(),
+            voices: kokoro_voices(),
+            artifacts: kokoro_artifacts(
+                "model.onnx",
+                "8fbea51ea711f2af382e88c833d9e288c6dc82ce5e98421ea61c058ce21a34cb",
+            ),
         },
         ModelSpec {
             id: "piper-en-us-lessac".to_string(),

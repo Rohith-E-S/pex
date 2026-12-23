@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-bytes.workspace = true
 dirs.workspace = true
 hex.workspace = true
 libc.workspace = true
