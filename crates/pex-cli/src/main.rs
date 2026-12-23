@@ -274,6 +274,9 @@ enum Commands {
     Doctor {
         #[arg(long)]
         json: bool,
+        /// Measure local VAD, resampling, and echo-suppression latency.
+        #[arg(long)]
+        bench: bool,
     },
 }
 
@@ -767,7 +770,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             command: ModelsCommand::SetupWorker { engine },
         } => setup_python_worker(&engine),
         Commands::Config { command } => handle_config(command),
-        Commands::Doctor { json } => doctor(json),
+        Commands::Doctor { json, bench } => doctor(json, bench),
     }
 }
 
@@ -1753,13 +1756,24 @@ fn apply_config_key(config: &mut PexConfig, key: &str, value: &str) -> anyhow::R
                 .parse::<u64>()
                 .with_context(|| format!("invalid integer for silence_timeout_ms: {value}"))?;
         }
+        "show_transcript_captions" => {
+            config.show_transcript_captions = value
+                .parse::<bool>()
+                .with_context(|| format!("invalid bool for show_transcript_captions: {value}"))?;
+        }
+        "streaming_partials" => {
+            config.streaming_partials = value
+                .parse::<bool>()
+                .with_context(|| format!("invalid bool for streaming_partials: {value}"))?;
+        }
         "idle_unload_secs" => {
             config.idle_unload_secs = value
                 .parse::<u64>()
                 .with_context(|| format!("invalid integer for idle_unload_secs: {value}"))?;
         }
         _ => bail!(
-            "unknown config key '{key}' (valid keys: default_model, default_voice, default_speed, default_stt_model, voice_mode, barge_in_enabled, barge_in_confirm_ms, duck_gain, dead_input_timeout_ms, keep_failed_recordings, silence_timeout_ms, idle_unload_secs)"
+            "unknown config key '{key}' (valid keys: {})",
+            CONFIG_KEYS.join(", ")
         ),
     }
     config.validate().map_err(|e| anyhow!("{e}"))
@@ -1785,6 +1799,8 @@ fn get_config_key(config: &PexConfig, key: &str) -> anyhow::Result<String> {
         "dead_input_timeout_ms" => config.dead_input_timeout_ms.to_string(),
         "keep_failed_recordings" => config.keep_failed_recordings.to_string(),
         "silence_timeout_ms" => config.silence_timeout_ms.to_string(),
+        "show_transcript_captions" => config.show_transcript_captions.to_string(),
+        "streaming_partials" => config.streaming_partials.to_string(),
         "idle_unload_secs" => config.idle_unload_secs.to_string(),
         _ => bail!("unknown config key '{key}'"),
     })
@@ -1802,6 +1818,8 @@ const CONFIG_KEYS: &[&str] = &[
     "dead_input_timeout_ms",
     "keep_failed_recordings",
     "silence_timeout_ms",
+    "show_transcript_captions",
+    "streaming_partials",
     "idle_unload_secs",
 ];
 
@@ -1991,7 +2009,84 @@ fn print_models() {
     }
 }
 
-fn doctor(json: bool) -> anyhow::Result<()> {
+fn run_latency_bench(config: &PexConfig) -> serde_json::Value {
+    use pex_audio::VoiceActivityDetector as _;
+    use std::time::Instant;
+
+    let vad_cfg = pex_audio::VadConfig {
+        hangover_ms: config.silence_timeout_ms.clamp(160, 5_000) as u32,
+        ..pex_audio::VadConfig::default()
+    };
+    let n = vad_cfg.frame_samples();
+    let frame: Vec<f32> = (0..n)
+        .map(|i| 0.05 * (std::f32::consts::TAU * 220.0 * i as f32 / 16_000.0).sin())
+        .collect();
+    let mut vad = pex_audio::EnergyVad::new(vad_cfg);
+    let mut echo_guard =
+        pex_audio::AdaptiveEchoGuard::new(vad_cfg.energy_threshold, vad_cfg.echo_ratio_threshold);
+    let mut frame_us = Vec::with_capacity(500);
+    for _ in 0..500 {
+        let t0 = Instant::now();
+        let rms = pex_audio::frame_rms(&frame);
+        echo_guard.observe_ambient(rms, 0.0);
+        vad.set_energy_threshold(echo_guard.effective_threshold(0.0));
+        let _ = vad.process_frame(&frame, 0.0);
+        frame_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    frame_us.sort_by(f64::total_cmp);
+    let vad_avg_us = frame_us.iter().sum::<f64>() / frame_us.len() as f64;
+    let vad_p95_us = frame_us[(frame_us.len() * 95 / 100).min(frame_us.len() - 1)];
+
+    // 48 kHz -> 16 kHz mono resample benchmark (1 s input).
+    let pcm_48k: Vec<f32> = (0..48_000)
+        .map(|i| 0.1 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin())
+        .collect();
+    let t_res = Instant::now();
+    let resampled = pex_audio::resample_mono(&pcm_48k, 48_000, 16_000);
+    let resample_1s_ms = t_res.elapsed().as_secs_f64() * 1000.0;
+
+    // Echo suppression sanity check: speaker leakage (0.10) vs louder speech (0.50).
+    let mut echo_vad = pex_audio::EnergyVad::new(pex_audio::VadConfig {
+        start_frames: 2,
+        echo_ratio_threshold: 2.0,
+        energy_threshold: 0.01,
+        ..pex_audio::VadConfig::default()
+    });
+    let echo_frame: Vec<f32> = (0..n)
+        .map(|i| 0.1 * (std::f32::consts::TAU * 220.0 * i as f32 / 16_000.0).sin())
+        .collect();
+    let speech_frame: Vec<f32> = (0..n)
+        .map(|i| 0.5 * (std::f32::consts::TAU * 220.0 * i as f32 / 16_000.0).sin())
+        .collect();
+    let mut echo_blocked = true;
+    for _ in 0..5 {
+        if echo_vad.process_frame(&echo_frame, 0.1) != pex_audio::VadEvent::Silence {
+            echo_blocked = false;
+        }
+    }
+    let _ = echo_vad.process_frame(&speech_frame, 0.1);
+    let barge_in_triggered =
+        echo_vad.process_frame(&speech_frame, 0.1) == pex_audio::VadEvent::SpeechStart;
+
+    serde_json::json!({
+        "vad_frame_avg_us": (vad_avg_us * 10.0).round() / 10.0,
+        "vad_frame_p95_us": (vad_p95_us * 10.0).round() / 10.0,
+        "vad_target_us": 1000,
+        "resample_1s_48k_to_16k_ms": (resample_1s_ms * 100.0).round() / 100.0,
+        "resampled_samples": resampled.len(),
+        "echo_suppressed": echo_blocked,
+        "barge_in_triggered": barge_in_triggered,
+        "targets_ms": {
+            "vad_hangover_default": vad_cfg.hangover_ms,
+            "stt_moonshine_tiny_cpu": 500,
+            "stt_parakeet_gpu": 300,
+            "tts_warm_ttfa": 300,
+            "barge_in_stop": 150
+        }
+    })
+}
+
+fn doctor(json: bool, bench: bool) -> anyhow::Result<()> {
     let hardware = HardwareProfile::detect();
     let config = PexConfig::load_or_default().context("loading Pex configuration")?;
     let uv_available = find_in_path("uv").is_some();
@@ -2055,8 +2150,9 @@ fn doctor(json: bool) -> anyhow::Result<()> {
                 .count()
         })
         .unwrap_or(0);
+    let bench_report = bench.then(|| run_latency_bench(&config));
     if json {
-        let report = serde_json::json!({
+        let mut report = serde_json::json!({
             "hardware": hardware,
             "unified_memory_floor_mb": config.unified_memory_floor_mb,
             "recommended_models": recommended.iter().map(|model| serde_json::json!({
@@ -2077,6 +2173,9 @@ fn doctor(json: bool) -> anyhow::Result<()> {
             "daemon_socket_exists": daemon_socket_exists,
             "failed_recordings": failed_audio_count,
         });
+        if let Some(bench_data) = bench_report {
+            report["bench"] = bench_data;
+        }
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!("[Hardware & GPU]");
@@ -2224,6 +2323,35 @@ fn doctor(json: bool) -> anyhow::Result<()> {
                 "not found (optional — native ONNX engines need no Python)"
             }
         );
+        if let Some(bench_data) = bench_report {
+            println!("\n[Latency Bench]");
+            println!(
+                "  VAD + echo guard: avg {} µs / p95 {} µs (target < {} µs)",
+                bench_data["vad_frame_avg_us"],
+                bench_data["vad_frame_p95_us"],
+                bench_data["vad_target_us"]
+            );
+            println!(
+                "  Resample 1s (48k→16k): {} ms",
+                bench_data["resample_1s_48k_to_16k_ms"]
+            );
+            println!(
+                "  Echo gate: {} | Barge-in trigger: {}",
+                if bench_data["echo_suppressed"].as_bool().unwrap_or(false) {
+                    "ok"
+                } else {
+                    "FAIL"
+                },
+                if bench_data["barge_in_triggered"].as_bool().unwrap_or(false) {
+                    "ok"
+                } else {
+                    "FAIL"
+                }
+            );
+            println!(
+                "  Targets: STT Moonshine Tiny < 500 ms CPU | Parakeet < 300 ms GPU | TTS TTFA < 300 ms warm | Barge-in < 150 ms"
+            );
+        }
     }
     Ok(())
 }
@@ -2600,5 +2728,25 @@ mod tests {
         assert!(cfg.default_stt_model.is_none());
         assert!(apply_config_key(&mut cfg, "duck_gain", "2.5").is_err());
         assert!(apply_config_key(&mut cfg, "defualt_model", "x").is_err());
+    }
+
+    #[test]
+    fn latency_bench_and_m5_config_keys_work() {
+        let mut cfg = PexConfig::default();
+        assert_eq!(
+            get_config_key(&cfg, "show_transcript_captions").unwrap(),
+            "true"
+        );
+        assert_eq!(get_config_key(&cfg, "streaming_partials").unwrap(), "false");
+        apply_config_key(&mut cfg, "show_transcript_captions", "false").unwrap();
+        apply_config_key(&mut cfg, "streaming_partials", "true").unwrap();
+        assert!(!cfg.show_transcript_captions);
+        assert!(cfg.streaming_partials);
+
+        let bench = run_latency_bench(&cfg);
+        assert_eq!(bench["echo_suppressed"], true);
+        assert_eq!(bench["barge_in_triggered"], true);
+        assert_eq!(bench["resampled_samples"], 16_000);
+        assert!(bench["vad_frame_avg_us"].as_f64().unwrap() >= 0.0);
     }
 }

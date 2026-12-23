@@ -310,6 +310,13 @@ pub enum WorkerRequest {
         #[serde(default)]
         language: Option<String>,
     },
+    /// Followed immediately by a raw little-endian f32 PCM frame of
+    /// `pcm_f32_le_bytes` bytes (expected 16 kHz mono, 512 samples per Silero chunk).
+    ScoreVad {
+        #[serde(default)]
+        reset: bool,
+        pcm_f32_le_bytes: usize,
+    },
     Cancel,
     UnloadModel,
     Shutdown,
@@ -333,6 +340,9 @@ pub enum WorkerResponse {
         language: Option<String>,
         #[serde(default)]
         duration_ms: u64,
+    },
+    VadScore {
+        probability: f32,
     },
     Unloaded,
     Error {

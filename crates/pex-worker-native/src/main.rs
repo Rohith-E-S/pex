@@ -1094,6 +1094,95 @@ where
             *loaded = Some(model);
             write_json_frame(writer, &response).await?;
         }
+        WorkerRequest::ScoreVad {
+            reset,
+            pcm_f32_le_bytes,
+        } => {
+            if pcm_f32_le_bytes > MAX_FRAME_BYTES {
+                write_json_frame(
+                    writer,
+                    &WorkerResponse::Error {
+                        message: format!(
+                            "ScoreVad PCM exceeds MAX_FRAME_BYTES ({pcm_f32_le_bytes} > {MAX_FRAME_BYTES})"
+                        ),
+                    },
+                )
+                .await?;
+                return Ok(true);
+            }
+            let Some(pcm) = read_raw_frame(reader).await? else {
+                return Ok(false);
+            };
+            if pcm.len() != pcm_f32_le_bytes {
+                write_json_frame(
+                    writer,
+                    &WorkerResponse::Error {
+                        message: format!(
+                            "ScoreVad PCM byte mismatch: header={pcm_f32_le_bytes}, actual={}",
+                            pcm.len()
+                        ),
+                    },
+                )
+                .await?;
+                return Ok(true);
+            }
+            let Some(mut model) = loaded.take() else {
+                write_json_frame(
+                    writer,
+                    &WorkerResponse::Error {
+                        message: "No model is loaded".into(),
+                    },
+                )
+                .await?;
+                return Ok(true);
+            };
+            let samples = match le_bytes_to_f32_vec_checked(&pcm) {
+                Ok(samples) => samples,
+                Err(e) => {
+                    *loaded = Some(model);
+                    write_json_frame(
+                        writer,
+                        &WorkerResponse::Error {
+                            message: format!("invalid ScoreVad PCM: {e}"),
+                        },
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+            };
+            let (model, response) = match (&mut model.backend, model.engine) {
+                (Backend::Test, Engine::SileroVad) => {
+                    let energy = if samples.is_empty() {
+                        0.0
+                    } else {
+                        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+                        (sum_sq / samples.len() as f32).sqrt()
+                    };
+                    let probability = (energy * 10.0).clamp(0.0, 1.0);
+                    (model, WorkerResponse::VadScore { probability })
+                }
+                #[cfg(feature = "onnx")]
+                (Backend::SileroVad(backend), Engine::SileroVad) => {
+                    if reset {
+                        backend.vad.reset();
+                    }
+                    let resp = match backend.vad.score_chunk(&samples) {
+                        Ok(probability) => WorkerResponse::VadScore { probability },
+                        Err(message) => WorkerResponse::Error { message },
+                    };
+                    (model, resp)
+                }
+                _ => {
+                    let _ = reset;
+                    let resp = WorkerResponse::Error {
+                        message: format!("Loaded model '{}' does not support ScoreVad", model.id),
+                    };
+                    (model, resp)
+                }
+            };
+            *loaded = Some(model);
+            write_json_frame(writer, &response).await?;
+        }
         WorkerRequest::Cancel => {
             write_json_frame(
                 writer,
@@ -1299,6 +1388,58 @@ mod tests {
                 .unwrap(),
             Some(WorkerResponse::Unloaded)
         ));
+        write_json_frame(&mut client, &WorkerRequest::Shutdown)
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_json_frame::<_, WorkerResponse>(&mut client)
+                .await
+                .unwrap(),
+            Some(WorkerResponse::Bye)
+        ));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_test_mode_scores_vad_frame() {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (read_half, mut write_half) = tokio::io::split(server);
+        let task = tokio::spawn(async move {
+            let mut reader = read_half;
+            worker_loop(&mut reader, &mut write_half).await.unwrap();
+        });
+        write_json_frame(
+            &mut client,
+            &WorkerRequest::LoadModel {
+                model_id: "silero-vad-v5".into(),
+                model_dir: "__test__".into(),
+                use_gpu: false,
+                threads: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let loaded: WorkerResponse = read_json_frame(&mut client).await.unwrap().unwrap();
+        assert!(matches!(
+            loaded,
+            WorkerResponse::Loaded {
+                sample_rate: 16_000,
+                ..
+            }
+        ));
+        let pcm = f32_slice_to_le_bytes(&vec![0.05f32; 512]);
+        write_json_frame(
+            &mut client,
+            &WorkerRequest::ScoreVad {
+                reset: true,
+                pcm_f32_le_bytes: pcm.len(),
+            },
+        )
+        .await
+        .unwrap();
+        write_raw_frame(&mut client, &pcm).await.unwrap();
+        let score: WorkerResponse = read_json_frame(&mut client).await.unwrap().unwrap();
+        assert!(matches!(score, WorkerResponse::VadScore { probability } if probability > 0.1));
         write_json_frame(&mut client, &WorkerRequest::Shutdown)
             .await
             .unwrap();
