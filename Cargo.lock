@@ -3377,6 +3377,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs",
+ "hound",
  "pex-core",
  "pex-daemon",
  "pex-mcp",

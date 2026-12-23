@@ -2824,4 +2824,75 @@ mod tests {
         assert_eq!(ev_body["voice_state"], "idle");
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn synthetic_voice_loop_vad_stt_tts_and_barge_in() {
+        use pex_audio::{EnergyVad, VadConfig, VadEvent, VoiceActivityDetector};
+
+        // 1. Segment a synthetic user utterance with EnergyVad.
+        let cfg = VadConfig {
+            frame_ms: 20,
+            start_frames: 2,
+            hangover_ms: 40,
+            pre_roll_ms: 40,
+            min_utterance_ms: 40,
+            ..VadConfig::default()
+        };
+        let n = cfg.frame_samples();
+        let mut vad = EnergyVad::new(cfg);
+        let speech_frame: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (std::f32::consts::TAU * 220.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        let silence = vec![0.0f32; n];
+        let mut utterance = None;
+        for frame in [
+            &silence,
+            &speech_frame,
+            &speech_frame,
+            &speech_frame,
+            &silence,
+            &silence,
+        ] {
+            if let VadEvent::SpeechEnd(samples) = vad.process_frame(frame, 0.0) {
+                utterance = Some(samples);
+            }
+        }
+        let utterance = utterance.expect("VAD must emit SpeechEnd for synthetic utterance");
+        assert!(utterance.len() >= 4 * n);
+
+        // 2. Transcribe via daemon STT path (--test-synth mode).
+        let daemon = daemon();
+        let (transcript, lang, duration_ms) = daemon
+            .transcribe_pcm(16_000, &utterance, None)
+            .await
+            .unwrap();
+        assert!(transcript.contains("test transcript"), "{transcript}");
+        assert_eq!(lang.as_deref(), Some("en"));
+        assert!(duration_ms >= 80);
+
+        // 3. Speak agent reply, then barge-in with Interrupt.
+        let speak_resp = daemon
+            .handle_request(DaemonRequest::Speak {
+                text: "Here is a longer reply so we can interrupt it cleanly mid-utterance.".into(),
+                model_id: Some("kokoro-82m-int8".into()),
+                voice: Some("af_heart".into()),
+                speed: Some(1.0),
+                app_id: Some("voice-loop-test".into()),
+                coalesce: false,
+                start_chunk: None,
+            })
+            .await;
+        assert!(
+            matches!(speak_resp, DaemonResponse::Ok { .. }),
+            "speak failed: {speak_resp:?}"
+        );
+
+        let interrupt_resp = daemon.handle_request(DaemonRequest::Interrupt).await;
+        assert!(matches!(interrupt_resp, DaemonResponse::Ok { .. }));
+        let st = status_of(&daemon).await;
+        assert_eq!(st.voice_state, VoiceSessionState::Listening);
+        assert_eq!(st.playback_state, "idle");
+        assert_eq!(st.total_chunks, 0);
+        assert!((daemon.audio.gain() - 1.0).abs() < 1e-4);
+    }
 }
