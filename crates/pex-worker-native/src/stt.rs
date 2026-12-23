@@ -485,6 +485,99 @@ fn is_stuck_repeating(tokens: &[i64]) -> bool {
     false
 }
 
+/// Native ONNX Parakeet TDT STT engine (built-in punctuation & capitalization).
+#[cfg(feature = "parakeet")]
+pub struct ParakeetStt {
+    model: parakeet_rs::ParakeetTDT,
+    pub backend_label: String,
+}
+
+#[cfg(feature = "parakeet")]
+impl std::fmt::Debug for ParakeetStt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParakeetStt")
+            .field("backend_label", &self.backend_label)
+            .finish()
+    }
+}
+
+#[cfg(feature = "parakeet")]
+fn parakeet_cpu_config(environment: &Environment, threads: usize) -> parakeet_rs::ExecutionConfig {
+    let mut cfg = parakeet_rs::ExecutionConfig::new()
+        .with_execution_provider(parakeet_rs::ExecutionProvider::Cpu)
+        .with_intra_threads(threads.max(1))
+        .with_inter_threads(1);
+    cfg.environment = Some(environment.clone());
+    cfg
+}
+
+#[cfg(feature = "parakeet")]
+impl ParakeetStt {
+    pub fn load(environment: &Environment, dir: &Path, threads: usize) -> Result<Self, String> {
+        let cfg = parakeet_cpu_config(environment, threads);
+        let model = parakeet_rs::ParakeetTDT::from_pretrained(dir, Some(cfg))
+            .map_err(|e| format!("Failed to load Parakeet TDT from {}: {e}", dir.display()))?;
+        Ok(Self {
+            model,
+            backend_label: "onnx-cpu (parakeet-tdt)".to_string(),
+        })
+    }
+
+    pub fn transcribe(&mut self, samples: &[f32]) -> Result<String, String> {
+        use parakeet_rs::Transcriber as _;
+        let clean: Vec<f32> = samples
+            .iter()
+            .map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
+            .collect();
+        let res = self
+            .model
+            .transcribe_samples(clean, 16_000, 1, None)
+            .map_err(|e| format!("Parakeet transcription failed: {e}"))?;
+        Ok(res.text.trim().to_string())
+    }
+}
+
+/// Native ONNX Cohere Transcribe STT engine (14 languages, punctuated).
+#[cfg(feature = "parakeet")]
+pub struct CohereStt {
+    model: parakeet_rs::CohereASR,
+    pub backend_label: String,
+}
+
+#[cfg(feature = "parakeet")]
+impl std::fmt::Debug for CohereStt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CohereStt")
+            .field("backend_label", &self.backend_label)
+            .finish()
+    }
+}
+
+#[cfg(feature = "parakeet")]
+impl CohereStt {
+    pub fn load(environment: &Environment, dir: &Path, threads: usize) -> Result<Self, String> {
+        let cfg = parakeet_cpu_config(environment, threads);
+        let model = parakeet_rs::CohereASR::from_pretrained(dir, Some(cfg))
+            .map_err(|e| format!("Failed to load Cohere Transcribe from {}: {e}", dir.display()))?;
+        Ok(Self {
+            model,
+            backend_label: "onnx-cpu (cohere-transcribe)".to_string(),
+        })
+    }
+
+    pub fn transcribe(&mut self, samples: &[f32], language: Option<&str>) -> Result<String, String> {
+        let clean: Vec<f32> = samples
+            .iter()
+            .map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
+            .collect();
+        let res = self
+            .model
+            .transcribe(&clean, language, parakeet_rs::TranscriptMode::Clean, None)
+            .map_err(|e| format!("Cohere transcription failed: {e}"))?;
+        Ok(res.text.trim().to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1003,14 +1003,20 @@ impl PexDaemon {
                 "no local STT model is installed — run `pex models pull moonshine-tiny-onnx` (fast EN, ~32 MB), `moonshine-base-onnx` (balanced EN, ~251 MB), `parakeet-tdt-0.6b-v3-int8` (EU+punct), or `dolphin-base` (40+ langs incl. hi/ar)".into(),
             ));
         }
+        let is_supported_stt = |e: EngineKind| {
+            matches!(
+                e,
+                EngineKind::MoonshineOnnx | EngineKind::ParakeetOnnx | EngineKind::CohereOnnx
+            )
+        };
         let model = stt_models
             .iter()
-            .find(|m| m.engine == EngineKind::MoonshineOnnx)
+            .find(|m| is_supported_stt(m.engine))
             .unwrap_or(&stt_models[0]);
-        if model.engine != EngineKind::MoonshineOnnx {
+        if !is_supported_stt(model.engine) {
             self.set_voice_state(VoiceSessionState::Idle, None).await;
             return Err(PexError::Worker(format!(
-                "local STT model '{}' ({}) is installed, but Wave 1A executes Moonshine ONNX natively; install `moonshine-tiny-onnx` or wait for Waves 1B/1C",
+                "local STT model '{}' ({}) is installed, but native execution currently supports Moonshine, Parakeet TDT, and Cohere Transcribe; Wave 1C adds SenseVoice/Dolphin/Paraformer/Whisper",
                 model.id, model.engine
             )));
         }

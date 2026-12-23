@@ -37,6 +37,10 @@ enum Backend {
     Onnx(Box<OnnxBackend>),
     #[cfg(feature = "onnx")]
     Moonshine(Box<MoonshineBackend>),
+    #[cfg(feature = "parakeet")]
+    Parakeet(Box<ParakeetBackend>),
+    #[cfg(feature = "parakeet")]
+    Cohere(Box<CohereBackend>),
     #[cfg(feature = "onnx")]
     SileroVad(Box<SileroVadBackend>),
 }
@@ -46,6 +50,20 @@ enum Backend {
 struct MoonshineBackend {
     _environment: ort::environment::Environment,
     stt: stt::MoonshineStt,
+}
+
+#[cfg(feature = "parakeet")]
+#[derive(Debug)]
+struct ParakeetBackend {
+    _environment: ort::environment::Environment,
+    stt: stt::ParakeetStt,
+}
+
+#[cfg(feature = "parakeet")]
+#[derive(Debug)]
+struct CohereBackend {
+    _environment: ort::environment::Environment,
+    stt: stt::CohereStt,
 }
 
 #[cfg(feature = "onnx")]
@@ -169,6 +187,38 @@ fn load_model(
                     })),
                 });
             }
+            #[cfg(feature = "parakeet")]
+            Engine::ParakeetOnnx => {
+                let environment = ort::init()
+                    .build()
+                    .map_err(|e| format!("Cannot create ONNX environment: {e}"))?;
+                let stt = stt::ParakeetStt::load(&environment, dir, threads)?;
+                return Ok(LoadedModel {
+                    id: model_id,
+                    engine,
+                    sample_rate: 16_000,
+                    backend: Backend::Parakeet(Box::new(ParakeetBackend {
+                        _environment: environment,
+                        stt,
+                    })),
+                });
+            }
+            #[cfg(feature = "parakeet")]
+            Engine::CohereOnnx => {
+                let environment = ort::init()
+                    .build()
+                    .map_err(|e| format!("Cannot create ONNX environment: {e}"))?;
+                let stt = stt::CohereStt::load(&environment, dir, threads)?;
+                return Ok(LoadedModel {
+                    id: model_id,
+                    engine,
+                    sample_rate: 16_000,
+                    backend: Backend::Cohere(Box::new(CohereBackend {
+                        _environment: environment,
+                        stt,
+                    })),
+                });
+            }
             Engine::SileroVad => {
                 let model_path = ["silero_vad.onnx", "model.onnx"]
                     .into_iter()
@@ -194,15 +244,19 @@ fn load_model(
                     })),
                 });
             }
-            Engine::ParakeetOnnx
-            | Engine::SenseVoiceOnnx
+            #[cfg(not(feature = "parakeet"))]
+            Engine::ParakeetOnnx | Engine::CohereOnnx => {
+                return Err(format!(
+                    "STT model '{model_id}' requires rebuilding pex-worker-native with `--features parakeet`"
+                ));
+            }
+            Engine::SenseVoiceOnnx
             | Engine::ParaformerOnnx
             | Engine::DolphinOnnx
             | Engine::OmnilingualOnnx
-            | Engine::CohereOnnx
             | Engine::WhisperOnnx => {
                 return Err(format!(
-                    "STT model '{model_id}' ({engine:?}) is cataloged, but its native decoder frontend is planned for Wave 1B/1C; use `moonshine-tiny-onnx` or `moonshine-base-onnx` today"
+                    "STT model '{model_id}' ({engine:?}) is cataloged, but its native decoder frontend is planned for Wave 1C; use `moonshine-*`, `parakeet-tdt-*`, or `cohere-transcribe-q4f16` today"
                 ));
             }
             Engine::Kokoro | Engine::Piper => {}
@@ -791,6 +845,10 @@ where
                             Backend::Onnx(backend) => backend.backend_label.clone(),
                             #[cfg(feature = "onnx")]
                             Backend::Moonshine(backend) => backend.stt.backend_label.clone(),
+                            #[cfg(feature = "parakeet")]
+                            Backend::Parakeet(backend) => backend.stt.backend_label.clone(),
+                            #[cfg(feature = "parakeet")]
+                            Backend::Cohere(backend) => backend.stt.backend_label.clone(),
                             #[cfg(feature = "onnx")]
                             Backend::SileroVad(backend) => backend.vad.backend_label.clone(),
                         },
@@ -834,6 +892,14 @@ where
                 .map_err(|e| io::Error::other(format!("synthesize task failed: {e}")))?,
                 #[cfg(feature = "onnx")]
                 Backend::Moonshine(_) | Backend::SileroVad(_) => {
+                    let err = format!(
+                        "Model '{}' is not a TTS model and cannot synthesize audio",
+                        model.id
+                    );
+                    (model, Err(err))
+                }
+                #[cfg(feature = "parakeet")]
+                Backend::Parakeet(_) | Backend::Cohere(_) => {
                     let err = format!(
                         "Model '{}' is not a TTS model and cannot synthesize audio",
                         model.id
@@ -974,6 +1040,43 @@ where
                             Ok(text) => WorkerResponse::Transcript {
                                 text,
                                 language: language.or_else(|| Some("en".into())),
+                                duration_ms,
+                            },
+                            Err(message) => WorkerResponse::Error { message },
+                        };
+                        (model, resp)
+                    }
+                }
+                #[cfg(feature = "parakeet")]
+                (Backend::Parakeet(_), Engine::ParakeetOnnx)
+                | (Backend::Cohere(_), Engine::CohereOnnx) => {
+                    if sample_rate != 16_000 {
+                        let resp = WorkerResponse::Error {
+                            message: format!(
+                                "STT requires 16000 Hz mono PCM, got {sample_rate} Hz"
+                            ),
+                        };
+                        (model, resp)
+                    } else {
+                        let duration_ms =
+                            (samples.len() as u64).saturating_mul(1000) / u64::from(sample_rate);
+                        let lang_clone = language.clone();
+                        let (model, result) = tokio::task::spawn_blocking(move || {
+                            let res = match &mut model.backend {
+                                Backend::Parakeet(backend) => backend.stt.transcribe(&samples),
+                                Backend::Cohere(backend) => {
+                                    backend.stt.transcribe(&samples, lang_clone.as_deref())
+                                }
+                                _ => Err("STT backend unexpectedly missing".into()),
+                            };
+                            (model, res)
+                        })
+                        .await
+                        .map_err(|e| io::Error::other(format!("transcribe task failed: {e}")))?;
+                        let resp = match result {
+                            Ok(text) => WorkerResponse::Transcript {
+                                text,
+                                language,
                                 duration_ms,
                             },
                             Err(message) => WorkerResponse::Error { message },
