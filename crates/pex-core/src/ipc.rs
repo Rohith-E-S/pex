@@ -207,6 +207,16 @@ pub enum WorkerRequest {
         #[serde(default)]
         reference_text: Option<String>,
     },
+    /// Followed immediately by a raw little-endian f32 PCM frame of
+    /// `pcm_f32_le_bytes` bytes (expected mono @ `sample_rate`).
+    Transcribe {
+        sample_rate: u32,
+        pcm_f32_le_bytes: usize,
+        #[serde(default)]
+        language: Option<String>,
+    },
+    Cancel,
+    UnloadModel,
     Shutdown,
 }
 
@@ -222,6 +232,14 @@ pub enum WorkerResponse {
         sample_rate: u32,
         pcm_f32_le_bytes: usize,
     },
+    Transcript {
+        text: String,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    Unloaded,
     Error {
         message: String,
     },

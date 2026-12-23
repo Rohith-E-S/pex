@@ -17,6 +17,9 @@ pub enum EngineKind {
     F5Tts,
     Chatterbox,
     Qwen3Tts,
+    SileroVad,
+    WhisperOnnx,
+    MoonshineOnnx,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -39,6 +42,8 @@ pub struct ModelArtifact {
 pub struct ModelSpec {
     pub id: String,
     pub display_name: String,
+    #[serde(default)]
+    pub kind: ModelKind,
     pub engine: EngineKind,
     pub runtime: RuntimeKind,
     pub min_tier: HardwareTier,
@@ -84,7 +89,11 @@ impl EngineKind {
             Self::F5Tts => Some("f5-tts"),
             Self::Chatterbox => Some("chatterbox"),
             Self::Qwen3Tts => Some("qwen3"),
-            Self::Kokoro | Self::Piper => None,
+            Self::Kokoro
+            | Self::Piper
+            | Self::SileroVad
+            | Self::WhisperOnnx
+            | Self::MoonshineOnnx => None,
         }
     }
 }
@@ -97,6 +106,9 @@ impl std::fmt::Display for EngineKind {
             Self::F5Tts => "F5-TTS",
             Self::Chatterbox => "Chatterbox",
             Self::Qwen3Tts => "Qwen3-TTS",
+            Self::SileroVad => "Silero VAD",
+            Self::WhisperOnnx => "Whisper ONNX",
+            Self::MoonshineOnnx => "Moonshine ONNX",
         })
     }
 }
@@ -166,6 +178,7 @@ pub fn curated_catalog() -> Vec<ModelSpec> {
         ModelSpec {
             id: "kokoro-82m-int8".to_string(),
             display_name: "Kokoro 82M (INT8 ONNX)".to_string(),
+            kind: ModelKind::Tts,
             engine: EngineKind::Kokoro,
             runtime: RuntimeKind::NativeOnnx,
             min_tier: HardwareTier::Tier0Cpu,
@@ -182,6 +195,7 @@ pub fn curated_catalog() -> Vec<ModelSpec> {
         ModelSpec {
             id: "kokoro-82m-fp16".to_string(),
             display_name: "Kokoro 82M (FP16 ONNX)".to_string(),
+            kind: ModelKind::Tts,
             engine: EngineKind::Kokoro,
             runtime: RuntimeKind::NativeOnnx,
             min_tier: HardwareTier::Tier1EntryGpu,
@@ -198,6 +212,7 @@ pub fn curated_catalog() -> Vec<ModelSpec> {
         ModelSpec {
             id: "kokoro-82m-fp32".to_string(),
             display_name: "Kokoro 82M (FP32 Studio Quality)".to_string(),
+            kind: ModelKind::Tts,
             engine: EngineKind::Kokoro,
             runtime: RuntimeKind::NativeOnnx,
             min_tier: HardwareTier::Tier0Cpu,
@@ -214,6 +229,7 @@ pub fn curated_catalog() -> Vec<ModelSpec> {
         ModelSpec {
             id: "piper-en-us-lessac".to_string(),
             display_name: "Piper Lessac Medium (ONNX)".to_string(),
+            kind: ModelKind::Tts,
             engine: EngineKind::Piper,
             runtime: RuntimeKind::NativeOnnx,
             min_tier: HardwareTier::Tier0Cpu,
@@ -242,6 +258,7 @@ pub fn curated_catalog() -> Vec<ModelSpec> {
         ModelSpec {
             id: "f5-tts-fp16".to_string(),
             display_name: "F5-TTS Flow Matching (Zero-Shot Cloning)".to_string(),
+            kind: ModelKind::Tts,
             engine: EngineKind::F5Tts,
             runtime: RuntimeKind::PythonUvWorker,
             min_tier: HardwareTier::Tier2MidGpu,
@@ -255,6 +272,7 @@ pub fn curated_catalog() -> Vec<ModelSpec> {
         ModelSpec {
             id: "chatterbox-turbo".to_string(),
             display_name: "Chatterbox Turbo (Expressive Cloning)".to_string(),
+            kind: ModelKind::Tts,
             engine: EngineKind::Chatterbox,
             runtime: RuntimeKind::PythonUvWorker,
             min_tier: HardwareTier::Tier2MidGpu,
@@ -268,6 +286,7 @@ pub fn curated_catalog() -> Vec<ModelSpec> {
         ModelSpec {
             id: "qwen3-tts-0.6b".to_string(),
             display_name: "Qwen3-TTS 0.6B (Streaming Multilingual)".to_string(),
+            kind: ModelKind::Tts,
             engine: EngineKind::Qwen3Tts,
             runtime: RuntimeKind::PythonUvWorker,
             min_tier: HardwareTier::Tier2MidGpu,
@@ -278,11 +297,127 @@ pub fn curated_catalog() -> Vec<ModelSpec> {
             voices: vec!["default".into()],
             artifacts: vec![],
         },
+        // --- Local ONNX STT & VAD (zero Python required) ---
+        ModelSpec {
+            id: "silero-vad-v5".to_string(),
+            display_name: "Silero VAD v5 (ONNX)".to_string(),
+            kind: ModelKind::Vad,
+            engine: EngineKind::SileroVad,
+            runtime: RuntimeKind::NativeOnnx,
+            min_tier: HardwareTier::Tier0Cpu,
+            estimated_ram_mb: 20,
+            estimated_vram_mb: None,
+            sample_rate: 16000,
+            supports_native_speed: false,
+            voices: vec![],
+            artifacts: vec![ModelArtifact {
+                filename: "silero_vad.onnx".into(),
+                url: "https://huggingface.co/onnx-community/silero-vad/resolve/main/onnx/model.onnx".into(),
+                sha256: None,
+            }],
+        },
+        ModelSpec {
+            id: "moonshine-tiny-onnx".to_string(),
+            display_name: "Moonshine Tiny (ONNX STT, English)".to_string(),
+            kind: ModelKind::Stt,
+            engine: EngineKind::MoonshineOnnx,
+            runtime: RuntimeKind::NativeOnnx,
+            min_tier: HardwareTier::Tier0Cpu,
+            estimated_ram_mb: 160,
+            estimated_vram_mb: None,
+            sample_rate: 16000,
+            supports_native_speed: false,
+            voices: vec![],
+            artifacts: vec![
+                ModelArtifact {
+                    filename: "encoder_model_quantized.onnx".into(),
+                    url: "https://huggingface.co/onnx-community/moonshine-tiny-ONNX/resolve/main/onnx/encoder_model_quantized.onnx".into(),
+                    sha256: None,
+                },
+                ModelArtifact {
+                    filename: "decoder_model_merged_quantized.onnx".into(),
+                    url: "https://huggingface.co/onnx-community/moonshine-tiny-ONNX/resolve/main/onnx/decoder_model_merged_quantized.onnx".into(),
+                    sha256: None,
+                },
+                ModelArtifact {
+                    filename: "tokenizer.json".into(),
+                    url: "https://huggingface.co/onnx-community/moonshine-tiny-ONNX/resolve/main/tokenizer.json".into(),
+                    sha256: None,
+                },
+            ],
+        },
+        ModelSpec {
+            id: "whisper-tiny-en-onnx".to_string(),
+            display_name: "Whisper Tiny.en (ONNX STT)".to_string(),
+            kind: ModelKind::Stt,
+            engine: EngineKind::WhisperOnnx,
+            runtime: RuntimeKind::NativeOnnx,
+            min_tier: HardwareTier::Tier0Cpu,
+            estimated_ram_mb: 190,
+            estimated_vram_mb: None,
+            sample_rate: 16000,
+            supports_native_speed: false,
+            voices: vec![],
+            artifacts: vec![
+                ModelArtifact {
+                    filename: "encoder_model_quantized.onnx".into(),
+                    url: "https://huggingface.co/onnx-community/whisper-tiny.en/resolve/main/onnx/encoder_model_quantized.onnx".into(),
+                    sha256: None,
+                },
+                ModelArtifact {
+                    filename: "decoder_model_merged_quantized.onnx".into(),
+                    url: "https://huggingface.co/onnx-community/whisper-tiny.en/resolve/main/onnx/decoder_model_merged_quantized.onnx".into(),
+                    sha256: None,
+                },
+                ModelArtifact {
+                    filename: "tokenizer.json".into(),
+                    url: "https://huggingface.co/onnx-community/whisper-tiny.en/resolve/main/tokenizer.json".into(),
+                    sha256: None,
+                },
+            ],
+        },
+        ModelSpec {
+            id: "whisper-base-en-onnx".to_string(),
+            display_name: "Whisper Base.en (ONNX STT)".to_string(),
+            kind: ModelKind::Stt,
+            engine: EngineKind::WhisperOnnx,
+            runtime: RuntimeKind::NativeOnnx,
+            min_tier: HardwareTier::Tier0Cpu,
+            estimated_ram_mb: 310,
+            estimated_vram_mb: None,
+            sample_rate: 16000,
+            supports_native_speed: false,
+            voices: vec![],
+            artifacts: vec![
+                ModelArtifact {
+                    filename: "encoder_model_quantized.onnx".into(),
+                    url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/encoder_model_quantized.onnx".into(),
+                    sha256: None,
+                },
+                ModelArtifact {
+                    filename: "decoder_model_merged_quantized.onnx".into(),
+                    url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/decoder_model_merged_quantized.onnx".into(),
+                    sha256: None,
+                },
+                ModelArtifact {
+                    filename: "tokenizer.json".into(),
+                    url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/tokenizer.json".into(),
+                    sha256: None,
+                },
+            ],
+        },
     ]
 }
 
 pub fn find_model(id: &str) -> Option<ModelSpec> {
     curated_catalog().into_iter().find(|m| m.id == id)
+}
+
+pub fn models_of_kind(kind: ModelKind) -> Vec<ModelSpec> {
+    curated_catalog()
+        .into_iter()
+        .filter(|m| m.kind == kind)
+        .collect()
 }
 
 /// Every model from the curated catalog whose files are complete on disk.
@@ -293,9 +428,17 @@ pub fn installed_models(models_root: &Path) -> Vec<ModelSpec> {
         .collect()
 }
 
-/// Pick a sensible default model when the configured one is missing.
-pub fn fallback_default_model(models_root: &Path, excluding: &str) -> Option<ModelSpec> {
+/// Installed models matching `kind` (`Tts`, `Stt`, or `Vad`).
+pub fn installed_models_of_kind(models_root: &Path, kind: ModelKind) -> Vec<ModelSpec> {
     installed_models(models_root)
+        .into_iter()
+        .filter(|m| m.kind == kind)
+        .collect()
+}
+
+/// Pick a sensible default TTS model when the configured one is missing.
+pub fn fallback_default_model(models_root: &Path, excluding: &str) -> Option<ModelSpec> {
+    installed_models_of_kind(models_root, ModelKind::Tts)
         .into_iter()
         .find(|model| model.id != excluding)
 }

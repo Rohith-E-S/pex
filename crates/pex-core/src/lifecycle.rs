@@ -585,6 +585,193 @@ pub fn trim_linux_heap() {
 #[cfg(not(target_os = "linux"))]
 pub fn trim_linux_heap() {}
 
+/// Role of a model slot inside [`VoiceModelManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceSlot {
+    Tts,
+    Stt,
+    Vad,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceLifecycleSnapshot {
+    pub tts: LifecycleSnapshot,
+    pub stt: LifecycleSnapshot,
+    pub vad: LifecycleSnapshot,
+    pub reserved_ram_mb: u64,
+    pub ram_budget_mb: u64,
+}
+
+/// Holds active [`SessionPin`]s across TTS, STT, and VAD slots for the duration
+/// of a conversational voice session so none of them are idle-offloaded mid-turn.
+pub struct VoiceSessionPins<B: ModelBackendLifecycle> {
+    pub tts: Option<SessionPin<B>>,
+    pub stt: Option<SessionPin<B>>,
+    pub vad: Option<SessionPin<B>>,
+}
+
+/// Coordinates independent TTS, STT, and VAD [`ModelLifecycleManager`] slots
+/// under a single RAM budget so voice mode can keep TTS + STT + VAD warm
+/// concurrently without exceeding system memory.
+pub struct VoiceModelManager<B: ModelBackendLifecycle> {
+    pub tts: Arc<ModelLifecycleManager<B>>,
+    pub stt: Arc<ModelLifecycleManager<B>>,
+    pub vad: Arc<ModelLifecycleManager<B>>,
+    ram_budget_mb: AtomicU64,
+    slot_ram_mb: Mutex<[u64; 3]>,
+}
+
+impl<B: ModelBackendLifecycle> VoiceModelManager<B> {
+    pub fn new(
+        tts_backend: Arc<B>,
+        stt_backend: Arc<B>,
+        vad_backend: Arc<B>,
+        idle_timeout: Duration,
+        ram_budget_mb: u64,
+    ) -> Self {
+        Self {
+            tts: ModelLifecycleManager::new(tts_backend, idle_timeout),
+            stt: ModelLifecycleManager::new(stt_backend, idle_timeout),
+            vad: ModelLifecycleManager::new(vad_backend, idle_timeout),
+            ram_budget_mb: AtomicU64::new(ram_budget_mb),
+            slot_ram_mb: Mutex::new([0; 3]),
+        }
+    }
+
+    fn slot_index(slot: VoiceSlot) -> usize {
+        match slot {
+            VoiceSlot::Tts => 0,
+            VoiceSlot::Stt => 1,
+            VoiceSlot::Vad => 2,
+        }
+    }
+
+    pub fn slot_manager(&self, slot: VoiceSlot) -> &Arc<ModelLifecycleManager<B>> {
+        match slot {
+            VoiceSlot::Tts => &self.tts,
+            VoiceSlot::Stt => &self.stt,
+            VoiceSlot::Vad => &self.vad,
+        }
+    }
+
+    pub fn set_ram_budget_mb(&self, budget_mb: u64) {
+        self.ram_budget_mb.store(budget_mb, Ordering::Relaxed);
+    }
+
+    pub fn ram_budget_mb(&self) -> u64 {
+        self.ram_budget_mb.load(Ordering::Relaxed)
+    }
+
+    pub fn reserved_ram_mb(&self) -> u64 {
+        let g = self
+            .slot_ram_mb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.iter().copied().fold(0u64, u64::saturating_add)
+    }
+
+    fn reserved_ram_mb_excluding(&self, slot: VoiceSlot) -> u64 {
+        let g = self
+            .slot_ram_mb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = Self::slot_index(slot);
+        g.iter()
+            .enumerate()
+            .filter(|(i, _)| *i != idx)
+            .map(|(_, &v)| v)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Check whether reserving `estimated_ram_mb` for `slot` fits in the shared budget.
+    pub fn fits_budget(&self, slot: VoiceSlot, estimated_ram_mb: u64) -> bool {
+        self.reserved_ram_mb_excluding(slot)
+            .saturating_add(estimated_ram_mb)
+            <= self.ram_budget_mb()
+    }
+
+    /// Acquire a lease on `slot`, checking the shared RAM budget first.
+    pub async fn acquire_slot(
+        &self,
+        slot: VoiceSlot,
+        model_id: &str,
+        estimated_ram_mb: u64,
+    ) -> Result<SynthesisLease<B>> {
+        let prev_mb = {
+            let mut g = self
+                .slot_ram_mb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let idx = Self::slot_index(slot);
+            let others_mb = g
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != idx)
+                .map(|(_, &v)| v)
+                .fold(0u64, u64::saturating_add);
+            let needed_mb = others_mb.saturating_add(estimated_ram_mb);
+            let available_mb = self.ram_budget_mb();
+            if needed_mb > available_mb {
+                return Err(crate::PexError::InsufficientMemory {
+                    needed_mb,
+                    available_mb,
+                });
+            }
+            let prev = g[idx];
+            g[idx] = estimated_ram_mb;
+            prev
+        };
+        match self.slot_manager(slot).acquire_lease(model_id).await {
+            Ok(lease) => Ok(lease),
+            Err(err) => {
+                let mut g = self
+                    .slot_ram_mb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g[Self::slot_index(slot)] = prev_mb;
+                Err(err)
+            }
+        }
+    }
+
+    pub fn pin_voice_session(&self) -> VoiceSessionPins<B> {
+        VoiceSessionPins {
+            tts: self.tts.pin_loaded(),
+            stt: self.stt.pin_loaded(),
+            vad: self.vad.pin_loaded(),
+        }
+    }
+
+    pub async fn unload_slot(&self, slot: VoiceSlot) -> Result<()> {
+        let res = self.slot_manager(slot).unload_now().await;
+        if res.is_ok() {
+            let mut g = self
+                .slot_ram_mb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g[Self::slot_index(slot)] = 0;
+        }
+        res
+    }
+
+    pub async fn snapshot(&self) -> VoiceLifecycleSnapshot {
+        VoiceLifecycleSnapshot {
+            tts: self.tts.snapshot().await,
+            stt: self.stt.snapshot().await,
+            vad: self.vad.snapshot().await,
+            reserved_ram_mb: self.reserved_ram_mb(),
+            ram_budget_mb: self.ram_budget_mb(),
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.tts.shutdown();
+        self.stt.shutdown();
+        self.vad.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,5 +1039,55 @@ mod tests {
             backend.active_model.lock().unwrap().as_deref(),
             Some("model-b")
         );
+    }
+
+    #[tokio::test]
+    async fn voice_model_manager_enforces_budget_and_pins_slots() {
+        let tts = Arc::new(FakeBackend {
+            loads: AtomicUsize::new(0),
+            unloads: AtomicUsize::new(0),
+        });
+        let stt = Arc::new(FakeBackend {
+            loads: AtomicUsize::new(0),
+            unloads: AtomicUsize::new(0),
+        });
+        let vad = Arc::new(FakeBackend {
+            loads: AtomicUsize::new(0),
+            unloads: AtomicUsize::new(0),
+        });
+        let vm = VoiceModelManager::new(tts, stt, vad, Duration::from_secs(60), 600);
+        let tts_lease = vm
+            .acquire_slot(VoiceSlot::Tts, "kokoro-82m-int8", 380)
+            .await
+            .unwrap();
+        let stt_lease = vm
+            .acquire_slot(VoiceSlot::Stt, "moonshine-tiny-onnx", 160)
+            .await
+            .unwrap();
+        let vad_lease = vm
+            .acquire_slot(VoiceSlot::Vad, "silero-vad-v5", 20)
+            .await
+            .unwrap();
+        assert_eq!(vm.reserved_ram_mb(), 560);
+        drop((tts_lease, stt_lease, vad_lease));
+
+        // Exceeding 600 MB budget fails without clobbering existing slots.
+        let err = vm
+            .acquire_slot(VoiceSlot::Stt, "whisper-base-en-onnx", 310)
+            .await;
+        assert!(matches!(
+            err,
+            Err(crate::PexError::InsufficientMemory { .. })
+        ));
+
+        let pins = vm.pin_voice_session();
+        assert!(pins.tts.is_some());
+        assert!(pins.stt.is_some());
+        assert!(pins.vad.is_some());
+        drop(pins);
+
+        vm.unload_slot(VoiceSlot::Stt).await.unwrap();
+        assert_eq!(vm.reserved_ram_mb(), 400);
+        vm.shutdown();
     }
 }
