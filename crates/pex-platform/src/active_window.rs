@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::{process::Command, time::timeout};
 
@@ -15,7 +16,9 @@ pub struct ActiveAppInfo {
 
 const TERMINAL_NAMES: &[&str] = &[
     "kitty",
+    "kitty-nightly",
     "alacritty",
+    "alacritty-direct",
     "foot",
     "ghostty",
     "wezterm",
@@ -27,21 +30,69 @@ const TERMINAL_NAMES: &[&str] = &[
     "contour",
     "xterm",
     "urxvt",
+    "rxvt",
+    "rxvt-unicode",
+    "tilix",
+    "terminator",
+    "rio",
+    "warp",
+    "warp-terminal",
+    "tabby",
+    "hyper",
+    "sakura",
+    "lxterminal",
+    "xfce4-terminal",
+    "mate-terminal",
+    "zutty",
+    "mlterm",
+    "blackbox",
+    "cosmic-term",
+    "waveterm",
     "st",
+    "st-256color",
 ];
+
+fn is_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+}
+
+fn should_use_xdotool(wayland: bool, has_display: bool) -> bool {
+    !wayland && has_display
+}
 
 pub fn is_terminal_app_id(app_id: &str) -> bool {
     let id = app_id.to_ascii_lowercase();
-    // Compositors report either bare names (`kitty`) or reverse-DNS ids
-    // (`net.kovidgoyal.kitty`, `org.gnome.Ptyxis`); match both shapes.
-    let last_component = id.rsplit('.').next().unwrap_or(&id);
-    TERMINAL_NAMES.contains(&id.as_str()) || TERMINAL_NAMES.contains(&last_component)
+    if TERMINAL_NAMES.contains(&id.as_str()) {
+        return true;
+    }
+    // Reverse-DNS ids (`net.kovidgoyal.kitty`, `org.gnome.Ptyxis`); avoid
+    // matching arbitrary apps ending in `.st` unless explicitly suckless.
+    if let Some((_, last_component)) = id.rsplit_once('.') {
+        if last_component == "st" {
+            return id == "org.suckless.st" || id == "suckless.st";
+        }
+        return TERMINAL_NAMES.contains(&last_component);
+    }
+    false
 }
 
 pub(crate) fn parse_hyprland(json: &str) -> Option<ActiveAppInfo> {
     let value: Value = serde_json::from_str(json).ok()?;
+    let class = value
+        .get("class")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            value
+                .get("initialClass")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })?;
     app_info(
-        value.get("class")?.as_str()?,
+        class,
         value
             .get("title")
             .and_then(Value::as_str)
@@ -92,7 +143,11 @@ fn app_info(app_id: &str, title: &str) -> Option<ActiveAppInfo> {
 
 async fn output(program: &str, args: &[&str]) -> Option<String> {
     let mut command = Command::new(program);
-    command.args(args).kill_on_drop(true);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     let result = timeout(DETECT_COMMAND_TIMEOUT, command.output())
         .await
         .ok()?
@@ -101,6 +156,13 @@ async fn output(program: &str, args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&result.stdout).trim().to_owned())
+}
+
+fn is_kde_session() -> bool {
+    std::env::var_os("KDE_FULL_SESSION").is_some()
+        || std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|d| d.to_ascii_lowercase().contains("kde"))
+            .unwrap_or(false)
 }
 
 /// Detect the currently focused application using the available desktop backend.
@@ -133,7 +195,20 @@ pub async fn detect_active_app() -> Option<ActiveAppInfo> {
             return Some(info);
         }
     }
-    if std::env::var_os("DISPLAY").is_some() {
+    if is_kde_session()
+        && let Some(id) = output("kdotool", &["getactivewindow"]).await
+        && let Some(class) = output("kdotool", &["getwindowclassname", &id]).await
+    {
+        let title = output("kdotool", &["getwindowname", &id])
+            .await
+            .unwrap_or_default();
+        if let Some(info) = app_info(&class, &title) {
+            return Some(info);
+        }
+    }
+    // Never fall back to xdotool on Wayland: XWayland reports the wrong focused
+    // window, which could bypass the terminal guard and send SIGINT via Ctrl+C.
+    if should_use_xdotool(is_wayland(), std::env::var_os("DISPLAY").is_some()) {
         let id = output("xdotool", &["getactivewindow"]).await?;
         let class = output("xdotool", &["getwindowclassname", &id]).await?;
         let title = output("xdotool", &["getwindowname", &id])
@@ -165,21 +240,39 @@ mod tests {
             "xterm",
             "urxvt",
             "st",
+            "org.suckless.st",
+            "xfce4-terminal",
+            "tilix",
+            "cosmic-term",
         ] {
             assert!(is_terminal_app_id(&id.to_uppercase()), "{id}");
         }
         assert!(!is_terminal_app_id("firefox"));
+        assert!(!is_terminal_app_id("com.example.st"));
         assert!(is_terminal_app_id("net.kovidgoyal.kitty"));
         assert!(is_terminal_app_id("org.gnome.Ptyxis"));
         assert!(is_terminal_app_id("org.wezfurlong.wezterm"));
     }
 
     #[test]
-    fn parses_hyprland_window_json() {
+    fn xdotool_fallback_is_disabled_on_wayland() {
+        assert!(!should_use_xdotool(true, true));
+        assert!(!should_use_xdotool(true, false));
+        assert!(!should_use_xdotool(false, false));
+        assert!(should_use_xdotool(false, true));
+    }
+
+    #[test]
+    fn parses_hyprland_window_json_with_initial_class_fallback() {
         let info = parse_hyprland(r#"{"class":"kitty","title":"shell"}"#).unwrap();
         assert_eq!(info.app_id, "kitty");
         assert_eq!(info.title, "shell");
         assert!(info.is_terminal);
+
+        let fallback =
+            parse_hyprland(r#"{"class":"","initialClass":"foot","title":"sh"}"#).unwrap();
+        assert_eq!(fallback.app_id, "foot");
+        assert!(fallback.is_terminal);
     }
 
     #[test]

@@ -1,16 +1,20 @@
 //! MPRIS2 player endpoint forwarding desktop media keys to the Pex daemon.
 
 use std::{
+    collections::HashMap,
     path::Path,
     time::{Duration, Instant},
 };
 
-use pex_core::{
-    config::PexConfig,
-    ipc::{DaemonRequest, DaemonResponse, read_json_frame, write_json_frame},
+use pex_core::ipc::{
+    DaemonPhase, DaemonRequest, DaemonResponse, DaemonStatus, read_json_frame, write_json_frame,
 };
 use tokio::{net::UnixStream, sync::Mutex, time::timeout};
-use zbus::{Connection, fdo};
+use zbus::{
+    Connection, fdo,
+    object_server::SignalEmitter,
+    zvariant::{OwnedObjectPath, Value},
+};
 
 /// Media-key calls must not hang on a stalled daemon for the D-Bus
 /// caller's full timeout.
@@ -18,21 +22,56 @@ const DAEMON_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Panels poll PlaybackStatus constantly; cache briefly instead of opening
 /// a fresh daemon connection for every property Get.
 const STATUS_CACHE_TTL: Duration = Duration::from_millis(500);
+const OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 
-/// Map a daemon `playback_state` string to an MPRIS `PlaybackStatus` value.
-fn map_playback_status(playback_state: &str) -> &'static str {
-    if playback_state.eq_ignore_ascii_case("playing") {
-        "Playing"
-    } else if playback_state.eq_ignore_ascii_case("paused") {
-        "Paused"
-    } else {
-        "Stopped"
+/// Map daemon phase + playback_state to an MPRIS `PlaybackStatus` value.
+fn map_playback_status(phase: &DaemonPhase, playback_state: &str) -> &'static str {
+    match phase {
+        DaemonPhase::Paused => "Paused",
+        DaemonPhase::Playing
+        | DaemonPhase::Synthesizing
+        | DaemonPhase::LoadingModel
+        | DaemonPhase::Capturing => "Playing",
+        DaemonPhase::Idle | DaemonPhase::Error(_) => {
+            if playback_state.eq_ignore_ascii_case("playing") {
+                "Playing"
+            } else if playback_state.eq_ignore_ascii_case("paused") {
+                "Paused"
+            } else {
+                "Stopped"
+            }
+        }
     }
+}
+
+fn build_metadata(title: &str) -> HashMap<String, Value<'static>> {
+    let mut map = HashMap::new();
+    if let Ok(path) = OwnedObjectPath::try_from("/org/mpris/MediaPlayer2/pex/current") {
+        map.insert("mpris:trackid".to_owned(), Value::from(path));
+    }
+    let clean = title.trim();
+    map.insert(
+        "xesam:title".to_owned(),
+        Value::from(if clean.is_empty() {
+            "Pex".to_owned()
+        } else {
+            clean.to_owned()
+        }),
+    );
+    map
+}
+
+#[derive(Clone)]
+struct CachedStatus {
+    at: Instant,
+    playback_status: &'static str,
+    title: String,
+    rate: f64,
 }
 
 struct Player {
     socket: std::path::PathBuf,
-    status_cache: Mutex<Option<(Instant, &'static str)>>,
+    status_cache: Mutex<Option<CachedStatus>>,
 }
 
 impl Player {
@@ -54,34 +93,80 @@ impl Player {
         }
     }
 
-    async fn forward(&self, request: DaemonRequest) -> fdo::Result<()> {
-        match self.call_daemon(request).await? {
+    async fn invalidate_and_notify(&self, emitter: &SignalEmitter<'_>) {
+        *self.status_cache.lock().await = None;
+        let _ = self.playback_status_changed(emitter).await;
+        let _ = self.metadata_changed(emitter).await;
+        let _ = self.rate_changed(emitter).await;
+    }
+
+    async fn forward(
+        &self,
+        request: DaemonRequest,
+        emitter: &SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        let result = match self.call_daemon(request).await? {
             Some(DaemonResponse::Ok { .. }) => Ok(()),
             Some(DaemonResponse::Error { message }) => Err(fdo::Error::Failed(message)),
             Some(_) => Err(fdo::Error::Failed("unexpected daemon response".into())),
             None => Err(fdo::Error::Failed(
                 "daemon closed the media-key request".into(),
             )),
+        };
+        self.invalidate_and_notify(emitter).await;
+        result
+    }
+
+    fn cache_from_status(status: &DaemonStatus) -> CachedStatus {
+        let rate = if status.speed.is_finite() && status.speed > 0.0 {
+            f64::from(status.speed)
+        } else {
+            1.0
+        };
+        CachedStatus {
+            at: Instant::now(),
+            playback_status: map_playback_status(&status.phase, &status.playback_state),
+            title: status.preview_text.clone().unwrap_or_default(),
+            rate,
         }
+    }
+
+    async fn fetch_cached_status(&self) -> CachedStatus {
+        if let Some(cached) = self.status_cache.lock().await.clone()
+            && cached.at.elapsed() < STATUS_CACHE_TTL
+        {
+            return cached;
+        }
+        // Any failure to reach or parse the daemon reports Stopped rather than erroring.
+        let fresh = match self.call_daemon(DaemonRequest::Status).await {
+            Ok(Some(DaemonResponse::Status(status))) => Self::cache_from_status(&status),
+            _ => CachedStatus {
+                at: Instant::now(),
+                playback_status: "Stopped",
+                title: String::new(),
+                rate: 1.0,
+            },
+        };
+        *self.status_cache.lock().await = Some(fresh.clone());
+        fresh
     }
 }
 
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
 impl Player {
-    async fn play(&self) -> fdo::Result<()> {
-        self.forward(DaemonRequest::Resume).await
+    async fn play(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) -> fdo::Result<()> {
+        self.forward(DaemonRequest::Resume, &emitter).await
     }
-    async fn pause(&self) -> fdo::Result<()> {
-        self.forward(DaemonRequest::Pause).await
+    async fn pause(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) -> fdo::Result<()> {
+        self.forward(DaemonRequest::Pause, &emitter).await
     }
-    async fn play_pause(&self) -> fdo::Result<()> {
-        // Two round trips (status, then pause/resume): another client could
-        // change state in between and invert the toggle. Acceptable for a
-        // media key, but noted here; a daemon-side atomic toggle would be
-        // preferable if a third seems likely on this path.
+    async fn play_pause(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
         let request = match self.call_daemon(DaemonRequest::Status).await? {
             Some(DaemonResponse::Status(status))
-                if status.playback_state.eq_ignore_ascii_case("playing") =>
+                if map_playback_status(&status.phase, &status.playback_state) == "Playing" =>
             {
                 DaemonRequest::Pause
             }
@@ -89,34 +174,43 @@ impl Player {
             Some(DaemonResponse::Error { message }) => return Err(fdo::Error::Failed(message)),
             _ => return Err(fdo::Error::Failed("invalid daemon status response".into())),
         };
-        self.forward(request).await
+        self.forward(request, &emitter).await
     }
-    async fn stop(&self) -> fdo::Result<()> {
-        self.forward(DaemonRequest::Stop).await
+    async fn stop(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) -> fdo::Result<()> {
+        self.forward(DaemonRequest::Stop, &emitter).await
     }
-    async fn next(&self) -> fdo::Result<()> {
-        self.forward(DaemonRequest::NextSentence).await
+    async fn next(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) -> fdo::Result<()> {
+        self.forward(DaemonRequest::NextSentence, &emitter).await
     }
-    async fn previous(&self) -> fdo::Result<()> {
-        self.forward(DaemonRequest::PrevSentence).await
+    async fn previous(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        self.forward(DaemonRequest::PrevSentence, &emitter).await
     }
 
     #[zbus(property)]
     async fn playback_status(&self) -> &'static str {
-        if let Some((at, cached)) = *self.status_cache.lock().await
-            && at.elapsed() < STATUS_CACHE_TTL
-        {
-            return cached;
-        }
-        // Any failure to reach or parse the daemon reports Stopped rather than erroring.
-        let mapped = match self.call_daemon(DaemonRequest::Status).await {
-            Ok(Some(DaemonResponse::Status(status))) => map_playback_status(&status.playback_state),
-            _ => "Stopped",
-        };
-        *self.status_cache.lock().await = Some((Instant::now(), mapped));
-        mapped
+        self.fetch_cached_status().await.playback_status
     }
 
+    #[zbus(property)]
+    async fn rate(&self) -> f64 {
+        self.fetch_cached_status().await.rate
+    }
+
+    #[zbus(property)]
+    fn can_control(&self) -> bool {
+        true
+    }
+    #[zbus(property)]
+    fn can_go_next(&self) -> bool {
+        true
+    }
+    #[zbus(property)]
+    fn can_go_previous(&self) -> bool {
+        true
+    }
     #[zbus(property)]
     fn can_play(&self) -> bool {
         true
@@ -130,8 +224,9 @@ impl Player {
         false
     }
     #[zbus(property)]
-    fn metadata(&self) -> std::collections::HashMap<String, zbus::zvariant::Value<'_>> {
-        std::collections::HashMap::new()
+    async fn metadata(&self) -> HashMap<String, Value<'static>> {
+        let cached = self.fetch_cached_status().await;
+        build_metadata(&cached.title)
     }
 }
 
@@ -172,12 +267,8 @@ impl MprisRoot {
     }
 }
 
-/// Own the standard Pex MPRIS name and serve it until the caller cancels this future.
-pub async fn serve_mpris() -> zbus::Result<()> {
-    serve_mpris_at(PexConfig::socket_path()).await
-}
-
-/// Variant that accepts an explicit daemon socket path, useful for embedding and tests.
+/// Serve the Pex MPRIS endpoint on the session bus for an explicit daemon socket.
+/// Falls back to an instance-scoped bus name if the default name is already owned.
 pub async fn serve_mpris_at(socket: impl AsRef<Path>) -> zbus::Result<()> {
     let connection = Connection::session().await?;
     // Register objects BEFORE requesting the bus name: once the name is
@@ -186,7 +277,7 @@ pub async fn serve_mpris_at(socket: impl AsRef<Path>) -> zbus::Result<()> {
     connection
         .object_server()
         .at(
-            "/org/mpris/MediaPlayer2",
+            OBJECT_PATH,
             Player {
                 socket: socket.as_ref().to_owned(),
                 status_cache: Mutex::new(None),
@@ -195,11 +286,16 @@ pub async fn serve_mpris_at(socket: impl AsRef<Path>) -> zbus::Result<()> {
         .await?;
     connection
         .object_server()
-        .at("/org/mpris/MediaPlayer2", MprisRoot)
+        .at(OBJECT_PATH, MprisRoot)
         .await?;
-    connection
+    if connection
         .request_name("org.mpris.MediaPlayer2.pex")
-        .await?;
+        .await
+        .is_err()
+    {
+        let fallback = format!("org.mpris.MediaPlayer2.pex.instance{}", std::process::id());
+        connection.request_name(fallback).await?;
+    }
     std::future::pending::<()>().await;
     Ok(())
 }
@@ -209,11 +305,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn playback_status_maps_daemon_states() {
-        assert_eq!(map_playback_status("playing"), "Playing");
-        assert_eq!(map_playback_status("Playing"), "Playing");
-        assert_eq!(map_playback_status("paused"), "Paused");
-        assert_eq!(map_playback_status("idle"), "Stopped");
-        assert_eq!(map_playback_status("anything-else"), "Stopped");
+    fn playback_status_maps_daemon_phase_and_state() {
+        assert_eq!(
+            map_playback_status(&DaemonPhase::Playing, "idle"),
+            "Playing"
+        );
+        assert_eq!(
+            map_playback_status(&DaemonPhase::Synthesizing, "idle"),
+            "Playing"
+        );
+        assert_eq!(map_playback_status(&DaemonPhase::Paused, "idle"), "Paused");
+        assert_eq!(
+            map_playback_status(&DaemonPhase::Idle, "playing"),
+            "Playing"
+        );
+        assert_eq!(map_playback_status(&DaemonPhase::Idle, "paused"), "Paused");
+        assert_eq!(map_playback_status(&DaemonPhase::Idle, "idle"), "Stopped");
+        assert_eq!(
+            map_playback_status(&DaemonPhase::Error("boom".into()), "idle"),
+            "Stopped"
+        );
+    }
+
+    #[test]
+    fn metadata_contains_trackid_and_title() {
+        let meta = build_metadata("Hello world");
+        assert!(meta.contains_key("mpris:trackid"));
+        assert_eq!(
+            meta.get("xesam:title"),
+            Some(&Value::from("Hello world".to_owned()))
+        );
+        let fallback = build_metadata("   ");
+        assert_eq!(
+            fallback.get("xesam:title"),
+            Some(&Value::from("Pex".to_owned()))
+        );
     }
 }
