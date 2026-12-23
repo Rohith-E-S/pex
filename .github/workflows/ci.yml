@@ -70,6 +70,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Check slim worker feature matrix
+        run: |
+          cargo clippy -p pex-worker-native --no-default-features --all-targets --locked -- -D warnings
+          cargo clippy -p pex-worker-native --no-default-features --features moonshine --all-targets --locked -- -D warnings
+
   # The workspace declares rust-version = 1.95; keep that promise tested,
   # not just documented.
   msrv:
