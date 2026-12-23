@@ -1222,6 +1222,10 @@ impl PexDaemon {
         use pex_audio::VoiceActivityDetector as _;
         let mut dead_input = pex_audio::DeadInputDetector::new(cfg.dead_input_timeout_ms);
         let mut barge_in = pex_audio::BargeInTracker::new(cfg.barge_in_confirm_ms);
+        let mut echo_guard = pex_audio::AdaptiveEchoGuard::new(
+            vad_cfg.energy_threshold,
+            vad_cfg.echo_ratio_threshold,
+        );
         let ref_buf = self.reference_buffer();
         let mut pending = Vec::<f32>::new();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -1260,6 +1264,8 @@ impl PexDaemon {
                         .await;
                 }
                 let playback_rms = ref_buf.recent_rms(frame_samples);
+                echo_guard.observe_ambient(rms, playback_rms);
+                vad.set_energy_threshold(echo_guard.effective_threshold(playback_rms));
                 let ev = vad.process_frame(&frame, playback_rms);
                 let is_speech = matches!(
                     ev,
@@ -1277,6 +1283,11 @@ impl PexDaemon {
                                 self.ducked.store(false, Ordering::SeqCst);
                                 self.audio.set_gain(1.0);
                                 we_ducked = false;
+                                if let Some(hint) = echo_guard.record_false_barge_in() {
+                                    let _ = self.events_tx.send(VoiceEvent::Error {
+                                        message: hint.to_string(),
+                                    });
+                                }
                             }
                         }
                         pex_audio::BargeInAction::Interrupt => {

@@ -86,6 +86,10 @@ pub struct PexConfig {
     pub keep_failed_recordings: bool,
     #[serde(default = "default_silence_timeout_ms")]
     pub silence_timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub show_transcript_captions: bool,
+    #[serde(default)]
+    pub streaming_partials: bool,
 }
 
 impl Default for PexConfig {
@@ -109,6 +113,8 @@ impl Default for PexConfig {
             dead_input_timeout_ms: default_dead_input_timeout_ms(),
             keep_failed_recordings: true,
             silence_timeout_ms: default_silence_timeout_ms(),
+            show_transcript_captions: true,
+            streaming_partials: false,
         }
     }
 }
@@ -358,6 +364,8 @@ fn reject_unknown_config_keys(value: &toml::Value) -> Result<()> {
         "dead_input_timeout_ms",
         "keep_failed_recordings",
         "silence_timeout_ms",
+        "show_transcript_captions",
+        "streaming_partials",
     ];
     const HYGIENE: &[&str] = &["strip_markdown", "collapse_urls", "code_block_mode"];
     let Some(table) = value.as_table() else {

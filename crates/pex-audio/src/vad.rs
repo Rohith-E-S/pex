@@ -111,6 +111,10 @@ impl EnergyVad {
         self.in_speech
     }
 
+    pub fn set_energy_threshold(&mut self, threshold: f32) {
+        self.config.energy_threshold = threshold.max(0.001);
+    }
+
     fn frame_is_speech(&self, frame: &[f32], playback_rms: f32) -> bool {
         if frame.is_empty() {
             return false;
@@ -331,6 +335,85 @@ impl BargeInTracker {
     }
 }
 
+/// Tracks ambient noise floor and speaker-echo false triggers during playback.
+///
+/// Raises the effective detection threshold smoothly when background noise or
+/// playback leakage increases, and nudges the user toward push-to-talk after
+/// repeated brief false barge-in triggers on open speakers.
+#[derive(Debug, Clone)]
+pub struct AdaptiveEchoGuard {
+    base_threshold: f32,
+    echo_ratio: f32,
+    noise_floor_rms: f32,
+    echo_false_triggers: u32,
+    max_false_triggers_before_hint: u32,
+    hint_emitted: bool,
+}
+
+impl AdaptiveEchoGuard {
+    pub fn new(base_threshold: f32, echo_ratio: f32) -> Self {
+        Self {
+            base_threshold: base_threshold.max(0.001),
+            echo_ratio: echo_ratio.max(1.0),
+            noise_floor_rms: 0.0,
+            echo_false_triggers: 0,
+            max_false_triggers_before_hint: 3,
+            hint_emitted: false,
+        }
+    }
+
+    pub fn noise_floor_rms(&self) -> f32 {
+        self.noise_floor_rms
+    }
+
+    pub fn echo_false_triggers(&self) -> u32 {
+        self.echo_false_triggers
+    }
+
+    /// Update the noise floor estimate from a quiet non-playback frame.
+    pub fn observe_ambient(&mut self, mic_rms: f32, playback_rms: f32) {
+        if !mic_rms.is_finite() || playback_rms > 0.002 {
+            return;
+        }
+        // Only adapt on relatively calm frames so loud speech doesn't skew the floor.
+        if mic_rms < self.base_threshold * 1.5 {
+            let alpha = 0.05;
+            self.noise_floor_rms = self.noise_floor_rms * (1.0 - alpha) + mic_rms * alpha;
+        }
+    }
+
+    /// Effective RMS threshold combining base threshold, adaptive noise floor,
+    /// and playback-reference echo scaling (boosted slightly after repeated
+    /// echo false triggers).
+    pub fn effective_threshold(&self, playback_rms: f32) -> f32 {
+        let floor_gate = self.base_threshold.max(self.noise_floor_rms * 2.5);
+        if playback_rms > 0.002 {
+            let penalty = 1.0 + (self.echo_false_triggers.min(5) as f32) * 0.15;
+            floor_gate.max(playback_rms * self.echo_ratio * penalty)
+        } else {
+            floor_gate
+        }
+    }
+
+    /// Record a brief duck-then-unduck cycle while TTS was playing.
+    /// Returns a one-time user hint if repeated echo triggers suggest PTT.
+    pub fn record_false_barge_in(&mut self) -> Option<&'static str> {
+        self.echo_false_triggers = self.echo_false_triggers.saturating_add(1);
+        if !self.hint_emitted && self.echo_false_triggers >= self.max_false_triggers_before_hint {
+            self.hint_emitted = true;
+            return Some(
+                "Repeated speaker echo detected during playback — try push-to-talk (`pex config set voice_mode push_to_talk`) or headphones",
+            );
+        }
+        None
+    }
+
+    pub fn reset(&mut self) {
+        self.echo_false_triggers = 0;
+        self.hint_emitted = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +510,23 @@ mod tests {
         assert_eq!(t.on_frame(true, 32), BargeInAction::None);
         assert_eq!(t.on_frame(true, 32), BargeInAction::Interrupt);
         assert_eq!(t.on_frame(true, 32), BargeInAction::None);
+    }
+
+    #[test]
+    fn adaptive_echo_guard_raises_threshold_and_suggests_ptt() {
+        let mut guard = AdaptiveEchoGuard::new(0.015, 1.8);
+        let initial_playback_gate = guard.effective_threshold(0.1);
+        for _ in 0..40 {
+            guard.observe_ambient(0.012, 0.0);
+        }
+        assert!(guard.noise_floor_rms() > 0.008);
+        assert!(guard.record_false_barge_in().is_none());
+        assert!(guard.record_false_barge_in().is_none());
+        let hint = guard.record_false_barge_in();
+        assert!(hint.is_some_and(|m| m.contains("push_to_talk")));
+        assert!(guard.record_false_barge_in().is_none());
+        assert!(guard.effective_threshold(0.1) > initial_playback_gate);
+        guard.reset();
+        assert_eq!(guard.echo_false_triggers(), 0);
     }
 }
