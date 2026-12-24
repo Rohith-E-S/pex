@@ -1,0 +1,127 @@
+# Pex Local Voice Mode — Quick Start Guide
+
+Talk to any AI agent using **100% local TTS + STT** (zero cloud API cost), and read selected text aloud from any app.
+
+---
+
+## 1. Two-Minute Setup
+
+```bash
+# Non-interactive recommended English voice setup (Kokoro + Moonshine Tiny + Silero VAD):
+pex setup --voice --yes
+
+# Or pick a language profile:
+pex setup --voice --lang eu     # Parakeet TDT v3 INT8 (25 European langs, built-in punctuation)
+pex setup --voice --lang en     # Moonshine Tiny (~32 MB, fastest CPU, MIT)
+pex setup --voice --lang max    # Cohere Transcribe Q4F16 (14 langs, Apache-2.0, GPU/fast CPU)
+pex setup --voice --lang cjk    # SenseVoice Small (zh/en/ja/ko/yue, Wave 1C)
+pex setup --voice --lang multi  # Dolphin Base (40+ langs incl. hi/ar/th/vi, Wave 1C)
+```
+
+Verify everything is healthy with actionable one-line fixes:
+
+```bash
+pex doctor
+```
+
+---
+
+## 2. Which Local STT Model Should I Pick?
+
+Pex aligns its STT catalog with [`peteonrails/voxtype`](https://github.com/peteonrails/voxtype) (pinned HuggingFace commits, byte sizes, and SHA-256 digests). Run `pex models list` to see exact tags (`[punct]`, `[CPU on AMD GPU]`, `[non-commercial]`).
+
+| Goal | Model ID | Notes |
+| --- | --- | --- |
+| Fastest English on laptop CPU | `moonshine-tiny-onnx` | ~32 MB quantized, MIT, variable-length audio |
+| Balanced English on CPU | `moonshine-base-onnx` | ~251 MB, MIT |
+| Best English + punctuation | `parakeet-tdt-0.6b-v2-int8` | ~646 MB, CC-BY-4.0, built-in punctuation |
+| Best European (25 langs) + punctuation | `parakeet-tdt-0.6b-v3-int8` | ~660 MB, CC-BY-4.0, built-in punctuation |
+| Highest accuracy (14 langs) | `cohere-transcribe-q4f16` | ~1.5 GB, Apache-2.0, `TranscriptMode::Clean` |
+| CJK + English + ITN *(Wave 1C)* | `sensevoice-small` | ~239 MB, CPU on AMD MIGraphX |
+| Hindi / Arabic / Thai / Vietnamese *(Wave 1C)* | `dolphin-base` | ~104 MB, 40+ langs + 22 zh dialects |
+| Multilingual Whisper *(Wave 1C)* | `whisper-tiny-en-onnx`, `whisper-base-en-onnx` | Pinned ONNX exports |
+
+> Multilingual Moonshine models (`base-ja`, `base-zh`, `tiny-ko`, `tiny-ar`) use the non-commercial Community License and are labeled `[non-commercial]` in `pex models list`.
+
+---
+
+## 3. Connect Your AI Agent (MCP)
+
+Add this entry to your MCP client config (Claude Code, Cursor, Codex, Gemini CLI, etc.):
+
+```json
+{
+  "mcpServers": {
+    "pex": {
+      "command": "pex",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Exposed MCP Voice Tools
+- `converse` — speak an agent reply with conversational chunking, then listen for the user's turn.
+- `speak` — speak text (respects speed, voice, rules, and markdown hygiene).
+- `listen` — capture one local mic turn (VAD-segmented, echo-suppressed).
+- `interrupt` — barge-in immediately (stops playback and switches to listening).
+- `unduck` / `set_speed` / `list_models` — fine-grained session control.
+
+### Prompt Hint for Natural Voice Agents
+Tell your agent:
+> *"When voice mode is active, reply concisely in natural spoken sentences. Avoid reading raw URLs, stack traces, or long code blocks aloud."*
+
+### OpenAI-Compatible Local HTTP API
+Start the daemon with `--http 127.0.0.1:8787`:
+- `POST /v1/audio/speech` — TTS (`wav`, `mp3`, or `pcm` `s16le` @ 24 kHz)
+- `POST /v1/audio/transcriptions` — STT (WAV or raw `audio/pcm` `s16le` @ 16 kHz, 16 MiB cap)
+- `GET /v1/voice/events` — long-poll voice state & transcript events
+
+---
+
+## 4. Desktop Hotkeys (Wayland & X11)
+
+**Hyprland** (`~/.config/hypr/hyprland.conf`):
+```ini
+bind = SUPER ALT, R, exec, pex trigger read-selection
+bind = SUPER ALT, V, exec, pex trigger voice-toggle
+bind = SUPER ALT, P, exec, pex trigger push-to-talk
+```
+
+**Sway** (`~/.config/sway/config`):
+```text
+bindsym $mod+Mod1+r exec pex trigger read-selection
+bindsym $mod+Mod1+v exec pex trigger voice-toggle
+bindsym $mod+Mod1+p exec pex trigger push-to-talk
+```
+
+**River** (`~/.config/river/init`):
+```sh
+riverctl map normal Super+Alt R spawn 'pex trigger read-selection'
+riverctl map normal Super+Alt V spawn 'pex trigger voice-toggle'
+riverctl map normal Super+Alt P spawn 'pex trigger push-to-talk'
+```
+
+**KDE Plasma / GNOME:** Create custom shortcuts pointing to:
+- `pex trigger read-selection` (read highlighted text aloud)
+- `pex trigger voice-toggle` (start/interrupt voice turn)
+- `pex trigger push-to-talk` (capture one spoken turn)
+
+---
+
+## 5. Everyday Commands & Recovery
+
+```bash
+pex voice                    # interactive loop (/listen, /interrupt, /mute, /unmute, /speed 1.2, /retry, /quit)
+pex listen                   # capture & transcribe one spoken turn
+pex transcribe clip.wav      # transcribe a local WAV file offline (64 MiB cap)
+pex config show              # print current config.toml settings
+pex config set duck_gain 0.15
+pex config set default_stt_model parakeet-tdt-0.6b-v3-int8
+pex interrupt                # cut playback immediately
+pex doctor                   # grouped diagnostics with Fix: lines
+```
+
+- **Muted mic safeguard:** `listen` detects 5 s of exact digital silence and stops with a clear message instead of hanging.
+- **Failed recordings never lost:** up to 20 failed utterances are saved privately (`0600`) under `$XDG_STATE_HOME/pex/failed-audio/` — retry anytime with `/retry` or `pex transcribe <file>`.
+- **Closing the floating HUD** (`Esc` / `q`) only hides the pill; playback continues until you press `s` (Stop), `i` (Interrupt), or use the tray menu.

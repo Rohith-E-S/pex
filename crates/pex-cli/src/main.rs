@@ -34,10 +34,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Guided first-run setup: downloads a voice model, configures Pex, and installs the app launcher.
+    /// Guided first-run setup: downloads local TTS (and optional STT/VAD) models, configures Pex, and prints agent/hotkey snippets.
     Setup {
         #[arg(long)]
         model: Option<String>,
+        /// Also download and configure local STT + Silero VAD for conversational voice mode.
+        #[arg(long)]
+        voice: bool,
+        /// Explicit STT model id to install with `--voice` (overrides `--lang`).
+        #[arg(long)]
+        stt_model: Option<String>,
+        /// Preferred language profile for `--voice`: en, eu, cjk, multi, or max.
+        #[arg(long)]
+        lang: Option<String>,
+        /// Skip interactive prompts and accept recommended defaults.
+        #[arg(short = 'y', long)]
+        yes: bool,
         #[arg(long)]
         no_launcher: bool,
     },
@@ -253,11 +265,26 @@ enum Commands {
         #[command(subcommand)]
         command: ModelsCommand,
     },
-    /// Show detected hardware and available worker binaries.
+    /// Show or update configuration values in config.toml.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Show detected hardware, installed models, and actionable fixes.
     Doctor {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print the current configuration (with path).
+    Show,
+    /// Print one configuration value by key name.
+    Get { key: String },
+    /// Update and validate one configuration value in config.toml.
+    Set { key: String, value: String },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -271,6 +298,8 @@ enum TriggerAction {
     Prev,
     Unload,
     ReadSelection,
+    VoiceToggle,
+    PushToTalk,
 }
 
 #[derive(Debug, Subcommand)]
@@ -359,7 +388,14 @@ fn resolve_chapter_index(chapter: Option<usize>, chapter_count: usize) -> anyhow
 
 async fn run(command: Commands) -> anyhow::Result<()> {
     match command {
-        Commands::Setup { model, no_launcher } => run_setup(model, !no_launcher).await,
+        Commands::Setup {
+            model,
+            voice,
+            stt_model,
+            lang,
+            yes,
+            no_launcher,
+        } => run_setup(model, voice, stt_model, lang, yes, !no_launcher).await,
         Commands::Daemon {
             headless_audio,
             test_synth,
@@ -730,6 +766,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Models {
             command: ModelsCommand::SetupWorker { engine },
         } => setup_python_worker(&engine),
+        Commands::Config { command } => handle_config(command),
         Commands::Doctor { json } => doctor(json),
     }
 }
@@ -1109,6 +1146,26 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
         );
     }
 
+    if matches!(action, TriggerAction::VoiceToggle) {
+        ensure_daemon(&socket, true).await?;
+        let status = match send_request(&socket, DaemonRequest::Status).await? {
+            DaemonResponse::Status(s) => s,
+            other => return print_response(other),
+        };
+        if matches!(
+            status.voice_state,
+            pex_core::ipc::VoiceSessionState::Listening
+                | pex_core::ipc::VoiceSessionState::Speaking
+        ) {
+            return print_response(send_request(&socket, DaemonRequest::Interrupt).await?);
+        }
+        return run_listen(Some(socket), false, false).await;
+    }
+    if matches!(action, TriggerAction::PushToTalk) {
+        ensure_daemon(&socket, true).await?;
+        return run_listen(Some(socket), false, false).await;
+    }
+
     let request = match action {
         TriggerAction::Toggle => match send_request(&socket, DaemonRequest::Status).await? {
             DaemonResponse::Status(status) => match pex_core::ipc::transport_action(&status) {
@@ -1130,10 +1187,10 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
         TriggerAction::Next => DaemonRequest::NextSentence,
         TriggerAction::Prev => DaemonRequest::PrevSentence,
         TriggerAction::Unload => DaemonRequest::UnloadModel,
-        // Handled by the early return above; bail instead of unreachable!
+        // Handled by early returns above; bail instead of unreachable!
         // so a future refactor cannot turn this into a panic.
-        TriggerAction::ReadSelection => {
-            bail!("read-selection is handled before transport actions")
+        TriggerAction::ReadSelection | TriggerAction::VoiceToggle | TriggerAction::PushToTalk => {
+            bail!("action is handled before transport actions")
         }
     };
     print_response(send_request(&socket, request).await?)
@@ -1427,37 +1484,150 @@ async fn print_quickstart() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_setup(requested_model: Option<String>, install_launcher: bool) -> anyhow::Result<()> {
+fn pick_stt_for_lang(lang: Option<&str>, hardware: &HardwareProfile) -> &'static str {
+    match lang.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("eu" | "european" | "de" | "fr" | "es" | "it" | "pt" | "pl" | "nl") => {
+            "parakeet-tdt-0.6b-v3-int8"
+        }
+        Some("cjk" | "zh" | "ja" | "ko" | "yue") => "sensevoice-small",
+        Some("multi" | "hi" | "ar" | "th" | "vi") => "dolphin-base",
+        Some("max" | "cohere") => "cohere-transcribe-q4f16",
+        Some("en-accurate" | "parakeet") => "parakeet-tdt-0.6b-v2-int8",
+        Some("en-base" | "base") => "moonshine-base-onnx",
+        Some("en") | None => {
+            if hardware.available_ram_mb >= 4096 && hardware.tier >= HardwareTier::Tier1EntryGpu {
+                "moonshine-base-onnx"
+            } else {
+                "moonshine-tiny-onnx"
+            }
+        }
+        Some(_) => "moonshine-tiny-onnx",
+    }
+}
+
+fn prompt_voice_lang() -> Option<String> {
+    use std::io::{IsTerminal as _, Write as _};
+    if !std::io::stdin().is_terminal() {
+        return Some("en".into());
+    }
+    println!("Select primary voice language:");
+    println!("  [1] English (fastest CPU, ~32 MB)   -> moonshine-tiny-onnx (MIT)");
+    println!("  [2] English/EU + punctuation        -> parakeet-tdt-0.6b-v3-int8 (~660 MB)");
+    println!("  [3] Max accuracy (14 langs, 1.5 GB) -> cohere-transcribe-q4f16 (Apache-2.0)");
+    println!("  [4] CJK + English (Wave 1C)         -> sensevoice-small (~239 MB)");
+    println!("  [5] Hindi/Arabic/40+ (Wave 1C)      -> dolphin-base (~104 MB)");
+    print!("Choice [1]: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return Some("en".into());
+    }
+    Some(
+        match line.trim() {
+            "2" => "eu",
+            "3" => "max",
+            "4" => "cjk",
+            "5" => "multi",
+            _ => "en",
+        }
+        .into(),
+    )
+}
+
+async fn run_setup(
+    requested_model: Option<String>,
+    voice: bool,
+    requested_stt: Option<String>,
+    lang: Option<String>,
+    yes: bool,
+    install_launcher: bool,
+) -> anyhow::Result<()> {
     let hardware = HardwareProfile::detect();
-    let model_id = requested_model.unwrap_or_else(|| match hardware.tier {
+    let tts_id = requested_model.unwrap_or_else(|| match hardware.tier {
         HardwareTier::Tier0Cpu => "kokoro-82m-int8".to_string(),
         _ => "kokoro-82m-fp16".to_string(),
     });
-    let spec = find_model(&model_id).ok_or_else(|| anyhow!("unknown model id: {model_id}"))?;
+    let tts_spec = find_model(&tts_id).ok_or_else(|| anyhow!("unknown model id: {tts_id}"))?;
     println!(
-        "Detected hardware: {} ({} MB free RAM)",
-        hardware.tier, hardware.available_ram_mb
+        "Detected hardware: {} ({} cores, {} MB free RAM, GPU: {})",
+        hardware.tier, hardware.cpu_cores, hardware.available_ram_mb, hardware.gpu_backend
     );
-    if spec.is_installed(&PexConfig::models_dir()) {
-        println!("Model '{}' is already installed.", spec.id);
+
+    if tts_spec.is_installed(&PexConfig::models_dir()) {
+        println!("TTS model '{}' is already installed.", tts_spec.id);
     } else {
         println!(
-            "Downloading {} (model needs about {} MB RAM at runtime)...",
-            spec.display_name, spec.estimated_ram_mb
+            "Downloading TTS: {} (~{} MB RAM at runtime)...",
+            tts_spec.display_name, tts_spec.estimated_ram_mb
         );
-        install_model(&spec, &PexConfig::models_dir())
+        install_model(&tts_spec, &PexConfig::models_dir())
             .await
-            .context("downloading voice model")?;
-        println!("Installed {}.", spec.id);
+            .context("downloading TTS model")?;
+        println!("Installed {}.", tts_spec.id);
+    }
+
+    let mut chosen_stt: Option<String> = None;
+    if voice {
+        let stt_id = match requested_stt {
+            Some(id) => id,
+            None => {
+                let picked_lang = if let Some(l) = lang {
+                    Some(l)
+                } else if yes {
+                    Some("en".into())
+                } else {
+                    prompt_voice_lang()
+                };
+                pick_stt_for_lang(picked_lang.as_deref(), &hardware).to_string()
+            }
+        };
+        let stt_spec = find_model(&stt_id).ok_or_else(|| anyhow!("unknown STT model: {stt_id}"))?;
+        if stt_spec.amd_cpu_only
+            && hardware
+                .gpu_backend
+                .to_string()
+                .to_lowercase()
+                .contains("amd")
+        {
+            println!(
+                "Note: '{}' runs on CPU on AMD MIGraphX GPUs for stability.",
+                stt_spec.id
+            );
+        }
+        if stt_spec.is_installed(&PexConfig::models_dir()) {
+            println!("STT model '{}' is already installed.", stt_spec.id);
+        } else {
+            println!("Downloading STT: {}...", stt_spec.display_name);
+            install_model(&stt_spec, &PexConfig::models_dir())
+                .await
+                .context("downloading STT model")?;
+            println!("Installed {}.", stt_spec.id);
+        }
+        chosen_stt = Some(stt_spec.id.clone());
+
+        if let Some(vad_spec) = find_model("silero-vad-v5") {
+            if vad_spec.is_installed(&PexConfig::models_dir()) {
+                println!("VAD model 'silero-vad-v5' is already installed.");
+            } else {
+                println!("Downloading VAD: {}...", vad_spec.display_name);
+                install_model(&vad_spec, &PexConfig::models_dir())
+                    .await
+                    .context("downloading Silero VAD model")?;
+                println!("Installed silero-vad-v5.");
+            }
+        }
     }
 
     // Propagate: falling back to defaults here would silently overwrite a
     // corrupt-but-recoverable config.toml with factory settings.
     let mut config = PexConfig::load_or_default()
         .context("loading existing config (fix or remove it; refusing to overwrite it)")?;
-    config.default_model = spec.id.clone();
-    if let Some(first_voice) = spec.voices.first() {
+    config.default_model = tts_spec.id.clone();
+    if let Some(first_voice) = tts_spec.voices.first() {
         config.default_voice = first_voice.clone();
+    }
+    if let Some(stt_id) = chosen_stt {
+        config.default_stt_model = Some(stt_id);
     }
     let config_path = PexConfig::config_path();
     config.save_to(&config_path).context("saving config.toml")?;
@@ -1476,15 +1646,183 @@ async fn run_setup(requested_model: Option<String>, install_launcher: bool) -> a
     }
 
     println!();
-    println!("Setup complete! Try:");
-    println!("  pex speak \"Hello from Pex!\"");
-    println!("  pex ui --studio");
-    if omarchy_desktop() {
-        println!(
-            "  Omarchy keybind (~/.config/hypr/bindings.lua): o.bind(\"SUPER + ALT + R\", \"Read selection with Pex\", \"pex trigger read-selection\")"
-        );
+    println!("Setup complete! Quick cheat sheet:");
+    println!("  pex speak \"Hello from Pex!\"     # test speaker output");
+    if voice {
+        println!("  pex voice                        # start interactive voice loop");
+        println!("  pex listen                       # capture & transcribe one turn");
+        println!("  pex trigger read-selection       # read highlighted text aloud");
+        println!();
+        println!("AI agent MCP snippet (~/.config/claude/mcp.json, Cursor, Codex, etc.):");
+        println!(r#"  {{ "mcpServers": {{ "pex": {{ "command": "pex", "args": ["mcp"] }} }} }}"#);
     } else {
-        println!("  Bind a shortcut in your desktop settings to: pex trigger read-selection");
+        println!("  pex setup --voice                # add local STT + Silero VAD");
+        println!("  pex ui --studio                  # open Pex Studio");
+    }
+    println!();
+    print_hotkey_snippets();
+    Ok(())
+}
+
+fn print_hotkey_snippets() {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if omarchy_desktop() {
+        println!("Omarchy keybinds (~/.config/hypr/bindings.lua):");
+        println!(
+            "  o.bind(\"SUPER + ALT + R\", \"Read selection with Pex\", \"pex trigger read-selection\")"
+        );
+        println!(
+            "  o.bind(\"SUPER + ALT + V\", \"Voice toggle with Pex\", \"pex trigger voice-toggle\")"
+        );
+    } else if desktop.contains("hyprland") {
+        println!("Hyprland keybinds (~/.config/hypr/hyprland.conf):");
+        println!("  bind = SUPER ALT, R, exec, pex trigger read-selection");
+        println!("  bind = SUPER ALT, V, exec, pex trigger voice-toggle");
+        println!("  bind = SUPER ALT, P, exec, pex trigger push-to-talk");
+    } else if desktop.contains("sway") {
+        println!("Sway keybinds (~/.config/sway/config):");
+        println!("  bindsym $mod+Mod1+r exec pex trigger read-selection");
+        println!("  bindsym $mod+Mod1+v exec pex trigger voice-toggle");
+    } else if desktop.contains("river") {
+        println!("River keybinds (~/.config/river/init):");
+        println!("  riverctl map normal Super+Alt R spawn 'pex trigger read-selection'");
+        println!("  riverctl map normal Super+Alt V spawn 'pex trigger voice-toggle'");
+    } else {
+        println!("Desktop shortcuts (GNOME/KDE Custom Shortcuts):");
+        println!("  Read selection: pex trigger read-selection");
+        println!("  Voice toggle:   pex trigger voice-toggle");
+        println!("  Push-to-talk:   pex trigger push-to-talk");
+    }
+}
+
+fn apply_config_key(config: &mut PexConfig, key: &str, value: &str) -> anyhow::Result<()> {
+    match key {
+        "default_model" => config.default_model = value.to_string(),
+        "default_voice" => config.default_voice = value.to_string(),
+        "default_speed" => {
+            config.default_speed = value
+                .parse::<f32>()
+                .with_context(|| format!("invalid float for default_speed: {value}"))?;
+        }
+        "default_stt_model" => {
+            config.default_stt_model = if value.eq_ignore_ascii_case("none") || value.is_empty() {
+                None
+            } else {
+                if find_model(value).is_none() {
+                    bail!("unknown STT model id: {value} (see `pex models list`)");
+                }
+                Some(value.to_string())
+            };
+        }
+        "voice_mode" => {
+            config.voice_mode = match value {
+                "hands_free" => pex_core::config::VoiceMode::HandsFree,
+                "push_to_talk" => pex_core::config::VoiceMode::PushToTalk,
+                _ => bail!("voice_mode must be 'hands_free' or 'push_to_talk'"),
+            };
+        }
+        "barge_in_enabled" => {
+            config.barge_in_enabled = value
+                .parse::<bool>()
+                .with_context(|| format!("invalid bool for barge_in_enabled: {value}"))?;
+        }
+        "barge_in_confirm_ms" => {
+            config.barge_in_confirm_ms = value
+                .parse::<u32>()
+                .with_context(|| format!("invalid integer for barge_in_confirm_ms: {value}"))?;
+        }
+        "duck_gain" => {
+            config.duck_gain = value
+                .parse::<f32>()
+                .with_context(|| format!("invalid float for duck_gain: {value}"))?;
+        }
+        "dead_input_timeout_ms" => {
+            config.dead_input_timeout_ms = value
+                .parse::<u64>()
+                .with_context(|| format!("invalid integer for dead_input_timeout_ms: {value}"))?;
+        }
+        "keep_failed_recordings" => {
+            config.keep_failed_recordings = value
+                .parse::<bool>()
+                .with_context(|| format!("invalid bool for keep_failed_recordings: {value}"))?;
+        }
+        "silence_timeout_ms" => {
+            config.silence_timeout_ms = value
+                .parse::<u64>()
+                .with_context(|| format!("invalid integer for silence_timeout_ms: {value}"))?;
+        }
+        "idle_unload_secs" => {
+            config.idle_unload_secs = value
+                .parse::<u64>()
+                .with_context(|| format!("invalid integer for idle_unload_secs: {value}"))?;
+        }
+        _ => bail!(
+            "unknown config key '{key}' (valid keys: default_model, default_voice, default_speed, default_stt_model, voice_mode, barge_in_enabled, barge_in_confirm_ms, duck_gain, dead_input_timeout_ms, keep_failed_recordings, silence_timeout_ms, idle_unload_secs)"
+        ),
+    }
+    config.validate().map_err(|e| anyhow!("{e}"))
+}
+
+fn get_config_key(config: &PexConfig, key: &str) -> anyhow::Result<String> {
+    Ok(match key {
+        "default_model" => config.default_model.clone(),
+        "default_voice" => config.default_voice.clone(),
+        "default_speed" => config.default_speed.to_string(),
+        "default_stt_model" => config
+            .default_stt_model
+            .clone()
+            .unwrap_or_else(|| "auto".into()),
+        "voice_mode" => match config.voice_mode {
+            pex_core::config::VoiceMode::HandsFree => "hands_free",
+            pex_core::config::VoiceMode::PushToTalk => "push_to_talk",
+        }
+        .into(),
+        "barge_in_enabled" => config.barge_in_enabled.to_string(),
+        "barge_in_confirm_ms" => config.barge_in_confirm_ms.to_string(),
+        "duck_gain" => config.duck_gain.to_string(),
+        "dead_input_timeout_ms" => config.dead_input_timeout_ms.to_string(),
+        "keep_failed_recordings" => config.keep_failed_recordings.to_string(),
+        "silence_timeout_ms" => config.silence_timeout_ms.to_string(),
+        "idle_unload_secs" => config.idle_unload_secs.to_string(),
+        _ => bail!("unknown config key '{key}'"),
+    })
+}
+
+const CONFIG_KEYS: &[&str] = &[
+    "default_model",
+    "default_voice",
+    "default_speed",
+    "default_stt_model",
+    "voice_mode",
+    "barge_in_enabled",
+    "barge_in_confirm_ms",
+    "duck_gain",
+    "dead_input_timeout_ms",
+    "keep_failed_recordings",
+    "silence_timeout_ms",
+    "idle_unload_secs",
+];
+
+fn handle_config(command: ConfigCommand) -> anyhow::Result<()> {
+    let path = PexConfig::config_path();
+    let mut config = PexConfig::load_or_default().context("loading Pex configuration")?;
+    match command {
+        ConfigCommand::Show => {
+            println!("# {}", path.display());
+            for key in CONFIG_KEYS {
+                println!("{key} = {}", get_config_key(&config, key)?);
+            }
+        }
+        ConfigCommand::Get { key } => {
+            println!("{}", get_config_key(&config, &key)?);
+        }
+        ConfigCommand::Set { key, value } => {
+            apply_config_key(&mut config, &key, &value)?;
+            config.save_to(&path).context("saving config.toml")?;
+            println!("{key} = {}", get_config_key(&config, &key)?);
+        }
     }
     Ok(())
 }
@@ -1707,6 +2045,16 @@ fn doctor(json: bool) -> anyhow::Result<()> {
             .into_iter()
             .map(|m| m.id)
             .collect();
+    let socket_path = PexConfig::socket_path();
+    let daemon_socket_exists = socket_path.exists();
+    let failed_audio_count = std::fs::read_dir(pex_daemon::failed_audio_dir())
+        .ok()
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter(|e| e.path().extension().is_some_and(|x| x == "wav"))
+                .count()
+        })
+        .unwrap_or(0);
     if json {
         let report = serde_json::json!({
             "hardware": hardware,
@@ -1724,86 +2072,157 @@ fn doctor(json: bool) -> anyhow::Result<()> {
             "ui_sibling": ui_sibling,
             "ffmpeg": ffmpeg,
             "capture_tools": capture_tools.iter().map(|(k, v)| (*k, *v)).collect::<std::collections::BTreeMap<_, _>>(),
-            "wayland_display": wayland_display
+            "wayland_display": wayland_display,
+            "daemon_socket": socket_path,
+            "daemon_socket_exists": daemon_socket_exists,
+            "failed_recordings": failed_audio_count,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("Hardware: {}", hardware.tier);
-        println!("CPU cores: {}", hardware.cpu_cores);
+        println!("[Hardware & GPU]");
+        println!("  Tier: {} ({} cores)", hardware.tier, hardware.cpu_cores);
         println!(
-            "RAM: {} MB total, {} MB available",
-            hardware.total_ram_mb, hardware.available_ram_mb
+            "  RAM: {} MB total, {} MB available (floor: {} MB)",
+            hardware.total_ram_mb, hardware.available_ram_mb, config.unified_memory_floor_mb
         );
         println!(
-            "GPU: {}, VRAM: {}",
+            "  GPU: {}, VRAM: {}",
             hardware.gpu_backend,
             hardware
                 .total_vram_mb
                 .map(|v| format!("{v} MB"))
                 .unwrap_or_else(|| "unknown".into())
         );
+
+        println!("\n[Models]");
         println!(
-            "Unified memory floor: {} MB",
-            config.unified_memory_floor_mb
-        );
-        println!(
-            "Installed models: TTS={:?}, STT={:?}, VAD={:?}",
-            installed_tts, installed_stt, installed_vad
-        );
-        println!("Recommended models:");
-        if recommended.is_empty() {
-            println!("  (none fit the current free memory)");
-        }
-        for model in recommended {
-            println!("  {} ({})", model.id, model.display_name);
-        }
-        println!(
-            "Python sidecars (uv): {}",
-            if uv_available {
-                "available"
+            "  TTS: {}",
+            if installed_tts.is_empty() {
+                "none".into()
             } else {
-                "not found"
+                installed_tts.join(", ")
             }
         );
+        if installed_tts.is_empty() {
+            println!("    Fix: pex models pull kokoro-82m-int8");
+        }
         println!(
-            "ffmpeg (MP3/M4B): {}",
+            "  STT: {}",
+            if installed_stt.is_empty() {
+                "none".into()
+            } else {
+                installed_stt.join(", ")
+            }
+        );
+        if installed_stt.is_empty() {
+            println!(
+                "    Fix: pex setup --voice   (or `pex models pull moonshine-tiny-onnx` / `parakeet-tdt-0.6b-v3-int8`)"
+            );
+        }
+        println!(
+            "  VAD: {}",
+            if installed_vad.is_empty() {
+                "none (using built-in EnergyVad fallback)".into()
+            } else {
+                installed_vad.join(", ")
+            }
+        );
+        if installed_vad.is_empty() {
+            println!("    Fix: pex models pull silero-vad-v5");
+        }
+        if !recommended.is_empty() {
+            let names: Vec<&str> = recommended.iter().take(4).map(|m| m.id.as_str()).collect();
+            println!("  Recommended for this host: {}", names.join(", "));
+        }
+
+        println!("\n[Audio & Voice]");
+        println!(
+            "  Mode: {:?} | Barge-in: {} (confirm {} ms, duck {:.0}%)",
+            config.voice_mode,
+            if config.barge_in_enabled { "on" } else { "off" },
+            config.barge_in_confirm_ms,
+            config.duck_gain * 100.0
+        );
+        if failed_audio_count > 0 {
+            println!(
+                "  Saved failed recordings: {failed_audio_count} in {}",
+                pex_daemon::failed_audio_dir().display()
+            );
+            println!("    Fix: run `/retry` in `pex voice` or `pex transcribe <file>`");
+        }
+        println!(
+            "  ffmpeg (MP3/M4B export): {}",
             ffmpeg
                 .as_deref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "not found".into())
         );
+
+        println!("\n[Selection Capture]");
         let found_tools: Vec<&str> = capture_tools
             .iter()
             .filter_map(|(name, ok)| ok.then_some(*name))
             .collect();
         println!(
-            "Capture tools: {}",
+            "  Session: {}",
+            wayland_display
+                .as_deref()
+                .map(|w| format!("Wayland ({w})"))
+                .unwrap_or_else(|| "X11 / headless".into())
+        );
+        println!(
+            "  Tools: {}",
             if found_tools.is_empty() {
                 "none".into()
             } else {
                 found_tools.join(", ")
             }
         );
+        if wayland_display.is_some() && !found_tools.contains(&"wl-paste") {
+            println!("    Fix: install `wl-clipboard` (and optionally `wtype` / `ydotool`)");
+        } else if wayland_display.is_none()
+            && !found_tools.contains(&"xclip")
+            && !found_tools.contains(&"xsel")
+        {
+            println!("    Fix: install `xclip` or `xsel` for X11 clipboard fallback");
+        }
+
+        println!("\n[Daemon & MCP]");
         println!(
-            "Worker sibling: {}",
+            "  Daemon socket: {} ({})",
+            socket_path.display(),
+            if daemon_socket_exists {
+                "active"
+            } else {
+                "not running"
+            }
+        );
+        let has_worker = worker_sibling.is_some() || worker_path.is_some();
+        println!(
+            "  Worker binary: {}",
             worker_sibling
                 .as_deref()
+                .or(worker_path.as_deref())
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "not found".into())
         );
+        if !has_worker {
+            println!("    Fix: build `cargo build -p pex-worker-native` or place it beside `pex`");
+        }
         println!(
-            "Worker on PATH: {}",
-            worker_path
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "not found".into())
-        );
-        println!(
-            "UI sibling: {}",
+            "  UI binary: {}",
             ui_sibling
                 .as_deref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "not found".into())
+        );
+        println!(
+            "  Python sidecars (uv): {}",
+            if uv_available {
+                "available"
+            } else {
+                "not found (optional — native ONNX engines need no Python)"
+            }
         );
     }
     Ok(())
@@ -2140,5 +2559,46 @@ mod tests {
             ],
             sock
         ));
+    }
+
+    #[test]
+    fn pick_stt_for_lang_matches_voxtype_recommendations() {
+        let cpu = HardwareProfile {
+            cpu_cores: 4,
+            total_ram_mb: 8192,
+            available_ram_mb: 4096,
+            gpu_backend: pex_core::hardware::GpuBackend::None,
+            total_vram_mb: None,
+            free_vram_mb: None,
+            unified_memory: false,
+            tier: HardwareTier::Tier0Cpu,
+        };
+        assert_eq!(pick_stt_for_lang(Some("en"), &cpu), "moonshine-tiny-onnx");
+        assert_eq!(
+            pick_stt_for_lang(Some("eu"), &cpu),
+            "parakeet-tdt-0.6b-v3-int8"
+        );
+        assert_eq!(pick_stt_for_lang(Some("cjk"), &cpu), "sensevoice-small");
+        assert_eq!(pick_stt_for_lang(Some("hi"), &cpu), "dolphin-base");
+        assert_eq!(
+            pick_stt_for_lang(Some("max"), &cpu),
+            "cohere-transcribe-q4f16"
+        );
+    }
+
+    #[test]
+    fn apply_config_key_validates_values_and_rejects_typos() {
+        let mut cfg = PexConfig::default();
+        apply_config_key(&mut cfg, "voice_mode", "push_to_talk").unwrap();
+        assert_eq!(get_config_key(&cfg, "voice_mode").unwrap(), "push_to_talk");
+        apply_config_key(&mut cfg, "default_stt_model", "moonshine-tiny-onnx").unwrap();
+        assert_eq!(
+            cfg.default_stt_model.as_deref(),
+            Some("moonshine-tiny-onnx")
+        );
+        apply_config_key(&mut cfg, "default_stt_model", "none").unwrap();
+        assert!(cfg.default_stt_model.is_none());
+        assert!(apply_config_key(&mut cfg, "duck_gain", "2.5").is_err());
+        assert!(apply_config_key(&mut cfg, "defualt_model", "x").is_err());
     }
 }
