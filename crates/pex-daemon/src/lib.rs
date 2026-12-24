@@ -822,6 +822,7 @@ pub struct PexDaemon {
     voice_state: Mutex<VoiceSessionState>,
     mic_rms: Mutex<f32>,
     mic_muted: AtomicBool,
+    last_transcript: Mutex<Option<String>>,
     ducked: AtomicBool,
     events_tx: broadcast::Sender<VoiceEvent>,
     stt_worker: Mutex<Option<SttWorkerHandle>>,
@@ -889,6 +890,7 @@ impl PexDaemon {
             voice_state: Mutex::new(VoiceSessionState::Idle),
             mic_rms: Mutex::new(0.0),
             mic_muted: AtomicBool::new(false),
+            last_transcript: Mutex::new(None),
             ducked: AtomicBool::new(false),
             events_tx,
             stt_worker: Mutex::new(None),
@@ -1059,6 +1061,7 @@ impl PexDaemon {
                 samples.len()
             );
             let lang = language.or_else(|| Some("en".into()));
+            *self.last_transcript.lock().await = Some(text.clone());
             let _ = self.events_tx.send(VoiceEvent::Transcript {
                 text: text.clone(),
                 duration_ms,
@@ -1172,6 +1175,7 @@ impl PexDaemon {
         drop(guard);
         self.set_voice_state(VoiceSessionState::Idle, None).await;
         if let Ok((ref text, _, ms)) = result {
+            *self.last_transcript.lock().await = Some(text.clone());
             let _ = self.events_tx.send(VoiceEvent::Transcript {
                 text: text.clone(),
                 duration_ms: ms,
@@ -2094,6 +2098,7 @@ impl PexDaemon {
                 let voice_state = *self.voice_state.lock().await;
                 let mic_rms = *self.mic_rms.lock().await;
                 let mic_muted = self.mic_muted.load(Ordering::Acquire);
+                let last_transcript = self.last_transcript.lock().await.clone();
                 DaemonResponse::Status(Box::new(DaemonStatus {
                     pid: std::process::id(),
                     loaded_model: lifecycle.loaded_model,
@@ -2115,6 +2120,7 @@ impl PexDaemon {
                     voice_state,
                     mic_rms,
                     mic_muted,
+                    last_transcript,
                 }))
             }
             DaemonRequest::ShutdownDaemon => {

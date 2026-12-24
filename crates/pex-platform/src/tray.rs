@@ -46,6 +46,8 @@ enum TrayState {
 struct TrayView {
     speaking: bool,
     paused: bool,
+    listening: bool,
+    mic_muted: bool,
     state: TrayState,
 }
 
@@ -54,6 +56,7 @@ impl TrayView {
         let error = matches!(status.phase, pex_core::ipc::DaemonPhase::Error(_));
         let paused = status.phase == pex_core::ipc::DaemonPhase::Paused
             || status.playback_state.eq_ignore_ascii_case("paused");
+        let listening = status.voice_state == pex_core::ipc::VoiceSessionState::Listening;
         let phase_active = matches!(
             status.phase,
             pex_core::ipc::DaemonPhase::Capturing
@@ -69,7 +72,7 @@ impl TrayView {
             TrayState::Error
         } else if paused {
             TrayState::Paused
-        } else if speaking {
+        } else if speaking || listening {
             TrayState::Playing
         } else {
             TrayState::Idle
@@ -77,6 +80,8 @@ impl TrayView {
         Self {
             speaking,
             paused,
+            listening,
+            mic_muted: status.mic_muted,
             state,
         }
     }
@@ -186,8 +191,8 @@ fn icon_pixmaps(state: TrayState) -> Vec<IconPixmap> {
     vec![(size, size, pixels)]
 }
 
-/// Menu item ids. `1` and `2` are the transport items; the rest open Pex surfaces.
-const MENU_IDS: [i32; 5] = [1, 2, 3, 4, 5];
+/// Menu item ids. `1` and `2` are transport, `3`–`5` open surfaces, `6`–`7` control voice mode.
+const MENU_IDS: [i32; 7] = [1, 2, 3, 4, 5, 6, 7];
 
 fn menu_props(view: TrayView, id: i32) -> HashMap<String, OwnedValue> {
     let mut props = HashMap::new();
@@ -197,6 +202,15 @@ fn menu_props(view: TrayView, id: i32) -> HashMap<String, OwnedValue> {
         3 => ("Open Studio", true),
         4 => ("Read Selection", true),
         5 => ("Show Mini-Player", true),
+        6 => (
+            if view.mic_muted {
+                "Unmute Mic"
+            } else {
+                "Mute Mic"
+            },
+            true,
+        ),
+        7 => ("Voice Toggle", true),
         _ => return props,
     };
     props.insert("label".into(), own(label));
@@ -238,11 +252,17 @@ fn menu_layout(view: TrayView, property_names: &[String]) -> MenuNode {
 }
 
 fn tooltip(view: TrayView) -> ToolTip {
-    let state = match view.state {
-        TrayState::Paused => "Paused",
-        TrayState::Playing => "Playing",
-        TrayState::Error => "Error",
-        TrayState::Idle => "Idle",
+    let state = if view.mic_muted && !view.speaking && !view.listening {
+        "Muted"
+    } else if view.listening {
+        "Listening"
+    } else {
+        match view.state {
+            TrayState::Paused => "Paused",
+            TrayState::Playing => "Playing",
+            TrayState::Error => "Error",
+            TrayState::Idle => "Idle",
+        }
     };
     (
         String::new(),
@@ -521,6 +541,25 @@ impl TrayMenu {
                     }
                 });
             }
+            6 => {
+                let shared = Arc::clone(&self.shared);
+                tokio::spawn(async move {
+                    let muted = !shared.snapshot().mic_muted;
+                    if let Err(error) = shared.forward(DaemonRequest::SetMicMuted { muted }).await {
+                        eprintln!("pex-tray: mute toggle failed: {error}");
+                    }
+                });
+            }
+            7 => {
+                let shared = Arc::clone(&self.shared);
+                tokio::spawn(async move {
+                    let socket = shared.socket.display().to_string();
+                    let args = ["trigger", "voice-toggle", "--socket", &socket];
+                    if let Err(error) = spawn_pex(&args) {
+                        eprintln!("pex-tray: voice toggle failed: {error}");
+                    }
+                });
+            }
             _ => {}
         }
         Ok(())
@@ -679,6 +718,22 @@ mod tests {
 
         let capturing = TrayView::from_status(&status(DaemonPhase::Capturing, "idle"));
         assert!(capturing.speaking);
+
+        let mut listening_status = status(DaemonPhase::Idle, "idle");
+        listening_status.voice_state = pex_core::ipc::VoiceSessionState::Listening;
+        let listening = TrayView::from_status(&listening_status);
+        assert!(listening.listening);
+        assert_eq!(listening.state, TrayState::Playing);
+        assert_eq!(tooltip(listening).3, "Listening");
+
+        let mut muted_status = status(DaemonPhase::Idle, "idle");
+        muted_status.mic_muted = true;
+        let muted = TrayView::from_status(&muted_status);
+        assert!(muted.mic_muted);
+        assert_eq!(tooltip(muted).3, "Muted");
+        assert_eq!(menu_props(muted, 6)["label"], own("Unmute Mic"));
+        assert_eq!(menu_props(idle, 6)["label"], own("Mute Mic"));
+        assert_eq!(menu_props(idle, 7)["label"], own("Voice Toggle"));
     }
 
     #[test]
@@ -688,6 +743,7 @@ mod tests {
                 speaking: true,
                 paused: false,
                 state: TrayState::Playing,
+                ..TrayView::default()
             },
             &[],
         );
@@ -702,6 +758,7 @@ mod tests {
                 speaking: true,
                 paused: true,
                 state: TrayState::Paused,
+                ..TrayView::default()
             },
             &[],
         );
@@ -710,6 +767,7 @@ mod tests {
                 speaking: true,
                 paused: true,
                 state: TrayState::Paused,
+                ..TrayView::default()
             },
             1,
         );
@@ -720,6 +778,7 @@ mod tests {
                     speaking: true,
                     paused: false,
                     state: TrayState::Playing,
+                    ..TrayView::default()
                 },
                 1
             )["label"],
