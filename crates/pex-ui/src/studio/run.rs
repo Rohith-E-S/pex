@@ -89,6 +89,12 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
                             true
                         });
                     }
+                    Ok(DaemonResponse::Transcript { text, .. }) => {
+                        handle.update(move |s, tx| {
+                            s.message = text;
+                            tx.animated();
+                        });
+                    }
                     Err(err) => {
                         let message = format!("Daemon unavailable: {err}");
                         handle.update_if(move |s, tx| {

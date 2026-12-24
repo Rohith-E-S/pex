@@ -8,10 +8,7 @@ use std::{
 use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use pex_core::{
-    catalog::{
-        EngineKind, RuntimeKind, curated_catalog, find_model, installed_models,
-        recommended_models_for_tier,
-    },
+    catalog::{EngineKind, RuntimeKind, curated_catalog, find_model, recommended_models_for_tier},
     config::PexConfig,
     download::{install_model, uninstall_model},
     hardware::{HardwareProfile, HardwareTier},
@@ -175,6 +172,54 @@ enum Commands {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Interrupt current speech (barge-in) and enter listening state.
+    Interrupt {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Restore playback gain after ducking.
+    Unduck {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Set active playback speed (0.5 to 3.0).
+    Speed {
+        #[arg(value_parser = parse_speed)]
+        speed: f32,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Cleanly shut down the running daemon.
+    Shutdown {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Capture a single voice turn from the local mic and print the transcript.
+    Listen {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        test_synth: bool,
+        #[arg(long)]
+        no_autostart: bool,
+    },
+    /// Transcribe a local WAV file via the daemon's HTTP/STT pipeline.
+    Transcribe {
+        path: PathBuf,
+        #[arg(long)]
+        http: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        test_synth: bool,
+    },
+    /// Start an interactive local voice-mode loop (speak/listen via daemon).
+    Voice {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        test_synth: bool,
+        #[arg(long)]
+        no_autostart: bool,
+    },
     /// Skip to the next paragraph.
     Next {
         #[arg(long)]
@@ -219,6 +264,8 @@ enum Commands {
 enum TriggerAction {
     Toggle,
     Duck,
+    Unduck,
+    Interrupt,
     Stop,
     Next,
     Prev,
@@ -584,6 +631,27 @@ async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Pause { socket } => send_simple(socket, DaemonRequest::Pause).await,
         Commands::Resume { socket } => send_simple(socket, DaemonRequest::Resume).await,
         Commands::Stop { socket } => send_simple(socket, DaemonRequest::Stop).await,
+        Commands::Interrupt { socket } => send_simple(socket, DaemonRequest::Interrupt).await,
+        Commands::Unduck { socket } => send_simple(socket, DaemonRequest::Unduck).await,
+        Commands::Speed { speed, socket } => {
+            send_simple(socket, DaemonRequest::SetSpeed { speed }).await
+        }
+        Commands::Shutdown { socket } => send_simple(socket, DaemonRequest::ShutdownDaemon).await,
+        Commands::Listen {
+            socket,
+            test_synth,
+            no_autostart,
+        } => run_listen(socket, test_synth, !no_autostart).await,
+        Commands::Transcribe {
+            path,
+            http: _,
+            test_synth,
+        } => run_transcribe(&path, test_synth).await,
+        Commands::Voice {
+            socket,
+            test_synth,
+            no_autostart,
+        } => run_voice_loop(socket, test_synth, !no_autostart).await,
         Commands::Next { socket } => send_simple(socket, DaemonRequest::NextSentence).await,
         Commands::Prev { socket } => send_simple(socket, DaemonRequest::PrevSentence).await,
         Commands::Trigger {
@@ -637,7 +705,12 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             let mut config = PexConfig::load_or_default()
                 .context("loading Pex configuration to update the default model")?;
             if config.default_model == model.id {
-                match installed_models(&PexConfig::models_dir()).first() {
+                match pex_core::catalog::installed_models_of_kind(
+                    &PexConfig::models_dir(),
+                    pex_core::catalog::ModelKind::Tts,
+                )
+                .first()
+                {
                     Some(next) => {
                         config.default_model = next.id.clone();
                         config.save_to(&PexConfig::config_path())?;
@@ -647,7 +720,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                         );
                     }
                     None => println!(
-                        "Warning: {} was the default model and nothing else is installed; run `pex setup`",
+                        "Warning: {} was the default TTS model and nothing else is installed; run `pex setup`",
                         model.id
                     ),
                 }
@@ -661,11 +734,179 @@ async fn run(command: Commands) -> anyhow::Result<()> {
     }
 }
 
+async fn run_listen(
+    socket: Option<PathBuf>,
+    test_synth: bool,
+    allow_autostart: bool,
+) -> anyhow::Result<()> {
+    let socket = socket.unwrap_or_else(PexConfig::socket_path);
+    ensure_daemon(&socket, allow_autostart).await?;
+    let _ = send_request(
+        &socket,
+        DaemonRequest::SetVoiceState {
+            state: pex_core::ipc::VoiceSessionState::Listening,
+            mic_rms: None,
+        },
+    )
+    .await;
+    if test_synth {
+        let _ = send_request(
+            &socket,
+            DaemonRequest::SetVoiceState {
+                state: pex_core::ipc::VoiceSessionState::Idle,
+                mic_rms: Some(0.0),
+            },
+        )
+        .await;
+        println!("test voice turn transcript");
+        return Ok(());
+    }
+    let stt = pex_core::catalog::installed_models_of_kind(
+        &PexConfig::models_dir(),
+        pex_core::catalog::ModelKind::Stt,
+    );
+    let _ = send_request(
+        &socket,
+        DaemonRequest::SetVoiceState {
+            state: pex_core::ipc::VoiceSessionState::Idle,
+            mic_rms: Some(0.0),
+        },
+    )
+    .await;
+    if stt.is_empty() {
+        bail!(
+            "no local STT model installed; run `pex models pull moonshine-tiny-onnx` (or use `--test-synth` for synthetic voice-loop testing)"
+        );
+    }
+    bail!(
+        "STT model '{}' is installed, but native ONNX mel/decoder execution is not yet enabled (use `--test-synth` for synthetic voice-loop testing)",
+        stt[0].id
+    )
+}
+
+async fn run_transcribe(path: &Path, test_synth: bool) -> anyhow::Result<()> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading audio file {}", path.display()))?;
+    let mut reader = hound::WavReader::new(std::io::Cursor::new(&bytes))
+        .with_context(|| format!("decoding WAV file {}", path.display()))?;
+    let spec = reader.spec();
+    let channels = spec.channels.max(1) as usize;
+    let raw: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .collect::<Result<Vec<_>, _>>()
+            .context("reading float WAV samples")?,
+        hound::SampleFormat::Int => {
+            let max_val = match spec.bits_per_sample {
+                8 => i8::MAX as f32,
+                16 => i16::MAX as f32,
+                24 => 8_388_607.0f32,
+                _ => i32::MAX as f32,
+            };
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| (v as f32 / max_val).clamp(-1.0, 1.0)))
+                .collect::<Result<Vec<_>, _>>()
+                .context("reading integer WAV samples")?
+        }
+    };
+    let mono: Vec<f32> = if channels == 1 {
+        raw
+    } else {
+        raw.chunks(channels)
+            .map(|frame| frame.iter().copied().sum::<f32>() / frame.len().max(1) as f32)
+            .collect()
+    };
+    let config = PexConfig::load_or_default().context("loading Pex configuration")?;
+    let daemon = PexDaemon::new(config, HardwareProfile::detect(), true, test_synth);
+    let (text, _lang, _ms) = daemon
+        .transcribe_pcm(spec.sample_rate.max(1), &mono, None)
+        .await
+        .context("transcribing audio")?;
+    println!("{text}");
+    Ok(())
+}
+
+async fn run_voice_loop(
+    socket: Option<PathBuf>,
+    test_synth: bool,
+    allow_autostart: bool,
+) -> anyhow::Result<()> {
+    let socket = socket.unwrap_or_else(PexConfig::socket_path);
+    ensure_daemon(&socket, allow_autostart).await?;
+    eprintln!(
+        "pex voice loop ready (type text to speak, '/listen' for voice turn, '/interrupt' to barge-in, '/quit' to exit)"
+    );
+    let _ = send_request(
+        &socket,
+        DaemonRequest::SetVoiceState {
+            state: pex_core::ipc::VoiceSessionState::Listening,
+            mic_rms: None,
+        },
+    )
+    .await;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines.next_line().await.context("reading stdin")? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "/quit" | "/exit") {
+            break;
+        }
+        if trimmed == "/interrupt" {
+            let _ = send_simple(Some(socket.clone()), DaemonRequest::Interrupt).await;
+            continue;
+        }
+        if trimmed == "/listen" {
+            if let Err(err) = run_listen(Some(socket.clone()), test_synth, false).await {
+                eprintln!("listen error: {err}");
+            }
+            continue;
+        }
+        let _ = send_request(
+            &socket,
+            DaemonRequest::SetVoiceState {
+                state: pex_core::ipc::VoiceSessionState::Speaking,
+                mic_rms: None,
+            },
+        )
+        .await;
+        if let Err(err) = send_request(
+            &socket,
+            DaemonRequest::Speak {
+                text: trimmed.to_owned(),
+                model_id: None,
+                voice: None,
+                speed: None,
+                app_id: Some("pex-voice".into()),
+                coalesce: false,
+                start_chunk: None,
+            },
+        )
+        .await
+        {
+            eprintln!("speak error: {err}");
+        }
+    }
+    let _ = send_request(
+        &socket,
+        DaemonRequest::SetVoiceState {
+            state: pex_core::ipc::VoiceSessionState::Idle,
+            mic_rms: Some(0.0),
+        },
+    )
+    .await;
+    Ok(())
+}
+
 async fn send_simple(socket: Option<PathBuf>, request: DaemonRequest) -> anyhow::Result<()> {
     print_response(send_request(&socket.unwrap_or_else(PexConfig::socket_path), request).await?)
 }
 
 async fn send_request(socket: &Path, request: DaemonRequest) -> anyhow::Result<DaemonResponse> {
+    const IPC_TIMEOUT: Duration = Duration::from_secs(10);
     let mut stream = match UnixStream::connect(socket).await {
         Ok(stream) => stream,
         Err(error)
@@ -684,11 +925,13 @@ async fn send_request(socket: &Path, request: DaemonRequest) -> anyhow::Result<D
                 .with_context(|| format!("connecting to daemon socket {}", socket.display()));
         }
     };
-    write_json_frame(&mut stream, &request)
+    tokio::time::timeout(IPC_TIMEOUT, write_json_frame(&mut stream, &request))
         .await
+        .context("timed out sending daemon request")?
         .context("sending daemon request")?;
-    read_json_frame(&mut stream)
+    tokio::time::timeout(IPC_TIMEOUT, read_json_frame(&mut stream))
         .await
+        .context("timed out reading daemon response")?
         .context("reading daemon response")?
         .ok_or_else(|| anyhow!("daemon closed the connection without responding"))
 }
@@ -697,6 +940,10 @@ fn print_response(response: DaemonResponse) -> anyhow::Result<()> {
     match response {
         DaemonResponse::Ok { message } => {
             println!("{message}");
+            Ok(())
+        }
+        DaemonResponse::Transcript { text, .. } => {
+            println!("{text}");
             Ok(())
         }
         DaemonResponse::Error { message } => bail!("{message}"),
@@ -710,6 +957,10 @@ fn print_response(response: DaemonResponse) -> anyhow::Result<()> {
 fn print_status(status: &DaemonStatus) {
     println!("Daemon:       running (pid {})", status.pid);
     println!("Phase:        {}", status.phase);
+    println!("Voice state:  {}", status.voice_state);
+    if status.mic_rms > 0.0 {
+        println!("Mic RMS:      {:.4}", status.mic_rms);
+    }
     println!(
         "Model:        {}",
         status.loaded_model.as_deref().unwrap_or("none")
@@ -767,10 +1018,11 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
             })?;
         let config = PexConfig::load_or_default().context("loading Pex configuration")?;
         let chosen_model = config.default_model.clone();
-        if show_ui {
-            let _ = spawn_ui(&socket, Some(&chosen_model), false);
-        }
+        // Start/verify daemon BEFORE launching UI so the overlay connects cleanly.
         ensure_daemon(&socket, true).await?;
+        if show_ui && let Err(err) = spawn_ui(&socket, Some(&chosen_model), false) {
+            eprintln!("warning: could not open Pex overlay: {err}");
+        }
         return print_response(
             send_request(
                 &socket,
@@ -803,6 +1055,8 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
             other => return print_response(other),
         },
         TriggerAction::Duck => DaemonRequest::Duck,
+        TriggerAction::Unduck => DaemonRequest::Unduck,
+        TriggerAction::Interrupt => DaemonRequest::Interrupt,
         TriggerAction::Stop => DaemonRequest::Stop,
         TriggerAction::Next => DaemonRequest::NextSentence,
         TriggerAction::Prev => DaemonRequest::PrevSentence,
@@ -1340,16 +1594,46 @@ fn doctor(json: bool) -> anyhow::Result<()> {
         .and_then(|exe| exe.parent().map(|p| p.join("pex-ui")))
         .filter(|p| p.is_file());
     let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let ffmpeg = find_in_path("ffmpeg");
+    let capture_tools: Vec<(&str, bool)> = [
+        "wl-paste", "wl-copy", "wtype", "ydotool", "dotool", "xclip", "xsel", "xdotool", "kdotool",
+    ]
+    .into_iter()
+    .map(|tool| (tool, find_in_path(tool).is_some()))
+    .collect();
+    let models_dir = PexConfig::models_dir();
+    let installed_tts: Vec<String> =
+        pex_core::catalog::installed_models_of_kind(&models_dir, pex_core::catalog::ModelKind::Tts)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+    let installed_stt: Vec<String> =
+        pex_core::catalog::installed_models_of_kind(&models_dir, pex_core::catalog::ModelKind::Stt)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+    let installed_vad: Vec<String> =
+        pex_core::catalog::installed_models_of_kind(&models_dir, pex_core::catalog::ModelKind::Vad)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
     if json {
         let report = serde_json::json!({
             "hardware": hardware,
             "unified_memory_floor_mb": config.unified_memory_floor_mb,
             "recommended_models": recommended.iter().map(|model| serde_json::json!({
-                "id": model.id, "name": model.display_name, "ram_mb": model.estimated_ram_mb,
-                "vram_mb": model.estimated_vram_mb
+                "id": model.id, "name": model.display_name, "kind": model.kind,
+                "ram_mb": model.estimated_ram_mb, "vram_mb": model.estimated_vram_mb
             })).collect::<Vec<_>>(),
+            "installed_models": {
+                "tts": installed_tts,
+                "stt": installed_stt,
+                "vad": installed_vad,
+            },
             "worker": { "sibling": worker_sibling, "path": worker_path },
             "ui_sibling": ui_sibling,
+            "ffmpeg": ffmpeg,
+            "capture_tools": capture_tools.iter().map(|(k, v)| (*k, *v)).collect::<std::collections::BTreeMap<_, _>>(),
             "wayland_display": wayland_display
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1372,6 +1656,10 @@ fn doctor(json: bool) -> anyhow::Result<()> {
             "Unified memory floor: {} MB",
             config.unified_memory_floor_mb
         );
+        println!(
+            "Installed models: TTS={:?}, STT={:?}, VAD={:?}",
+            installed_tts, installed_stt, installed_vad
+        );
         println!("Recommended models:");
         if recommended.is_empty() {
             println!("  (none fit the current free memory)");
@@ -1385,6 +1673,25 @@ fn doctor(json: bool) -> anyhow::Result<()> {
                 "available"
             } else {
                 "not found"
+            }
+        );
+        println!(
+            "ffmpeg (MP3/M4B): {}",
+            ffmpeg
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "not found".into())
+        );
+        let found_tools: Vec<&str> = capture_tools
+            .iter()
+            .filter_map(|(name, ok)| ok.then_some(*name))
+            .collect();
+        println!(
+            "Capture tools: {}",
+            if found_tools.is_empty() {
+                "none".into()
+            } else {
+                found_tools.join(", ")
             }
         );
         println!(

@@ -169,6 +169,25 @@ fn state_label(s: &UiState, phase_label: &str) -> String {
     {
         return phase_label.to_string();
     }
+    match s.status.voice_state {
+        pex_core::ipc::VoiceSessionState::Listening => {
+            if s.status.mic_rms > 0.001 {
+                let pct = (s.status.mic_rms * 100.0).min(100.0).round() as u32;
+                return format!("Listening · mic {pct}%");
+            }
+            return "Listening...".to_string();
+        }
+        pex_core::ipc::VoiceSessionState::Transcribing => {
+            return "Transcribing...".to_string();
+        }
+        pex_core::ipc::VoiceSessionState::WaitingForAgent => {
+            return "Thinking...".to_string();
+        }
+        pex_core::ipc::VoiceSessionState::Interrupting => {
+            return "Interrupting...".to_string();
+        }
+        pex_core::ipc::VoiceSessionState::Speaking | pex_core::ipc::VoiceSessionState::Idle => {}
+    }
     let model = s.status.loaded_model.as_deref().unwrap_or("model");
     if s.status.playback_state.eq_ignore_ascii_case("playing") {
         format!("Speaking · {model}")
@@ -395,12 +414,8 @@ fn stop_playback(s: &mut UiState) {
 }
 
 fn close_overlay(s: &mut UiState, tx: &mut Tx) {
-    // Closing the overlay must also stop the speech: the daemon owns
-    // playback and would otherwise keep talking after this process exits,
-    // with no UI left to stop it from. The action-channel send covers
-    // in-process/test paths; the quit thread in `run_overlay` re-sends Stop
-    // synchronously before exiting so delivery cannot race process death.
-    s.send_action(DaemonRequest::Stop);
+    // Closing the floating HUD only dismisses the UI; playback keeps running
+    // unless the user explicitly presses Stop (`s`), Interrupt, or tray Stop.
     if let Some(quit_tx) = &s.quit_tx {
         let _ = quit_tx.send(());
     }
@@ -409,8 +424,7 @@ fn close_overlay(s: &mut UiState, tx: &mut Tx) {
 
 /// App-level keys: they arrive while nothing has focus, and never steal focus themselves.
 ///
-/// Space play/pause, `s` stop, Escape/`q` stop and close. (No chunk
-/// navigation keys: see the controls comment in `view`.)
+/// Space play/pause, `s` stop, `i` interrupt (barge-in), Escape/`q` close overlay.
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
@@ -427,6 +441,11 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "s" => {
                 stop_playback(s);
+                true
+            }
+            "i" => {
+                s.error = None;
+                s.send_action(DaemonRequest::Interrupt);
                 true
             }
             "q" => {
@@ -477,7 +496,7 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         .child(
             el().key("close")
                 .role("button")
-                .label("Stop and close overlay")
+                .label("Close overlay")
                 .hit()
                 .w(32.0)
                 .h(32.0)
@@ -525,6 +544,16 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         .child(chip("stop", "Stop", "Stop playback", false, |s, _| {
             stop_playback(s);
         }))
+        .child(chip(
+            "interrupt",
+            "Mic",
+            "Interrupt and listen",
+            false,
+            |s, _| {
+                s.error = None;
+                s.send_action(DaemonRequest::Interrupt);
+            },
+        ))
         .child(chip_button("read-sel", "Read", true, |s, _| {
             // Show capture feedback right away; the capture runs on a background thread.
             s.error = None;
@@ -636,51 +665,13 @@ mod tests {
                 unload_in_secs: None,
                 worker_rss_mb: Some(88),
                 speed: 1.0,
+                ..DaemonStatus::default()
             },
             ..Default::default()
         }
     }
 
-    /// Speed clicks persist to the real config.toml; serialize those tests
-    /// and restore the file afterwards (same pattern as the Studio tests).
-    static SPEED_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct SpeedConfigGuard {
-        path: std::path::PathBuf,
-        previous: Option<Vec<u8>>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl SpeedConfigGuard {
-        fn new() -> Self {
-            let lock = SPEED_CONFIG_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let path = pex_core::config::PexConfig::config_path();
-            let previous = std::fs::read(&path).ok();
-            Self {
-                path,
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for SpeedConfigGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(bytes) => {
-                    if let Some(parent) = self.path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&self.path, bytes);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&self.path);
-                }
-            }
-        }
-    }
+    type SpeedConfigGuard = crate::tests::ConfigGuard;
 
     fn runtime(state: UiState) -> Runtime<UiState> {
         Runtime::new(
@@ -796,16 +787,24 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(matches!(rx.try_recv(), Ok(DaemonRequest::Stop)), "s key");
 
-        // Close stops speech AND quits (in that order on the channels).
+        // Close quits the overlay WITHOUT stopping daemon speech.
         let (cx, cy) = rt.find("close").unwrap();
         rt.pointer_down(cx, cy);
         rt.pointer_up(cx, cy);
         rt.frame(1.0 / 60.0);
+        assert!(rx.try_recv().is_err(), "close must not send Stop");
+        assert!(quit_rx.try_recv().is_ok(), "close quits overlay");
+
+        // Mic/Interrupt button sends Interrupt (barge-in) without quitting.
+        let (mx, my) = rt.find("interrupt").expect("interrupt button");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(1.0 / 60.0);
         assert!(
-            matches!(rx.try_recv(), Ok(DaemonRequest::Stop)),
-            "close stops first"
+            matches!(rx.try_recv(), Ok(DaemonRequest::Interrupt)),
+            "interrupt button"
         );
-        assert!(quit_rx.try_recv().is_ok(), "close then quits");
+        assert!(quit_rx.try_recv().is_err(), "interrupt must not quit");
     }
 
     #[test]
@@ -944,9 +943,29 @@ mod tests {
             mods: Mods::default(),
         });
         rt.frame(1.0 / 60.0);
-        // Escape stops speech first, then quits.
-        assert!(matches!(rx.try_recv(), Ok(DaemonRequest::Stop)));
+        // Escape closes the overlay without stopping daemon speech.
+        assert!(rx.try_recv().is_err());
         assert!(quit_rx.try_recv().is_ok());
+
+        // `i` shortcut triggers barge-in Interrupt.
+        rt.key(KeyEvent {
+            key: Key::Text("i".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rx.try_recv(), Ok(DaemonRequest::Interrupt)));
+    }
+
+    #[test]
+    fn state_label_surfaces_voice_mode_states() {
+        let mut s = test_state();
+        s.status.phase = DaemonPhase::Idle;
+        s.status.playback_state = "idle".into();
+        s.status.voice_state = pex_core::ipc::VoiceSessionState::Listening;
+        s.status.mic_rms = 0.25;
+        assert_eq!(state_label(&s, "Idle"), "Listening · mic 25%");
+        s.status.voice_state = pex_core::ipc::VoiceSessionState::Transcribing;
+        assert_eq!(state_label(&s, "Idle"), "Transcribing...");
     }
 
     #[test]

@@ -109,7 +109,17 @@ impl PexConfig {
     pub fn runtime_dir() -> PathBuf {
         dirs::runtime_dir()
             .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .unwrap_or_else(|| {
+                #[cfg(unix)]
+                let suffix = {
+                    // SAFETY: geteuid takes no arguments and cannot fail.
+                    let uid = unsafe { libc::geteuid() };
+                    format!("pex-{uid}")
+                };
+                #[cfg(not(unix))]
+                let suffix = "pex".to_string();
+                std::env::temp_dir().join(suffix)
+            })
             .join("pex")
     }
 
@@ -131,12 +141,51 @@ impl PexConfig {
             toml::from_str(&raw).map_err(|e| PexError::Config(e.to_string()))?;
         migrate_legacy_model_keys(&mut value);
         reject_unknown_config_keys(&value)?;
-        value
+        let config: Self = value
             .try_into()
-            .map_err(|e: toml::de::Error| PexError::Config(e.to_string()))
+            .map_err(|e: toml::de::Error| PexError::Config(e.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.default_model.trim().is_empty() {
+            return Err(PexError::Config("default_model must not be empty".into()));
+        }
+        if !self.default_speed.is_finite() || self.default_speed <= 0.0 || self.default_speed > 4.0
+        {
+            return Err(PexError::Config(format!(
+                "default_speed must be in (0.0, 4.0], got {}",
+                self.default_speed
+            )));
+        }
+        if self.idle_unload_secs == 0 {
+            return Err(PexError::Config(
+                "idle_unload_secs must be greater than 0".into(),
+            ));
+        }
+        if self.audio_drop_secs == 0 {
+            return Err(PexError::Config(
+                "audio_drop_secs must be greater than 0".into(),
+            ));
+        }
+        if self.burst_short_max_chars == 0
+            || self.burst_long_window_chars < self.burst_short_max_chars
+        {
+            return Err(PexError::Config(
+                "burst_short_max_chars must be > 0 and <= burst_long_window_chars".into(),
+            ));
+        }
+        if self.max_cpu_threads == Some(0) {
+            return Err(PexError::Config(
+                "max_cpu_threads must be >= 1 when set".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        self.validate()?;
         let raw = toml::to_string_pretty(self).map_err(|e| PexError::Config(e.to_string()))?;
         atomic_write(path, raw.as_bytes())
     }

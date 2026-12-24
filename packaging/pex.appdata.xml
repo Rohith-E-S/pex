@@ -3,8 +3,8 @@
      appstream validation disabled (see scripts/build-appimage.sh), so this file is
      data for software centers rather than a build-time validation gate. -->
 <component type="desktop-application">
-  <id>pex.desktop</id>
-  <name>Pex Studio</name>
+  <id>io.github.rohith_e_s.pex</id>
+  <name>Pex</name>
   <summary>Local-first text-to-speech reader</summary>
   <description>
     <p>
@@ -13,9 +13,10 @@
       MCP server, and an OpenAI-compatible speech API.
     </p>
   </description>
-  <developer>
+  <developer id="io.github.rohith_e_s">
     <name>Rohith-E-S</name>
   </developer>
+  <content_rating type="oars-1.1" />
   <launchable type="desktop-id">pex.desktop</launchable>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>

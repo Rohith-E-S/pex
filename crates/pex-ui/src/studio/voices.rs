@@ -23,11 +23,16 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     // Show only voices this machine can use by default; uninstalled models
     // are one toggle away so the list never starts as a wall of dead choices.
     let show_all = s.voices_show_all || installed.is_empty();
-    let shown_models: Vec<&ModelSpec> = catalog
+    let tts_models: Vec<&ModelSpec> = catalog
         .iter()
+        .filter(|model| model.kind == pex_core::catalog::ModelKind::Tts)
+        .collect();
+    let shown_models: Vec<&ModelSpec> = tts_models
+        .iter()
+        .copied()
         .filter(|model| show_all || installed.contains(&model.id))
         .collect();
-    let hidden_models = catalog.len().saturating_sub(shown_models.len());
+    let hidden_models = tts_models.len().saturating_sub(shown_models.len());
 
     let mut voice_rows = col().w_full().gap(6.0);
     for model in &shown_models {

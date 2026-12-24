@@ -8,12 +8,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 /// Cooperative cancellation flag shared with a long-running download/export.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl CancelToken {
@@ -23,10 +24,23 @@ impl CancelToken {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn shares_flag_with(&self, other: &Self) -> bool {
@@ -49,10 +63,14 @@ impl JobRegistry {
     pub fn register(&self, job_id: impl Into<String>) -> JobHandle {
         let job_id = job_id.into();
         let token = CancelToken::new();
-        self.jobs
+        let previous = self
+            .jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(job_id.clone(), token.clone());
+        if let Some(prev) = previous {
+            prev.cancel();
+        }
         JobHandle {
             job_id,
             token,
@@ -144,7 +162,7 @@ pub async fn install_model(spec: &ModelSpec, models_root: &Path) -> Result<()> {
 }
 
 /// Download a model's artifacts, aborting cleanly (and removing the partial file)
-/// when `token` is cancelled.
+/// when `token` is cancelled or on any stream/write error.
 pub async fn install_model_cancellable(
     spec: &ModelSpec,
     models_root: &Path,
@@ -152,8 +170,9 @@ pub async fn install_model_cancellable(
 ) -> Result<()> {
     if spec.artifacts.is_empty() {
         return Err(PexError::Config(format!(
-            "model '{}' requires Python/uv sidecar (Phase 4)",
-            spec.id
+            "model '{}' requires a Python/uv sidecar; run `pex models setup-worker {}`",
+            spec.id,
+            spec.engine.worker_slug().unwrap_or("python")
         )));
     }
     if token.is_cancelled() {
@@ -161,9 +180,6 @@ pub async fn install_model_cancellable(
     }
     let dir = spec.model_dir(models_root);
     tokio::fs::create_dir_all(&dir).await?;
-    // Overall timeout is a generous backstop for a stalled transfer (the
-    // cancel token is the primary interrupt); connect timeout bounds the
-    // initial connection attempt.
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(3600))
@@ -180,8 +196,6 @@ pub async fn install_model_cancellable(
             if existing_file_is_valid(&dest, art.sha256.as_deref()).await? {
                 continue;
             }
-            // Corrupt (hash mismatch) or empty: discard and re-download
-            // rather than blindly trusting whatever is on disk.
             tokio::fs::remove_file(&dest).await?;
         }
         if let Some(parent) = dest.parent() {
@@ -203,28 +217,32 @@ pub async fn install_model_cancellable(
 
         let mut file = tokio::fs::File::create(&tmp).await?;
         let mut hasher = Sha256::new();
-        loop {
-            if token.is_cancelled() {
-                drop(file);
-                let _ = tokio::fs::remove_file(&tmp).await;
-                remove_partial_files(&dir).await?;
-                return Err(cancelled(&spec.id));
+        let download_res: Result<()> = async {
+            loop {
+                let chunk = tokio::select! {
+                    biased;
+                    () = token.cancelled() => return Err(cancelled(&spec.id)),
+                    result = resp.chunk() => result
+                        .map_err(|e| PexError::Worker(format!("stream read error: {e}")))?,
+                };
+                let Some(chunk) = chunk else { break };
+                hasher.update(&chunk);
+                file.write_all(&chunk).await?;
             }
-            // Poll for cancellation while waiting on the next chunk, so a
-            // stalled chunk read is interrupted promptly instead of only
-            // being noticed once the next chunk arrives.
-            let chunk = tokio::select! {
-                biased;
-                _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
-                result = resp.chunk() => result
-                    .map_err(|e| PexError::Worker(format!("stream read error: {e}")))?,
-            };
-            let Some(chunk) = chunk else { break };
-            hasher.update(&chunk);
-            file.write_all(&chunk).await?;
+            file.flush().await?;
+            file.sync_all().await?;
+            Ok(())
         }
-        file.flush().await?;
+        .await;
         drop(file);
+
+        if let Err(err) = download_res {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            if token.is_cancelled() {
+                let _ = remove_partial_files(&dir).await;
+            }
+            return Err(err);
+        }
 
         if token.is_cancelled() {
             let _ = tokio::fs::remove_file(&tmp).await;
@@ -261,8 +279,7 @@ fn part_tmp_path(dest: &Path) -> PathBuf {
 }
 
 /// Whether an existing destination file can be trusted: with an expected
-/// sha256, the file's hash must match (which also covers its size — the
-/// catalog carries no separate size field); without one, at least the file
+/// sha256, the file's hash must match; without one, at least the file
 /// must be non-empty.
 async fn existing_file_is_valid(dest: &Path, expected_sha256: Option<&str>) -> Result<bool> {
     match expected_sha256 {
@@ -272,17 +289,24 @@ async fn existing_file_is_valid(dest: &Path, expected_sha256: Option<&str>) -> R
 }
 
 async fn file_matches_sha256(path: &Path, expected: &str) -> Result<bool> {
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).await?;
-        if read == 0 {
-            break;
+    let path = path.to_path_buf();
+    let expected = expected.to_string();
+    tokio::task::spawn_blocking(move || -> Result<bool> {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(&path)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
         }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected))
+        Ok(hex::encode(hasher.finalize()).eq_ignore_ascii_case(&expected))
+    })
+    .await
+    .map_err(|e| PexError::Worker(format!("hash task failed: {e}")))?
 }
 
 /// Delete leftover `*.part` files (partial downloads) in a model directory,
@@ -340,10 +364,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pex-uninstall-test-{}", std::process::id()));
         let spec = find_model("kokoro-82m-int8").unwrap();
         let dir = spec.model_dir(&root);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("model_quantized.onnx"), b"stub").unwrap();
-        std::fs::create_dir_all(dir.join("voices")).unwrap();
-        std::fs::write(dir.join("voices/af_heart.bin"), b"stub").unwrap();
+        for art in &spec.artifacts {
+            let path = dir.join(&art.filename);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, b"stub").unwrap();
+        }
         assert!(spec.is_installed(&root));
 
         uninstall_model(&spec, &root).unwrap();

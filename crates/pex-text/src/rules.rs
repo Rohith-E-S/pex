@@ -82,9 +82,9 @@ impl RulesConfig {
                 Err(err) => {
                     warnings.push(format!("invalid regex pattern {:?}: {err}", rule.pattern));
                 }
-                Ok(compiled) if compiled.shortest_match("") == Some(0) => {
+                Ok(compiled) if matches_zero_width(&compiled) => {
                     warnings.push(format!(
-                        "regex pattern {:?} matches empty text and would blow up output size; it is skipped",
+                        "regex pattern {:?} matches empty positions and would blow up output size; it is skipped",
                         rule.pattern
                     ));
                 }
@@ -158,6 +158,15 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+fn matches_zero_width(regex: &Regex) -> bool {
+    if regex.shortest_match("") == Some(0) {
+        return true;
+    }
+    // Catch assertions such as `\b`, `^`, `$` that return None on `""`
+    // yet match 0-length positions inside real text.
+    regex.find_iter("a b 1").any(|m| m.is_empty())
+}
+
 /// Build the regex for a literal pattern, anchoring with `\b` only where the
 /// pattern edge is a word character — `\bc\+\+\b` could never match "c++",
 /// but `\bc\+\+` can.
@@ -178,8 +187,10 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// Compile (or reuse) a pronunciation regex. Invalid patterns cache as `None`
-/// and are skipped by callers; see [`RulesConfig::validate`].
+const MAX_REGEX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RULE_CACHE_ENTRIES: usize = 128;
+
+/// Compile (or reuse) a pronunciation regex with bounded compiled size.
 fn compiled_regex(pattern: &str, case_sensitive: bool) -> Option<Regex> {
     REGEX_CACHE.with(|cache| {
         let key = (pattern.to_owned(), case_sensitive);
@@ -188,15 +199,55 @@ fn compiled_regex(pattern: &str, case_sensitive: bool) -> Option<Regex> {
         }
         let compiled = RegexBuilder::new(pattern)
             .case_insensitive(!case_sensitive)
+            .size_limit(MAX_REGEX_BYTES)
+            .dfa_size_limit(MAX_REGEX_BYTES)
             .build()
             .ok();
         let mut cache = cache.borrow_mut();
-        if cache.len() >= 512 {
+        if cache.len() >= MAX_RULE_CACHE_ENTRIES {
             cache.clear();
         }
         cache.insert(key, compiled.clone());
         compiled
     })
+}
+
+fn replace_all_capped(
+    compiled: &Regex,
+    input: &str,
+    replacement: &str,
+    is_regex: bool,
+    max_output_bytes: usize,
+) -> Option<String> {
+    if is_regex && matches_zero_width(compiled) {
+        return None;
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut last_end = 0;
+    for caps in compiled.captures_iter(input) {
+        let m = caps.get(0)?;
+        if is_regex && m.is_empty() {
+            return None;
+        }
+        out.push_str(&input[last_end..m.start()]);
+        let mut expanded = String::new();
+        if is_regex {
+            caps.expand(replacement, &mut expanded);
+        } else {
+            expanded.push_str(replacement);
+        }
+        if out.len().saturating_add(expanded.len()) > max_output_bytes {
+            return None;
+        }
+        out.push_str(&expanded);
+        last_end = m.end();
+    }
+    let tail = &input[last_end..];
+    if out.len().saturating_add(tail.len()) > max_output_bytes {
+        return None;
+    }
+    out.push_str(tail);
+    Some(out)
 }
 
 pub fn prepare_speech(
@@ -212,8 +263,8 @@ pub fn prepare_speech(
                 .app_rules
                 .iter()
                 .filter(|r| {
-                    !r.app_id_contains.trim().is_empty()
-                        && id.contains(&r.app_id_contains.to_lowercase())
+                    let needle = r.app_id_contains.trim().to_lowercase();
+                    !needle.is_empty() && id.contains(&needle)
                 })
                 .collect()
         })
@@ -223,8 +274,6 @@ pub fn prepare_speech(
     let mut voice = None;
     let mut speed = None;
     for rule in matched {
-        // Empty strings are treated as absent so a later blank rule cannot
-        // clobber a real value set by an earlier rule.
         if let Some(value) = &rule.model_id
             && !value.trim().is_empty()
         {
@@ -235,7 +284,10 @@ pub fn prepare_speech(
         {
             voice = Some(value.clone());
         }
-        if let Some(value) = rule.speed {
+        if let Some(value) = rule.speed
+            && value.is_finite()
+            && value > 0.0
+        {
             speed = Some(value);
         }
         if let Some(value) = rule.code_block_mode {
@@ -246,8 +298,13 @@ pub fn prepare_speech(
         }
     }
     let mut cleaned_text = apply_default_hygiene(raw, &hygiene);
+    // Guard against cascading exponential expansion across sequential rules.
+    let max_output_bytes = cleaned_text
+        .len()
+        .saturating_mul(16)
+        .clamp(64 * 1024, 16 * 1024 * 1024);
     for rule in &rules.pronunciations {
-        if rule.pattern.is_empty() {
+        if rule.pattern.trim().is_empty() {
             continue;
         }
         let pattern = if rule.is_regex {
@@ -255,22 +312,16 @@ pub fn prepare_speech(
         } else {
             literal_pattern(&rule.pattern)
         };
-        if let Some(compiled) = compiled_regex(&pattern, rule.case_sensitive) {
-            // Patterns matching empty text (e.g. `(?:)`, `x*`) would emit the
-            // replacement at every position and blow up the output size.
-            if rule.is_regex && compiled.shortest_match("") == Some(0) {
-                continue;
-            }
-            cleaned_text = if rule.is_regex {
-                compiled
-                    .replace_all(&cleaned_text, rule.replacement.as_str())
-                    .into_owned()
-            } else {
-                // Literal rules: `$` in the replacement is text, not a capture reference.
-                compiled
-                    .replace_all(&cleaned_text, regex::NoExpand(rule.replacement.as_str()))
-                    .into_owned()
-            };
+        if let Some(compiled) = compiled_regex(&pattern, rule.case_sensitive)
+            && let Some(replaced) = replace_all_capped(
+                &compiled,
+                &cleaned_text,
+                rule.replacement.as_str(),
+                rule.is_regex,
+                max_output_bytes,
+            )
+        {
+            cleaned_text = replaced;
         }
     }
     PreparedSpeech {

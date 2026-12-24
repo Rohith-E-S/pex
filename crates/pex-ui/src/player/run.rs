@@ -105,16 +105,10 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
 
         let pill_quit = pill.clone();
         let app_quit = app.handle();
-        let socket_for_quit = socket_for_poll.clone();
         std::thread::spawn(move || {
             if quit_rx.recv().is_ok() {
-                // Stop speech synchronously BEFORE quitting: the action
-                // channel races process exit, and the daemon would keep
-                // playing with no overlay left to control it. Stop is
-                // idempotent; a dead daemon just fails the connect fast.
-                // The model itself is left loaded and offloads via the
-                // daemon's normal idle timeout.
-                let _ = send_sync_request(&socket_for_quit, &DaemonRequest::Stop);
+                // Closing the floating HUD only dismisses the UI; playback is
+                // controlled explicitly via Stop / Interrupt / tray / CLI.
                 pill_quit.hide();
                 app_quit.quit();
             }
@@ -260,7 +254,7 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                             true
                         });
                     }
-                    Ok(DaemonResponse::Ok { .. }) => {}
+                    Ok(DaemonResponse::Ok { .. } | DaemonResponse::Transcript { .. }) => {}
                     Err(_) => {
                         failures += 1;
                         if failures >= 12 {

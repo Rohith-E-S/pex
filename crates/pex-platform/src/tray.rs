@@ -26,21 +26,32 @@ use zbus::{
 const SNI_PATH: &str = "/StatusNotifierItem";
 const MENU_PATH: &str = "/MenuBar";
 const DAEMON_CALL_TIMEOUT: Duration = Duration::from_secs(2);
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
-const WATCHER_RETRY_TICKS: u32 = 4;
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const WATCHER_RETRY_TICKS: u32 = 10;
 const ICON_SIZE: i32 = 22;
 
 type IconPixmap = (i32, i32, Vec<u8>);
 type ToolTip = (String, Vec<IconPixmap>, String, String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TrayState {
+    #[default]
+    Idle,
+    Playing,
+    Paused,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct TrayView {
     speaking: bool,
     paused: bool,
+    state: TrayState,
 }
 
 impl TrayView {
     fn from_status(status: &pex_core::ipc::DaemonStatus) -> Self {
+        let error = matches!(status.phase, pex_core::ipc::DaemonPhase::Error(_));
         let paused = status.phase == pex_core::ipc::DaemonPhase::Paused
             || status.playback_state.eq_ignore_ascii_case("paused");
         let phase_active = matches!(
@@ -53,9 +64,20 @@ impl TrayView {
         );
         let playback_active = status.playback_state.eq_ignore_ascii_case("playing")
             || status.playback_state.eq_ignore_ascii_case("paused");
+        let speaking = paused || phase_active || playback_active;
+        let state = if error {
+            TrayState::Error
+        } else if paused {
+            TrayState::Paused
+        } else if speaking {
+            TrayState::Playing
+        } else {
+            TrayState::Idle
+        };
         Self {
-            speaking: paused || phase_active || playback_active,
+            speaking,
             paused,
+            state,
         }
     }
 }
@@ -132,15 +154,15 @@ where
     OwnedValue::try_from(value.into()).expect("tray property value converts to OwnedValue")
 }
 
-/// Generate a small ARGB32 waveform icon. Active speech is bright green;
-/// idle is a dim gray so the icon stays visible without demanding attention.
-fn icon_pixmaps(active: bool) -> Vec<IconPixmap> {
+/// Generate a small ARGB32 waveform icon colored by daemon state.
+fn icon_pixmaps(state: TrayState) -> Vec<IconPixmap> {
     let size = ICON_SIZE;
     let mut pixels = vec![0u8; (size * size * 4) as usize];
-    let (alpha, r, g, b) = if active {
-        (0xffu8, 0x30u8, 0xd1u8, 0x58u8)
-    } else {
-        (0x99u8, 0x8au8, 0x8fu8, 0x8cu8)
+    let (alpha, r, g, b) = match state {
+        TrayState::Playing => (0xffu8, 0x30u8, 0xd1u8, 0x58u8), // green
+        TrayState::Paused => (0xffu8, 0xffu8, 0xd6u8, 0x0au8),  // amber
+        TrayState::Error => (0xffu8, 0xffu8, 0x45u8, 0x3au8),   // red
+        TrayState::Idle => (0x99u8, 0x8au8, 0x8fu8, 0x8cu8),    // dim gray
     };
     let heights = [8, 13, 18, 13, 8];
     for (index, height) in heights.into_iter().enumerate() {
@@ -183,32 +205,48 @@ fn menu_props(view: TrayView, id: i32) -> HashMap<String, OwnedValue> {
     props
 }
 
+fn filter_props(
+    mut props: HashMap<String, OwnedValue>,
+    property_names: &[String],
+) -> HashMap<String, OwnedValue> {
+    if !property_names.is_empty() {
+        props.retain(|key, _| property_names.iter().any(|name| name == key));
+    }
+    props
+}
+
 type MenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
 
 fn menu_node(value: (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) -> OwnedValue {
     OwnedValue::try_from(Structure::from(value)).expect("menu node converts to variant")
 }
 
-fn menu_layout(view: TrayView) -> MenuNode {
+fn menu_layout(view: TrayView, property_names: &[String]) -> MenuNode {
     let children = MENU_IDS
         .into_iter()
-        .map(|id| menu_node((id, menu_props(view, id), Vec::<OwnedValue>::new())))
+        .map(|id| {
+            menu_node((
+                id,
+                filter_props(menu_props(view, id), property_names),
+                Vec::<OwnedValue>::new(),
+            ))
+        })
         .collect();
-    let root_props = HashMap::new();
-    (0, root_props, children)
+    let mut root_props = HashMap::new();
+    root_props.insert("children-display".into(), own("submenu"));
+    (0, filter_props(root_props, property_names), children)
 }
 
 fn tooltip(view: TrayView) -> ToolTip {
-    let state = if view.paused {
-        "Paused"
-    } else if view.speaking {
-        "Playing"
-    } else {
-        "Idle"
+    let state = match view.state {
+        TrayState::Paused => "Paused",
+        TrayState::Playing => "Playing",
+        TrayState::Error => "Error",
+        TrayState::Idle => "Idle",
     };
     (
         String::new(),
-        icon_pixmaps(view.speaking),
+        icon_pixmaps(view.state),
         "Pex".into(),
         state.into(),
     )
@@ -252,7 +290,7 @@ impl TrayItem {
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<IconPixmap> {
-        icon_pixmaps(self.shared.snapshot().speaking)
+        icon_pixmaps(self.shared.snapshot().state)
     }
 
     #[zbus(property)]
@@ -318,7 +356,7 @@ impl TrayItem {
     async fn new_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
     #[zbus(signal)]
-    async fn new_status(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+    async fn new_status(emitter: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn new_tool_tip(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
@@ -379,19 +417,32 @@ impl TrayMenu {
     }
 
     #[zbus(out_args("revision", "layout"))]
-    fn get_layout(&self, parent_id: i32, _recursion_depth: i32) -> fdo::Result<(u32, MenuNode)> {
+    fn get_layout(
+        &self,
+        parent_id: i32,
+        _recursion_depth: i32,
+        property_names: Vec<String>,
+    ) -> fdo::Result<(u32, MenuNode)> {
         let view = self.shared.snapshot();
         let revision = self.shared.menu_revision.load(Ordering::SeqCst);
         if parent_id == 0 {
-            Ok((revision, menu_layout(view)))
+            Ok((revision, menu_layout(view, &property_names)))
         } else if MENU_IDS.contains(&parent_id) {
             Ok((
                 revision,
-                (parent_id, menu_props(view, parent_id), Vec::new()),
+                (
+                    parent_id,
+                    filter_props(menu_props(view, parent_id), &property_names),
+                    Vec::new(),
+                ),
             ))
         } else {
             Ok((revision, (parent_id, HashMap::new(), Vec::new())))
         }
+    }
+
+    fn about_to_show(&self, _id: i32) -> fdo::Result<bool> {
+        Ok(false)
     }
 
     #[zbus(out_args("properties"))]
@@ -410,15 +461,14 @@ impl TrayMenu {
         };
         ids.into_iter()
             .map(|id| {
-                let mut props = if id == 0 {
-                    HashMap::new()
+                let props = if id == 0 {
+                    let mut root = HashMap::new();
+                    root.insert("children-display".into(), own("submenu"));
+                    root
                 } else {
                     menu_props(view, id)
                 };
-                if !property_names.is_empty() {
-                    props.retain(|key, _| property_names.iter().any(|name| name == key));
-                }
-                (id, props)
+                (id, filter_props(props, &property_names))
             })
             .collect()
     }
@@ -436,21 +486,25 @@ impl TrayMenu {
         event_id: String,
         _data: OwnedValue,
         _timestamp: u32,
-    ) -> fdo::Result<u32> {
+    ) -> fdo::Result<()> {
         if event_id != "clicked" {
-            return Ok(0);
+            return Ok(());
         }
         match id {
             1 => {
                 let shared = Arc::clone(&self.shared);
                 tokio::spawn(async move {
-                    let _ = shared.toggle_pause().await;
+                    if let Err(error) = shared.toggle_pause().await {
+                        eprintln!("pex-tray: pause/resume failed: {error}");
+                    }
                 });
             }
             2 => {
                 let shared = Arc::clone(&self.shared);
                 tokio::spawn(async move {
-                    let _ = shared.stop().await;
+                    if let Err(error) = shared.stop().await {
+                        eprintln!("pex-tray: stop failed: {error}");
+                    }
                 });
             }
             3..=5 => {
@@ -469,7 +523,7 @@ impl TrayMenu {
             }
             _ => {}
         }
-        Ok(0)
+        Ok(())
     }
 
     #[zbus(signal)]
@@ -533,7 +587,7 @@ async fn emit_state_signals(connection: &Connection, revision: u32) {
     {
         let _ = TrayItem::new_icon(iface.signal_emitter()).await;
         let _ = TrayItem::new_tool_tip(iface.signal_emitter()).await;
-        let _ = TrayItem::new_status(iface.signal_emitter()).await;
+        let _ = TrayItem::new_status(iface.signal_emitter(), "Active").await;
     }
     if let Ok(iface) = connection
         .object_server()
@@ -629,24 +683,33 @@ mod tests {
 
     #[test]
     fn menu_label_switches_between_pause_and_resume() {
-        let playing = menu_layout(TrayView {
-            speaking: true,
-            paused: false,
-        });
+        let playing = menu_layout(
+            TrayView {
+                speaking: true,
+                paused: false,
+                state: TrayState::Playing,
+            },
+            &[],
+        );
         let pause_node = &playing.2[0];
         let Value::Structure(pause_struct) = &**pause_node else {
             panic!("menu child must be a struct variant");
         };
         assert_eq!(pause_struct.fields()[0], Value::I32(1));
 
-        let paused = menu_layout(TrayView {
-            speaking: true,
-            paused: true,
-        });
+        let paused = menu_layout(
+            TrayView {
+                speaking: true,
+                paused: true,
+                state: TrayState::Paused,
+            },
+            &[],
+        );
         let props = menu_props(
             TrayView {
                 speaking: true,
                 paused: true,
+                state: TrayState::Paused,
             },
             1,
         );
@@ -655,7 +718,8 @@ mod tests {
             menu_props(
                 TrayView {
                     speaking: true,
-                    paused: false
+                    paused: false,
+                    state: TrayState::Playing,
                 },
                 1
             )["label"],
@@ -665,11 +729,22 @@ mod tests {
     }
 
     #[test]
-    fn idle_icon_differs_from_active_icon() {
-        assert_ne!(icon_pixmaps(false), icon_pixmaps(true));
-        assert_eq!(icon_pixmaps(true)[0].0, ICON_SIZE);
+    fn state_icons_are_distinct_and_sized() {
+        assert_ne!(
+            icon_pixmaps(TrayState::Idle),
+            icon_pixmaps(TrayState::Playing)
+        );
+        assert_ne!(
+            icon_pixmaps(TrayState::Playing),
+            icon_pixmaps(TrayState::Paused)
+        );
+        assert_ne!(
+            icon_pixmaps(TrayState::Playing),
+            icon_pixmaps(TrayState::Error)
+        );
+        assert_eq!(icon_pixmaps(TrayState::Playing)[0].0, ICON_SIZE);
         assert_eq!(
-            icon_pixmaps(true)[0].2.len(),
+            icon_pixmaps(TrayState::Playing)[0].2.len(),
             (ICON_SIZE * ICON_SIZE * 4) as usize
         );
     }
@@ -782,8 +857,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let (_revision, layout): (u32, MenuNode) =
-            menu.call("GetLayout", &(0i32, -1i32)).await.unwrap();
+        let (_revision, layout): (u32, MenuNode) = menu
+            .call("GetLayout", &(0i32, -1i32, Vec::<String>::new()))
+            .await
+            .unwrap();
         assert_eq!(layout.0, 0);
         assert_eq!(layout.2.len(), MENU_IDS.len());
 

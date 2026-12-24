@@ -1,3 +1,9 @@
+pub mod input;
+pub mod vad;
+
+pub use input::{AudioInput, AudioInputRing, INPUT_TARGET_SAMPLE_RATE};
+pub use vad::{EnergyVad, VadConfig, VadEvent, VoiceActivityDetector, frame_rms};
+
 use std::{
     collections::HashSet,
     fmt,
@@ -7,7 +13,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -291,6 +297,7 @@ fn atomic_export_temp_path(path: &Path) -> Result<PathBuf> {
 fn finish_atomic_export(temp: PathBuf, path: &Path, result: Result<()>) -> Result<()> {
     match result {
         Ok(()) => std::fs::rename(&temp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
             PexError::Audio(format!("failed to save export to {}: {e}", path.display()))
         }),
         Err(error) => {
@@ -434,12 +441,10 @@ where
         ],
         write_samples,
     );
-    let cleanup_result = std::fs::remove_file(&metadata_path).map_err(|error| {
-        PexError::Audio(format!(
-            "failed to remove temporary ffmetadata file: {error}"
-        ))
-    });
-    result.and(cleanup_result)
+    if let Err(error) = std::fs::remove_file(&metadata_path) {
+        tracing::warn!("failed to remove temporary ffmetadata file: {error}");
+    }
+    result
 }
 
 fn write_temp_metadata(contents: &str) -> Result<PathBuf> {
@@ -539,15 +544,29 @@ where
                 tail
             })
         });
-        let status = match child.wait() {
-            Ok(status) => status,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = writer_thread.map(|thread| thread.join());
-                let _ = stderr_thread.map(|thread| thread.join());
-                return Err(PexError::Audio(format!(
-                    "failed while waiting for ffmpeg: {error}"
-                )));
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = writer_thread.map(|thread| thread.join());
+                    let _ = stderr_thread.map(|thread| thread.join());
+                    return Err(PexError::Audio("ffmpeg timed out after 300s".into()));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = writer_thread.map(|thread| thread.join());
+                    let _ = stderr_thread.map(|thread| thread.join());
+                    return Err(PexError::Audio(format!(
+                        "failed while waiting for ffmpeg: {error}"
+                    )));
+                }
             }
         };
         let stderr = stderr_thread
@@ -609,7 +628,9 @@ pub struct AudioSegment {
     pub samples: Vec<f32>,
 }
 
-/// Linearly resample mono audio. Samples are treated as points at uniform intervals.
+/// Resample mono audio using a Blackman-windowed sinc filter to prevent
+/// aliasing and imaging (especially on 22.05 kHz <-> 24/48 kHz TTS output).
+/// Tiny inputs (<= 8 samples) use linear interpolation to avoid boundary ringing.
 pub fn resample_mono(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
     if from_rate == to_rate || samples.is_empty() || from_rate == 0 || to_rate == 0 {
         return samples.to_vec();
@@ -617,20 +638,70 @@ pub fn resample_mono(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
     if samples.len() == 1 {
         return samples.to_vec();
     }
-    let out_len = (((samples.len() - 1) as u128 * to_rate as u128) / from_rate as u128 + 1)
+    let ratio = to_rate as f64 / from_rate as f64;
+    if samples.len() <= 8 {
+        let out_len = (((samples.len() - 1) as u128 * to_rate as u128) / from_rate as u128 + 1)
+            .min(usize::MAX as u128) as usize;
+        return (0..out_len)
+            .map(|i| {
+                let src = i as f64 / ratio;
+                let lo = (src.floor() as usize).min(samples.len() - 1);
+                let hi = (lo + 1).min(samples.len() - 1);
+                let frac = (src - lo as f64) as f32;
+                samples[lo] + (samples[hi] - samples[lo]) * frac
+            })
+            .collect();
+    }
+
+    let out_len = (((samples.len() as u128 * to_rate as u128) + (from_rate as u128 / 2))
+        / from_rate as u128)
+        .max(1)
         .min(usize::MAX as u128) as usize;
-    (0..out_len)
-        .map(|i| {
-            let src = i as f64 * from_rate as f64 / to_rate as f64;
-            let lo = (src.floor() as usize).min(samples.len() - 1);
-            let hi = (lo + 1).min(samples.len() - 1);
-            let frac = (src - lo as f64) as f32;
-            samples[lo] + (samples[hi] - samples[lo]) * frac
-        })
-        .collect()
+    // Low-pass cutoff <= 0.45 * min(from_rate, to_rate) suppresses aliasing.
+    let cutoff = 0.90_f64.min(0.90 * ratio);
+    let half_taps: isize = 8;
+    let window_radius = half_taps as f64;
+    let pi = std::f64::consts::PI;
+
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src = i as f64 / ratio;
+        let center = src.floor() as isize;
+        let mut acc = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
+        for k in (center - half_taps + 1)..=(center + half_taps) {
+            if k < 0 || k as usize >= samples.len() {
+                continue;
+            }
+            let x = src - k as f64;
+            if x.abs() >= window_radius {
+                continue;
+            }
+            let sx = cutoff * x;
+            let sinc = if sx.abs() < 1e-8 {
+                1.0
+            } else {
+                (pi * sx).sin() / (pi * sx)
+            };
+            // Blackman window over [-window_radius, +window_radius].
+            let u = (x + window_radius) / (2.0 * window_radius);
+            let win = 0.42 - 0.5 * (2.0 * pi * u).cos() + 0.08 * (4.0 * pi * u).cos();
+            let w = sinc * win;
+            acc += samples[k as usize] as f64 * w;
+            weight_sum += w;
+        }
+        let val = if weight_sum.abs() > 1e-12 {
+            (acc / weight_sum) as f32
+        } else {
+            0.0
+        };
+        out.push(if val.is_finite() { val } else { 0.0 });
+    }
+    out
 }
 
-/// WSOLA-style overlap-add stretch for bridging buffered audio at a new playback speed.
+/// WSOLA overlap-add time-stretch using Hann crossfade, normalized
+/// cross-correlation, and a >=16.7 ms search range to cover male pitch periods.
 /// A speed above 1 shortens the audio; a speed below 1 lengthens it.
 pub fn wsola_time_stretch(samples: &[f32], sample_rate: u32, speed: f32) -> Vec<f32> {
     if samples.is_empty() {
@@ -644,19 +715,22 @@ pub fn wsola_time_stretch(samples: &[f32], sample_rate: u32, speed: f32) -> Vec<
     if (speed - 1.0).abs() < f32::EPSILON {
         return samples.to_vec();
     }
-    let window = ((sample_rate.max(1) as usize / 50).max(32)).min(samples.len());
+    let sr = sample_rate.max(1) as usize;
+    let window = ((sr / 40).max(64)).min(samples.len());
     let overlap = (window / 2).max(1);
     let synth_hop = window.saturating_sub(overlap).max(1);
     let analysis_hop = (synth_hop as f32 * speed).round().max(1.0) as usize;
     if samples.len() <= window || overlap < 2 {
-        let target = ((samples.len() as f64 / speed as f64).round() as usize).max(1);
-        return resample_mono(samples, samples.len() as u32, target as u32);
+        // Avoid pitch-shifting short clips; return copy as-is.
+        return samples.to_vec();
     }
-    let search = ((sample_rate.max(1) as usize) / 200).max(1);
+    // ~16.7 ms covers fundamental pitch periods down to ~60 Hz.
+    let search = (sr / 60).max(1);
     let capacity = ((samples.len() as f64 / speed as f64).ceil() as usize).saturating_add(window);
     let mut out = Vec::with_capacity(capacity);
     out.extend_from_slice(&samples[..window]);
     let mut previous = 0usize;
+    let pi = std::f32::consts::PI;
     loop {
         let expected = previous.saturating_add(analysis_hop);
         if expected.saturating_add(window) > samples.len() {
@@ -664,22 +738,35 @@ pub fn wsola_time_stretch(samples: &[f32], sample_rate: u32, speed: f32) -> Vec<
         }
         let start = expected.saturating_sub(search).max(previous + 1);
         let end = expected.saturating_add(search).min(samples.len() - window);
+        let out_start = out.len() - overlap;
         let mut best = expected.min(samples.len() - window);
         let mut best_score = f64::NEG_INFINITY;
+        let mut ref_energy = 0.0f64;
+        for j in (0..overlap).step_by(2) {
+            let v = out[out_start + j] as f64;
+            ref_energy += v * v;
+        }
         for candidate in start..=end.max(start) {
-            let mut score = 0.0f64;
-            for j in 0..overlap {
-                score += out[out.len() - overlap + j] as f64 * samples[candidate + j] as f64;
+            let mut dot = 0.0f64;
+            let mut cand_energy = 0.0f64;
+            for j in (0..overlap).step_by(2) {
+                let a = out[out_start + j] as f64;
+                let b = samples[candidate + j] as f64;
+                dot += a * b;
+                cand_energy += b * b;
             }
+            let denom = (ref_energy * cand_energy).sqrt();
+            let score = if denom > 1e-12 { dot / denom } else { 0.0 };
             if score > best_score {
                 best_score = score;
                 best = candidate;
             }
         }
-        let out_start = out.len() - overlap;
+        // Raised-cosine (Hann half-window) crossfade avoids amplitude-modulation buzz.
         for j in 0..overlap {
-            let t = (j + 1) as f32 / (overlap + 1) as f32;
-            out[out_start + j] = out[out_start + j] * (1.0 - t) + samples[best + j] * t;
+            let fade_in = 0.5 * (1.0 - (pi * (j + 1) as f32 / (overlap + 1) as f32).cos());
+            let fade_out = 1.0 - fade_in;
+            out[out_start + j] = out[out_start + j] * fade_out + samples[best + j] * fade_in;
         }
         out.extend_from_slice(&samples[best + overlap..best + window]);
         previous = best;
@@ -687,8 +774,17 @@ pub fn wsola_time_stretch(samples: &[f32], sample_rate: u32, speed: f32) -> Vec<
     let expected_len = ((samples.len() as f64 / speed as f64).round() as usize).max(1);
     out.truncate(expected_len);
     if out.len() < expected_len {
-        let fill = out.last().copied().unwrap_or(0.0);
-        out.resize(expected_len, fill);
+        let missing = expected_len - out.len();
+        let last = out.last().copied().unwrap_or(0.0);
+        let fade_len = missing.min(sr / 200).max(1);
+        for i in 0..missing {
+            let s = if i < fade_len {
+                last * (1.0 - (i + 1) as f32 / fade_len as f32)
+            } else {
+                0.0
+            };
+            out.push(s);
+        }
     }
     out
 }
@@ -745,18 +841,79 @@ fn count_total_paragraphs(segments: &[AudioSegment]) -> usize {
         .len()
 }
 
+/// Lock-free single-producer/single-consumer ring buffer storing recent
+/// post-gain playback samples for echo suppression / VAD energy comparison.
+pub struct RefRingBuffer {
+    slots: Box<[AtomicU32]>,
+    write_pos: AtomicUsize,
+}
+
+impl RefRingBuffer {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let slots = (0..cap).map(|_| AtomicU32::new(0.0f32.to_bits())).collect();
+        Self {
+            slots,
+            write_pos: AtomicUsize::new(0),
+        }
+    }
+
+    /// Wait-free write called from the real-time audio callback.
+    pub fn push_sample(&self, sample: f32) {
+        let pos = self.write_pos.load(Ordering::Relaxed);
+        let idx = pos % self.slots.len();
+        self.slots[idx].store(sample.to_bits(), Ordering::Relaxed);
+        self.write_pos.store(pos.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Compute RMS energy over the most recent `window` rendered samples.
+    pub fn recent_rms(&self, window: usize) -> f32 {
+        let n = window.min(self.slots.len());
+        if n == 0 {
+            return 0.0;
+        }
+        let end = self.write_pos.load(Ordering::Acquire);
+        let mut sum_sq = 0.0f64;
+        for i in 0..n {
+            let idx = end.wrapping_sub(i + 1) % self.slots.len();
+            let s = f32::from_bits(self.slots[idx].load(Ordering::Relaxed));
+            if s.is_finite() {
+                sum_sq += (s as f64) * (s as f64);
+            }
+        }
+        (sum_sq / n as f64).sqrt() as f32
+    }
+}
+
 enum StreamCommand {
     Open,
+    Pause,
+    Resume,
     Drop,
+    Reopen,
 }
 
 struct PlayerInner {
     state: Arc<Mutex<PlayerState>>,
     stream_tx: std::sync::mpsc::Sender<StreamCommand>,
     timer_generation: AtomicU64,
+    timer_notify: Arc<tokio::sync::Notify>,
     /// Idle drop timeout in milliseconds; updatable via `set_drop_after`.
     drop_after_ms: AtomicU64,
+    /// Target output gain (f32 bits, 0.0..=1.5), ramped smoothly on the audio thread.
+    target_gain: Arc<AtomicU32>,
+    /// Set by cpal's error callback to force stream teardown & reopen.
+    stream_errored: Arc<AtomicBool>,
+    /// Recent rendered output samples (~1 s @ 24 kHz) for echo suppression / AEC.
+    reference: Arc<RefRingBuffer>,
     headless: bool,
+}
+
+struct RtContext {
+    shared: Arc<Mutex<PlayerState>>,
+    target_gain: Arc<AtomicU32>,
+    reference: Arc<RefRingBuffer>,
+    current_gain: f32,
 }
 
 #[derive(Clone)]
@@ -783,28 +940,85 @@ impl AudioPlayer {
             output_sample_rate: None,
             stream_active: false,
         }));
+        let target_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let stream_errored = Arc::new(AtomicBool::new(false));
+        let reference = Arc::new(RefRingBuffer::new(24_000));
         let (stream_tx, stream_rx) = std::sync::mpsc::channel();
         if !headless {
             let worker_state = Arc::clone(&state);
+            let worker_gain = Arc::clone(&target_gain);
+            let worker_err = Arc::clone(&stream_errored);
+            let worker_ref = Arc::clone(&reference);
+            let reopen_tx = stream_tx.clone();
             let spawned = std::thread::Builder::new()
                 .name("pex-audio-output".into())
                 .spawn(move || {
                     let mut stream: Option<Stream> = None;
+                    let open_stream = |stream_slot: &mut Option<Stream>| {
+                        worker_err.store(false, Ordering::SeqCst);
+                        *stream_slot = build_stream(
+                            &worker_state,
+                            &worker_gain,
+                            &worker_ref,
+                            &worker_err,
+                            &reopen_tx,
+                        );
+                        let active = stream_slot.as_ref().is_some_and(|s| s.play().is_ok());
+                        if !active {
+                            stream_slot.take();
+                            let mut s = worker_state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            s.stream_active = false;
+                            s.output_sample_rate = None;
+                            tracing::warn!(
+                                "No audio output device found; continuing with queued audio"
+                            );
+                        } else {
+                            worker_state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .stream_active = true;
+                        }
+                    };
                     while let Ok(command) = stream_rx.recv() {
                         match command {
                             StreamCommand::Open if stream.is_none() => {
-                                stream = build_stream(&worker_state);
-                                let active = stream.as_ref().is_some_and(|s| s.play().is_ok());
-                                if !active {
-                                    stream.take();
-                                    tracing::warn!(
-                                        "No audio output device found; continuing with queued audio"
-                                    );
+                                open_stream(&mut stream);
+                            }
+                            StreamCommand::Pause => {
+                                if let Some(s) = stream.as_ref() {
+                                    let _ = s.pause();
                                 }
-                                worker_state
+                            }
+                            StreamCommand::Resume => {
+                                if let Some(s) = stream.as_ref() {
+                                    if s.play().is_err() {
+                                        stream.take();
+                                        open_stream(&mut stream);
+                                    }
+                                } else {
+                                    open_stream(&mut stream);
+                                }
+                            }
+                            StreamCommand::Reopen => {
+                                stream.take();
+                                {
+                                    let mut s = worker_state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    s.stream_active = false;
+                                    s.output_sample_rate = None;
+                                }
+                                let should_reopen = worker_state
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .stream_active = active;
+                                    .playback_state
+                                    == PlaybackState::Playing;
+                                if should_reopen {
+                                    std::thread::sleep(Duration::from_millis(200));
+                                    open_stream(&mut stream);
+                                }
                             }
                             StreamCommand::Drop => {
                                 stream.take();
@@ -819,8 +1033,6 @@ impl AudioPlayer {
                     }
                 });
             if let Err(error) = spawned {
-                // No output thread: queued audio simply never plays sound
-                // (the no-device path), instead of crashing the daemon.
                 tracing::error!("failed to start audio output worker: {error}");
             }
         }
@@ -829,13 +1041,43 @@ impl AudioPlayer {
                 state,
                 stream_tx,
                 timer_generation: AtomicU64::new(0),
+                timer_notify: Arc::new(tokio::sync::Notify::new()),
                 drop_after_ms: AtomicU64::new(
                     u64::try_from(Duration::from_secs(audio_drop_secs).as_millis())
                         .unwrap_or(u64::MAX),
                 ),
+                target_gain,
+                stream_errored,
+                reference,
                 headless,
             }),
         }
+    }
+
+    /// Update the target output gain (`0.0..=1.5`), ramped smoothly on the audio thread.
+    pub fn set_gain(&self, gain: f32) {
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.0, 1.5)
+        } else {
+            1.0
+        };
+        self.inner
+            .target_gain
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn gain(&self) -> f32 {
+        f32::from_bits(self.inner.target_gain.load(Ordering::Relaxed))
+    }
+
+    /// Access the lock-free playback reference ring buffer for echo suppression / AEC.
+    pub fn reference_buffer(&self) -> Arc<RefRingBuffer> {
+        Arc::clone(&self.inner.reference)
+    }
+
+    /// True if the last cpal stream reported an error and needs recovery.
+    pub fn stream_errored(&self) -> bool {
+        self.inner.stream_errored.load(Ordering::Relaxed)
     }
 
     /// Update the idle drop timeout used by future `arm_drop_timer` calls
@@ -859,13 +1101,22 @@ impl AudioPlayer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .output_sample_rate;
         loop {
+            let orig_segments = segments.clone();
             if let Some(out_rate) = prepared_rate {
-                for seg in &mut segments {
-                    if seg.sample_rate != out_rate {
-                        seg.samples = resample_mono(&seg.samples, seg.sample_rate, out_rate);
+                let mut resampled = orig_segments.clone();
+                for seg in &mut resampled {
+                    if seg.sample_rate != out_rate && seg.sample_rate > 0 {
+                        let from = seg.sample_rate;
+                        let pcm = std::mem::take(&mut seg.samples);
+                        seg.samples = tokio::task::spawn_blocking(move || {
+                            resample_mono(&pcm, from, out_rate)
+                        })
+                        .await
+                        .unwrap_or_default();
                         seg.sample_rate = out_rate;
                     }
                 }
+                segments = resampled;
             }
             let mut state = self
                 .inner
@@ -874,6 +1125,8 @@ impl AudioPlayer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.output_sample_rate != prepared_rate {
                 prepared_rate = state.output_sample_rate;
+                // Restore original un-resampled input before resampling to the new rate.
+                segments = orig_segments;
                 continue;
             }
             if replace_queue {
@@ -886,6 +1139,8 @@ impl AudioPlayer {
             state.total_paragraphs = count_total_paragraphs(&state.segments);
             if state.segments.is_empty() {
                 state.playback_state = PlaybackState::Idle;
+                state.current_paragraph = 0;
+                state.bridge_speed = 1.0;
                 drop(state);
                 self.arm_drop_timer();
                 return Ok(());
@@ -893,6 +1148,7 @@ impl AudioPlayer {
             state.current_paragraph = state.segments[state.position].paragraph_index;
             state.playback_state = PlaybackState::Playing;
             drop(state);
+            self.inner.timer_notify.notify_waiters();
             self.ensure_stream();
             return Ok(());
         }
@@ -904,10 +1160,14 @@ impl AudioPlayer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if s.playback_state == PlaybackState::Playing {
+        let was_playing = s.playback_state == PlaybackState::Playing;
+        if was_playing {
             s.playback_state = PlaybackState::Paused;
         }
         drop(s);
+        if was_playing && !self.inner.headless {
+            let _ = self.inner.stream_tx.send(StreamCommand::Pause);
+        }
         self.arm_drop_timer();
     }
     pub async fn resume(&self) -> Result<()> {
@@ -920,9 +1180,15 @@ impl AudioPlayer {
             s.playback_state = PlaybackState::Playing;
         }
         let should_open = s.playback_state == PlaybackState::Playing;
+        let already_active = s.stream_active;
         drop(s);
         if should_open {
-            self.ensure_stream();
+            self.inner.timer_notify.notify_waiters();
+            if already_active && !self.inner.headless {
+                let _ = self.inner.stream_tx.send(StreamCommand::Resume);
+            } else {
+                self.ensure_stream();
+            }
         }
         Ok(())
     }
@@ -937,7 +1203,12 @@ impl AudioPlayer {
         s.total_paragraphs = 0;
         s.position = 0;
         s.sample_offset = 0;
+        s.current_paragraph = 0;
+        s.bridge_speed = 1.0;
         drop(s);
+        if !self.inner.headless {
+            let _ = self.inner.stream_tx.send(StreamCommand::Pause);
+        }
         self.arm_drop_timer();
     }
     pub async fn next_paragraph(&self) {
@@ -991,18 +1262,11 @@ impl AudioPlayer {
         } else {
             1.0
         };
-        // Snapshot the remaining audio under the lock, stretch it with the
-        // lock dropped (the realtime cpal callback needs the same lock),
-        // then splice the result back only if position/length still match
-        // the snapshot. On mismatch, retry from a fresh snapshot a bounded
-        // number of times.
         struct SnapshotSegment {
             index: usize,
             paragraph_index: usize,
             sample_rate: u32,
             original_len: usize,
-            /// Samples to stretch: the unplayed remainder at `position`,
-            /// the full samples for every later segment.
             samples: Vec<f32>,
         }
         const MAX_ATTEMPTS: usize = 3;
@@ -1044,19 +1308,25 @@ impl AudioPlayer {
                 (old, position, sample_offset, segment_count, snapshot)
             };
             let ratio = speed / old;
-            let stretched = snapshot
+            let work: Vec<(Vec<f32>, u32)> = snapshot
                 .iter()
-                .map(|segment| wsola_time_stretch(&segment.samples, segment.sample_rate, ratio))
-                .collect::<Vec<_>>();
+                .map(|seg| (seg.samples.clone(), seg.sample_rate))
+                .collect();
+            let stretched = tokio::task::spawn_blocking(move || {
+                work.into_iter()
+                    .map(|(pcm, sr)| wsola_time_stretch(&pcm, sr, ratio))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            if stretched.len() != snapshot.len() {
+                continue;
+            }
             let mut s = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Tolerate playback having advanced `sample_offset` within the
-            // same segment while we stretched: the already-played samples
-            // are still the originals, and the stretched head corresponding
-            // to them can simply be dropped (see splice below).
             let offset_advanced = s.position == position && s.sample_offset >= sample_offset;
             let matches_snapshot = (s.bridge_speed - old).abs() <= f32::EPSILON
                 && s.position == position
@@ -1075,15 +1345,22 @@ impl AudioPlayer {
                     let current = &mut s.segments[segment.index];
                     if segment.index == position {
                         if current_offset > sample_offset && !segment.samples.is_empty() {
-                            // Playback consumed `consumed` original samples
-                            // past the snapshot point; drop the matching
-                            // proportional head of the stretched remainder.
                             let consumed = current_offset - sample_offset;
                             let drop = ((consumed as f64 * new_samples.len() as f64
                                 / segment.samples.len() as f64)
                                 .round() as usize)
                                 .min(new_samples.len());
                             new_samples.drain(..drop);
+                        }
+                        // Short ~8 ms forward crossfade starting at current_offset
+                        // so already-played samples [..current_offset] stay untouched.
+                        let orig_tail = current.samples.get(current_offset..).unwrap_or(&[]);
+                        let xfade = ((segment.sample_rate as usize) / 125)
+                            .min(orig_tail.len())
+                            .min(new_samples.len());
+                        for (i, out_s) in new_samples.iter_mut().take(xfade).enumerate() {
+                            let t = (i + 1) as f32 / (xfade + 1) as f32;
+                            *out_s = orig_tail[i] * (1.0 - t) + *out_s * t;
                         }
                         current.samples.truncate(current_offset);
                         current.samples.extend(new_samples);
@@ -1094,18 +1371,10 @@ impl AudioPlayer {
                 s.bridge_speed = speed;
                 return;
             }
-            // Playback (or another queue/speed change) moved on while we
-            // stretched: drop the stale results and retry the whole
-            // operation from a fresh snapshot.
         }
-        // Best-effort after bounded retries: record the requested speed
-        // without splicing possibly-stale stretched audio back over
-        // segments that moved during stretching.
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .bridge_speed = speed;
+        tracing::debug!(
+            "set_bridge_speed({speed}) gave up after {MAX_ATTEMPTS} retries without corrupting bridge_speed"
+        );
     }
     pub async fn snapshot(&self) -> AudioSnapshot {
         let s = self
@@ -1142,60 +1411,42 @@ impl AudioPlayer {
         }
         if self.inner.headless {
             s.stream_active = true;
-            drop(s);
-            self.arm_drop_timer();
             return;
         }
-        let _ = self.inner.stream_tx.send(StreamCommand::Open);
         drop(s);
-        self.arm_drop_timer();
+        let _ = self.inner.stream_tx.send(StreamCommand::Open);
     }
+
+    /// Event-driven idle stream drop timer: sleeps directly for `drop_after_ms`
+    /// instead of busy-polling the audio mutex at 100 Hz.
     fn arm_drop_timer(&self) {
         let inner = Arc::clone(&self.inner);
         let timeout = Duration::from_millis(inner.drop_after_ms.load(Ordering::Relaxed));
         let generation = inner.timer_generation.fetch_add(1, Ordering::Relaxed) + 1;
         tokio::spawn(async move {
-            let mut inactive_since = None;
-            loop {
-                if inner.timer_generation.load(Ordering::Relaxed) != generation {
-                    return;
-                }
-                let inactive = matches!(
-                    inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .playback_state,
-                    PlaybackState::Idle | PlaybackState::Paused
-                );
-                if inactive {
-                    let since = *inactive_since.get_or_insert_with(tokio::time::Instant::now);
-                    if since.elapsed() >= timeout {
-                        let mut state = inner
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if inner.timer_generation.load(Ordering::Relaxed) == generation
-                            && matches!(
-                                state.playback_state,
-                                PlaybackState::Idle | PlaybackState::Paused
-                            )
-                        {
-                            if inner.headless {
-                                state.stream_active = false;
-                            } else {
-                                let _ = inner.stream_tx.send(StreamCommand::Drop);
-                            }
-                        }
-                        return;
-                    }
+            let notified = inner.timer_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            tokio::select! {
+                _ = notified => return,
+                _ = tokio::time::sleep(timeout) => {}
+            }
+            if inner.timer_generation.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(
+                state.playback_state,
+                PlaybackState::Idle | PlaybackState::Paused
+            ) {
+                if inner.headless {
+                    state.stream_active = false;
                 } else {
-                    inactive_since = None;
+                    let _ = inner.stream_tx.send(StreamCommand::Drop);
                 }
-                tokio::time::sleep(
-                    Duration::from_millis(10).min(timeout.max(Duration::from_millis(1))),
-                )
-                .await;
             }
         });
     }
@@ -1227,12 +1478,13 @@ fn rank_output_spec(
         3..=8 => 2,
         _ => 3,
     };
-    for (rate_idx, target) in [48_000u32, 44_100u32, 24_000u32].into_iter().enumerate() {
+    // Prefer 24 kHz (native Kokoro/TTS rate) to skip resampling entirely when supported.
+    for (rate_idx, target) in [24_000u32, 48_000u32, 44_100u32].into_iter().enumerate() {
         if min_rate <= target && target <= max_rate {
             return Some(((fmt_prio, ch_prio, rate_idx as u8), target));
         }
     }
-    let clamped = 48_000u32.clamp(min_rate, max_rate);
+    let clamped = 24_000u32.clamp(min_rate, max_rate);
     Some(((fmt_prio, ch_prio, 10), clamped))
 }
 
@@ -1280,28 +1532,50 @@ fn resample_queued_segments(state: &mut PlayerState, out_rate: u32) {
     }
 }
 
+struct StreamHandles<'a> {
+    shared: &'a Arc<Mutex<PlayerState>>,
+    target_gain: &'a Arc<AtomicU32>,
+    reference: &'a Arc<RefRingBuffer>,
+    stream_errored: &'a Arc<AtomicBool>,
+    reopen_tx: &'a std::sync::mpsc::Sender<StreamCommand>,
+}
+
 fn try_build_stream(
     device: &cpal::Device,
     sample_format: SampleFormat,
     config: &StreamConfig,
-    shared: &Arc<Mutex<PlayerState>>,
+    handles: &StreamHandles<'_>,
 ) -> Option<Stream> {
     let channels = config.channels as usize;
-    let shared = Arc::clone(shared);
-    let err_fn = |err| tracing::warn!("Audio output stream error: {err}");
+    let err_flag = Arc::clone(handles.stream_errored);
+    let err_tx = handles.reopen_tx.clone();
+    let err_fn = move |err| {
+        tracing::warn!("Audio output stream error (triggering recovery): {err}");
+        if !err_flag.swap(true, Ordering::SeqCst) {
+            let _ = err_tx.send(StreamCommand::Reopen);
+        }
+    };
+    let mut ctx = RtContext {
+        shared: Arc::clone(handles.shared),
+        target_gain: Arc::clone(handles.target_gain),
+        reference: Arc::clone(handles.reference),
+        current_gain: f32::from_bits(handles.target_gain.load(Ordering::Relaxed)),
+    };
     let res = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
             config,
-            move |out: &mut [f32], _| fill_output(out, channels, &shared, |x| x),
+            move |out: &mut [f32], _| {
+                fill_output(out, channels, &mut ctx, |x| x);
+            },
             err_fn,
             None,
         ),
         SampleFormat::I16 => device.build_output_stream(
             config,
             move |out: &mut [i16], _| {
-                fill_output(out, channels, &shared, |x| {
-                    (x.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-                })
+                fill_output(out, channels, &mut ctx, |x| {
+                    (x * i16::MAX as f32).round() as i16
+                });
             },
             err_fn,
             None,
@@ -1309,9 +1583,9 @@ fn try_build_stream(
         SampleFormat::I32 => device.build_output_stream(
             config,
             move |out: &mut [i32], _| {
-                fill_output(out, channels, &shared, |x| {
-                    (x.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32
-                })
+                fill_output(out, channels, &mut ctx, |x| {
+                    (x as f64 * i32::MAX as f64).round() as i32
+                });
             },
             err_fn,
             None,
@@ -1319,9 +1593,9 @@ fn try_build_stream(
         SampleFormat::U16 => device.build_output_stream(
             config,
             move |out: &mut [u16], _| {
-                fill_output(out, channels, &shared, |x| {
-                    ((x.clamp(-1.0, 1.0) + 1.0) * 0.5 * u16::MAX as f32) as u16
-                })
+                fill_output(out, channels, &mut ctx, |x| {
+                    ((x + 1.0) * 0.5 * u16::MAX as f32).round() as u16
+                });
             },
             err_fn,
             None,
@@ -1343,12 +1617,25 @@ fn try_build_stream(
     }
 }
 
-fn build_stream(shared: &Arc<Mutex<PlayerState>>) -> Option<Stream> {
+fn build_stream(
+    shared: &Arc<Mutex<PlayerState>>,
+    target_gain: &Arc<AtomicU32>,
+    reference: &Arc<RefRingBuffer>,
+    stream_errored: &Arc<AtomicBool>,
+    reopen_tx: &std::sync::mpsc::Sender<StreamCommand>,
+) -> Option<Stream> {
     let host = cpal::default_host();
     let device = host.default_output_device()?;
     let candidates = candidate_output_configs(&device);
+    let handles = StreamHandles {
+        shared,
+        target_gain,
+        reference,
+        stream_errored,
+        reopen_tx,
+    };
     for (sample_format, config) in candidates {
-        if let Some(stream) = try_build_stream(&device, sample_format, &config, shared) {
+        if let Some(stream) = try_build_stream(&device, sample_format, &config, &handles) {
             let out_rate = config.sample_rate.0;
             tracing::info!(
                 "Opened audio stream: {} Hz, {} ch, {:?}",
@@ -1367,17 +1654,40 @@ fn build_stream(shared: &Arc<Mutex<PlayerState>>) -> Option<Stream> {
     None
 }
 
+fn sanitize_sample(x: f32) -> f32 {
+    if x.is_finite() {
+        x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn fill_output<T: Copy>(
     out: &mut [T],
     channels: usize,
-    inner: &Arc<Mutex<PlayerState>>,
+    ctx: &mut RtContext,
     convert: impl Fn(f32) -> T,
 ) {
-    let mut state = inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for frame in out.chunks_mut(channels.max(1)) {
-        let sample = if state.playback_state == PlaybackState::Playing {
+    let ch = channels.max(1);
+    let target_gain = f32::from_bits(ctx.target_gain.load(Ordering::Relaxed)).clamp(0.0, 1.5);
+    // Exponential one-pole smoothing (~15 ms @ 24 kHz) for click-free ducking/fades.
+    const GAIN_COEFF: f32 = 0.003;
+    let zero = convert(0.0);
+
+    // Non-blocking try_lock prevents priority inversion / audio glitches if
+    // a control thread momentarily holds the queue mutex.
+    let Ok(mut state) = ctx.shared.try_lock() else {
+        for frame in out.chunks_mut(ch) {
+            ctx.current_gain += (0.0 - ctx.current_gain) * GAIN_COEFF;
+            for channel in frame {
+                *channel = zero;
+            }
+        }
+        return;
+    };
+
+    for frame in out.chunks_mut(ch) {
+        let raw = if state.playback_state == PlaybackState::Playing {
             loop {
                 if state.position >= state.segments.len() {
                     state.playback_state = PlaybackState::Idle;
@@ -1405,9 +1715,13 @@ fn fill_output<T: Copy>(
         } else {
             0.0
         };
+        ctx.current_gain += (target_gain - ctx.current_gain) * GAIN_COEFF;
+        let sample = sanitize_sample(raw * ctx.current_gain);
+        ctx.reference.push_sample(sample);
         let value = convert(sample);
-        for channel in frame {
-            *channel = value;
+        // Route mono strictly to front L/R; never blast speech into LFE/surround channels.
+        for (idx, channel) in frame.iter_mut().enumerate() {
+            *channel = if idx < 2 { value } else { zero };
         }
     }
 }
@@ -1415,7 +1729,6 @@ fn fill_output<T: Copy>(
 impl AudioPlayer {
     #[cfg(test)]
     fn create_with_duration(drop_after: Duration, headless: bool) -> Self {
-        // Construct directly so timer behavior can be tested without waiting seconds.
         Self {
             inner: Arc::new(PlayerInner {
                 state: Arc::new(Mutex::new(PlayerState {
@@ -1431,9 +1744,13 @@ impl AudioPlayer {
                 })),
                 stream_tx: std::sync::mpsc::channel().0,
                 timer_generation: AtomicU64::new(0),
+                timer_notify: Arc::new(tokio::sync::Notify::new()),
                 drop_after_ms: AtomicU64::new(
                     u64::try_from(drop_after.as_millis()).unwrap_or(u64::MAX),
                 ),
+                target_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+                stream_errored: Arc::new(AtomicBool::new(false)),
+                reference: Arc::new(RefRingBuffer::new(24_000)),
                 headless,
             }),
         }
@@ -1858,12 +2175,60 @@ mod tests {
 
     #[test]
     fn ranks_output_specs_with_i32_and_standard_rate_preference() {
-        let i32_48k = rank_output_spec(SampleFormat::I32, 2, 16_000, 384_000).unwrap();
-        assert_eq!(i32_48k.1, 48_000);
+        let i32_24k = rank_output_spec(SampleFormat::I32, 2, 16_000, 384_000).unwrap();
+        assert_eq!(i32_24k.1, 24_000);
         let f32_48k = rank_output_spec(SampleFormat::F32, 2, 44_100, 192_000).unwrap();
         assert_eq!(f32_48k.1, 48_000);
-        assert!(f32_48k.0 < i32_48k.0);
+        assert!(f32_48k.0 < i32_24k.0);
         assert!(rank_output_spec(SampleFormat::F64, 2, 48_000, 48_000).is_none());
         assert!(rank_output_spec(SampleFormat::F32, 0, 48_000, 48_000).is_none());
+    }
+
+    #[test]
+    fn sinc_resampler_hits_exact_integer_ratio_length_and_stays_finite() {
+        let input: Vec<f32> = (0..24_000)
+            .map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 24_000.0).sin())
+            .collect();
+        let up = resample_mono(&input, 24_000, 48_000);
+        assert_eq!(up.len(), 48_000);
+        assert!(up.iter().all(|s| s.is_finite() && s.abs() <= 1.2));
+        let down = resample_mono(&up, 48_000, 24_000);
+        assert_eq!(down.len(), 24_000);
+    }
+
+    #[test]
+    fn ref_ring_buffer_tracks_rms_and_fill_output_protects_lfe_and_nan() {
+        let state = Arc::new(Mutex::new(PlayerState {
+            segments: vec![AudioSegment {
+                paragraph_index: 0,
+                sample_rate: 24_000,
+                samples: vec![0.5, f32::NAN, 5.0, -5.0],
+            }],
+            total_paragraphs: 1,
+            position: 0,
+            sample_offset: 0,
+            playback_state: PlaybackState::Playing,
+            current_paragraph: 0,
+            bridge_speed: 1.0,
+            output_sample_rate: Some(24_000),
+            stream_active: true,
+        }));
+        let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let reference = Arc::new(RefRingBuffer::new(16));
+        let mut ctx = RtContext {
+            shared: state,
+            target_gain: gain,
+            reference: Arc::clone(&reference),
+            current_gain: 1.0,
+        };
+        // 6-channel (5.1) interleaved output: 4 frames * 6 ch = 24 samples.
+        let mut out = vec![99.0f32; 24];
+        fill_output(&mut out, 6, &mut ctx, |x| x);
+        for frame in out.as_chunks::<6>().0 {
+            assert!(frame[0].is_finite() && frame[0].abs() <= 1.0);
+            assert_eq!(frame[0], frame[1]);
+            assert_eq!(&frame[2..], &[0.0, 0.0, 0.0, 0.0]);
+        }
+        assert!(reference.recent_rms(4) > 0.1);
     }
 }

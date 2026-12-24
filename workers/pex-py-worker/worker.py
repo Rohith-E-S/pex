@@ -19,6 +19,8 @@ MAX_FRAME_BYTES = 64 * 1024 * 1024
 _loaded_model: str | None = None
 _backend: str | None = None
 _engine: Any = None
+_engine_variant: str | None = None
+_load_options: dict[str, Any] = {}
 _torch: Any = None
 _test_mode = False
 # Buffered writer over a dup of the real stdout fd. At startup fd 1 is
@@ -44,28 +46,27 @@ def _init_protocol_writer() -> None:
     _protocol_writer = os.fdopen(saved_fd, "wb")
 
 
-def _read_exact(stream: Any, size: int) -> bytes | None:
+def _read_exact(stream: Any, size: int, *, allow_clean_eof: bool = False) -> bytes | None:
     data = bytearray()
     while len(data) < size:
         part = stream.read(size - len(data))
         if not part:
-            return None
+            if allow_clean_eof and not data:
+                return None
+            raise EOFError(f"truncated frame: EOF after {len(data)}/{size} bytes")
         data.extend(part)
     return bytes(data)
 
 
 def read_frame(stream: Any) -> bytes | None:
-    header = _read_exact(stream, 4)
+    header = _read_exact(stream, 4, allow_clean_eof=True)
     if header is None:
         return None
     length = struct.unpack("<I", header)[0]
     if length > MAX_FRAME_BYTES:
         raise ValueError(f"frame exceeds {MAX_FRAME_BYTES} bytes")
     payload = _read_exact(stream, length)
-    if payload is None:
-        # EOF after a complete header but before the payload: the stream is
-        # truncated, which callers must not mistake for a clean shutdown.
-        raise EOFError("truncated frame: EOF before payload complete")
+    assert payload is not None
     return payload
 
 
@@ -116,7 +117,16 @@ def _parse_speed(request: dict[str, Any]) -> float:
         raise ValueError("speed must be a finite positive number") from None
     if not math.isfinite(speed) or speed <= 0:
         raise ValueError("speed must be a finite positive number")
-    return speed
+    return min(max(speed, 0.25), 4.0)
+
+
+def _apply_thread_env(request: dict[str, Any]) -> None:
+    threads = request.get("threads")
+    if not isinstance(threads, int) or isinstance(threads, bool) or threads <= 0:
+        return
+    value = str(threads)
+    os.environ.setdefault("OMP_NUM_THREADS", value)
+    os.environ.setdefault("MKL_NUM_THREADS", value)
 
 
 def _apply_thread_limit(request: dict[str, Any]) -> None:
@@ -129,8 +139,27 @@ def _apply_thread_limit(request: dict[str, Any]) -> None:
         print(f"torch thread limit ignored: {exc}", file=sys.stderr)
 
 
+def _load_qwen_model(variant: str, device: str) -> Any:
+    from qwen_tts import Qwen3TTSModel  # type: ignore
+
+    kwargs: dict[str, Any] = {"device_map": device}
+    if _torch is not None and device != "cpu":
+        cuda_bf16 = (
+            device == "cuda"
+            and callable(getattr(_torch.cuda, "is_bf16_supported", None))
+            and _torch.cuda.is_bf16_supported()
+        )
+        kwargs["dtype"] = _torch.bfloat16 if cuda_bf16 else _torch.float16
+    repo = (
+        "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+        if variant == "base"
+        else "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+    )
+    return Qwen3TTSModel.from_pretrained(repo, **kwargs)
+
+
 def _load_model(request: dict[str, Any]) -> dict[str, Any]:
-    global _loaded_model, _backend, _engine, _torch, _test_mode
+    global _loaded_model, _backend, _engine, _engine_variant, _load_options, _torch, _test_mode
     # A failed load (including an unsupported model id) must leave nothing
     # loaded; otherwise a later synthesize would silently use the old engine.
     _unload()
@@ -144,9 +173,12 @@ def _load_model(request: dict[str, Any]) -> dict[str, Any]:
     if _test_mode:
         _loaded_model, _backend = model_id, "test"
         return {"type": "loaded", "model_id": model_id, "sample_rate": SAMPLE_RATE, "backend": _backend}
+    # Set BLAS/OpenMP thread caps before importing torch.
+    _apply_thread_env(request)
     try:
         _torch = importlib.import_module("torch")
-    except Exception:  # noqa: BLE001 - any torch import failure means CPU-only
+    except Exception as exc:  # noqa: BLE001 - any torch import failure means CPU-only
+        print(f"torch import failed (continuing CPU-only): {exc}", file=sys.stderr)
         _torch = None
     try:
         device = _select_device(use_gpu)
@@ -155,22 +187,23 @@ def _load_model(request: dict[str, Any]) -> dict[str, Any]:
             from f5_tts.api import F5TTS  # type: ignore
 
             _engine = F5TTS(model="F5TTS_v1_Base", device=device)
+            _engine_variant = "base"
             rate = SAMPLE_RATE
         elif module_name == "chatterbox":
             from chatterbox.tts_turbo import ChatterboxTurboTTS  # type: ignore
 
             _engine = ChatterboxTurboTTS.from_pretrained(device=device)
+            _engine_variant = "turbo"
             rate = int(getattr(_engine, "sr", SAMPLE_RATE))
         else:
-            from qwen_tts import Qwen3TTSModel  # type: ignore
-
-            kwargs: dict[str, Any] = {"device_map": device}
-            if _torch is not None and device != "cpu":
-                kwargs["dtype"] = _torch.bfloat16
-            _engine = Qwen3TTSModel.from_pretrained("Qwen/Qwen3-TTS-12Hz-0.6B-Base", **kwargs)
+            wants_base = bool(request.get("reference_audio")) or "base" in model_id or "clone" in model_id
+            _engine_variant = "base" if wants_base else "custom"
+            _engine = _load_qwen_model(_engine_variant, device)
             rate = SAMPLE_RATE
+        _load_options = {"device": device, "use_gpu": use_gpu}
     except ImportError as exc:
         _engine = None
+        _engine_variant = None
         return {
             "type": "error",
             "message": (
@@ -179,6 +212,7 @@ def _load_model(request: dict[str, Any]) -> dict[str, Any]:
         }
     except Exception as exc:  # noqa: BLE001 - third-party engine load errors are reported, not fatal
         _engine = None
+        _engine_variant = None
         return {
             "type": "error",
             "message": f"Failed to load the {label} Python engine ({type(exc).__name__}): {exc}",
@@ -239,10 +273,13 @@ def _waveform_to_f32_le(wav: Any) -> bytes:
         if arr.ndim > 2:
             raise ValueError(f"expected mono/multi-channel waveform, got shape {arr.shape}")
         if arr.ndim == 2:
-            if arr.shape[1] == 0:
+            if arr.shape[0] == 0 or arr.shape[1] == 0:
                 raise ValueError("waveform has no channels")
-            # Downmix channels instead of interleaving them into one stream.
-            arr = arr.mean(axis=1) if arr.shape[1] > 1 else arr.reshape(-1)
+            # Detect channels-first (C, N) vs channels-last (N, C) and downmix.
+            if arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
+                arr = arr.mean(axis=0) if arr.shape[0] > 1 else arr.reshape(-1)
+            else:
+                arr = arr.mean(axis=1) if arr.shape[1] > 1 else arr.reshape(-1)
         else:
             arr = arr.reshape(-1)
         if not np.isfinite(arr).all():
@@ -256,52 +293,93 @@ def _waveform_to_f32_le(wav: Any) -> bytes:
     return samples.tobytes()
 
 
+def _audio_response(sample_rate: int, pcm: bytes) -> tuple[dict[str, Any], bytes | None]:
+    if len(pcm) > MAX_FRAME_BYTES:
+        return {
+            "type": "error",
+            "message": f"synthesized PCM exceeds {MAX_FRAME_BYTES} bytes ({len(pcm)})",
+        }, None
+    return {"type": "audio_chunk", "sample_rate": int(sample_rate), "pcm_f32_le_bytes": len(pcm)}, pcm
+
+
+def _inference_ctx() -> Any:
+    if _torch is not None and callable(getattr(_torch, "inference_mode", None)):
+        return _torch.inference_mode()
+    from contextlib import nullcontext
+
+    return nullcontext()
+
+
 def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
+    global _engine, _engine_variant
     if _loaded_model is None:
         return {"type": "error", "message": "No model is loaded"}, None
     if _test_mode:
-        pcm = _synthesize_test(request)
-        return {"type": "audio_chunk", "sample_rate": SAMPLE_RATE, "pcm_f32_le_bytes": len(pcm)}, pcm
-    text = str(request.get("text", ""))
+        try:
+            pcm = _synthesize_test(request)
+        except ValueError as exc:
+            return {"type": "error", "message": str(exc)}, None
+        return _audio_response(SAMPLE_RATE, pcm)
+    text = str(request.get("text", "")).strip()
+    if not text:
+        return {"type": "error", "message": "text must not be empty"}, None
     try:
         speed = _parse_speed(request)
     except ValueError as exc:
         return {"type": "error", "message": str(exc)}, None
     ref_audio = request.get("reference_audio")
-    ref_text = request.get("reference_text") or ""
-    if _backend == "f5-tts":
-        if not ref_audio:
-            return {"type": "error", "message": "F5-TTS requires a reference_audio voice clip"}, None
-        wav, sr, _ = _engine.infer(ref_file=ref_audio, ref_text=ref_text, gen_text=text, speed=speed)
-        pcm = _waveform_to_f32_le(wav)
-        return {"type": "audio_chunk", "sample_rate": int(sr), "pcm_f32_le_bytes": len(pcm)}, pcm
-    if _backend == "chatterbox":
-        kwargs: dict[str, Any] = {}
-        if ref_audio:
-            kwargs["audio_prompt_path"] = ref_audio
-        wav = _engine.generate(text, **kwargs)
-        sr = int(getattr(_engine, "sr", SAMPLE_RATE))
-        pcm = _waveform_to_f32_le(wav)
-        return {"type": "audio_chunk", "sample_rate": sr, "pcm_f32_le_bytes": len(pcm)}, pcm
-    if _backend == "qwen3":
-        if ref_audio and hasattr(_engine, "generate_voice_clone"):
-            wavs, sr = _engine.generate_voice_clone(
-                text=text, language="English", ref_audio=ref_audio, ref_text=ref_text
-            )
-        else:
-            speaker = str(request.get("voice") or "default")
-            wavs, sr = _engine.generate_custom_voice(text=text, language="English", speaker=speaker)
-        wav = wavs[0] if isinstance(wavs, (list, tuple)) else wavs
-        pcm = _waveform_to_f32_le(wav)
-        return {"type": "audio_chunk", "sample_rate": int(sr), "pcm_f32_le_bytes": len(pcm)}, pcm
+    if ref_audio is not None:
+        ref_audio = str(ref_audio)
+        if not ref_audio or not os.path.isfile(ref_audio):
+            return {"type": "error", "message": f"reference_audio file not found: {ref_audio}"}, None
+    ref_text = str(request.get("reference_text") or "").strip()
+    language = str(request.get("language") or "English").strip() or "English"
+    with _inference_ctx():
+        if _backend == "f5-tts":
+            if not ref_audio:
+                return {"type": "error", "message": "F5-TTS requires a reference_audio voice clip"}, None
+            wav, sr, _ = _engine.infer(ref_file=ref_audio, ref_text=ref_text, gen_text=text, speed=speed)
+            return _audio_response(int(sr), _waveform_to_f32_le(wav))
+        if _backend == "chatterbox":
+            kwargs: dict[str, Any] = {}
+            if ref_audio:
+                kwargs["audio_prompt_path"] = ref_audio
+            wav = _engine.generate(text, **kwargs)
+            sr = int(getattr(_engine, "sr", SAMPLE_RATE))
+            return _audio_response(sr, _waveform_to_f32_le(wav))
+        if _backend == "qwen3":
+            device = str(_load_options.get("device", "cpu"))
+            if ref_audio:
+                if _engine_variant != "base":
+                    _engine = _load_qwen_model("base", device)
+                    _engine_variant = "base"
+                clone_kwargs: dict[str, Any] = {
+                    "text": text,
+                    "language": language,
+                    "ref_audio": ref_audio,
+                    "ref_text": ref_text,
+                }
+                if not ref_text:
+                    clone_kwargs["x_vector_only_mode"] = True
+                wavs, sr = _engine.generate_voice_clone(**clone_kwargs)
+            else:
+                if _engine_variant != "custom":
+                    _engine = _load_qwen_model("custom", device)
+                    _engine_variant = "custom"
+                speaker = str(request.get("voice") or "default")
+                wavs, sr = _engine.generate_custom_voice(text=text, language=language, speaker=speaker)
+            wav = wavs[0] if isinstance(wavs, (list, tuple)) else wavs
+            return _audio_response(int(sr), _waveform_to_f32_le(wav))
     return {"type": "error", "message": f"Unknown active backend: {_backend}"}, None
 
 
 def _unload() -> None:
-    global _loaded_model, _backend, _engine, _test_mode
+    global _loaded_model, _backend, _engine, _engine_variant, _load_options, _test_mode
     _loaded_model = None
     _backend = None
     _engine = None
+    _engine_variant = None
+    _load_options = {}
     _test_mode = False
     gc.collect()
     if _torch is not None:
@@ -310,6 +388,13 @@ def _unload() -> None:
                 _torch.cuda.empty_cache()
         except Exception as exc:  # noqa: BLE001 - CUDA may be unavailable or partially initialized.
             print(f"torch CUDA cache cleanup failed: {exc}", file=sys.stderr)
+        mps = getattr(getattr(_torch, "backends", None), "mps", None)
+        if mps is not None:
+            try:
+                if mps.is_available() and callable(getattr(getattr(_torch, "mps", None), "empty_cache", None)):
+                    _torch.mps.empty_cache()
+            except Exception as exc:  # noqa: BLE001 - MPS may be unavailable or partially initialized.
+                print(f"torch MPS cache cleanup failed: {exc}", file=sys.stderr)
 
 
 def main() -> int:

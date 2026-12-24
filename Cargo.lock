@@ -3377,6 +3377,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs",
+ "hound",
  "pex-core",
  "pex-daemon",
  "pex-mcp",
@@ -3390,7 +3391,6 @@ dependencies = [
 name = "pex-core"
 version = "0.0.1"
 dependencies = [
- "bytes",
  "dirs",
  "hex",
  "libc",
@@ -3408,6 +3408,7 @@ name = "pex-daemon"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "hound",
  "libc",
  "pex-audio",
  "pex-core",
@@ -3453,6 +3454,7 @@ dependencies = [
  "rquickjs",
  "serde",
  "serde_json",
+ "tokio",
  "toml",
  "tracing",
 ]

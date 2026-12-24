@@ -21,6 +21,18 @@ pub enum DaemonRequest {
     Pause,
     Resume,
     Duck,
+    /// Restore playback gain after `Duck`.
+    Unduck,
+    /// Barge-in interrupt: fade/cancel current speech immediately and switch
+    /// the voice session state to `Listening`.
+    Interrupt,
+    /// Update the daemon's conversational voice-mode state (used by `pex voice`,
+    /// `pex listen`, and MCP `converse`).
+    SetVoiceState {
+        state: VoiceSessionState,
+        #[serde(default)]
+        mic_rms: Option<f32>,
+    },
     Stop,
     NextSentence,
     PrevSentence,
@@ -47,15 +59,70 @@ pub enum DaemonRequest {
     ShutdownDaemon,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceSessionState {
+    #[default]
+    Idle,
+    Listening,
+    Transcribing,
+    WaitingForAgent,
+    Speaking,
+    Interrupting,
+}
+
+impl std::fmt::Display for VoiceSessionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Idle => "idle",
+            Self::Listening => "listening",
+            Self::Transcribing => "transcribing",
+            Self::WaitingForAgent => "waiting_for_agent",
+            Self::Speaking => "speaking",
+            Self::Interrupting => "interrupting",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum VoiceEvent {
+    StateChanged {
+        voice_state: VoiceSessionState,
+        phase: DaemonPhase,
+        #[serde(default)]
+        mic_rms: f32,
+    },
+    Transcript {
+        text: String,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    Error {
+        message: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
-    Ok { message: String },
+    Ok {
+        message: String,
+    },
     // Boxed: DaemonStatus is >200 bytes and this enum is returned by value
     // on every daemon reply (clippy::large_enum_variant). Serde treats Box
     // transparently, so the wire format is unchanged.
     Status(Box<DaemonStatus>),
-    Error { message: String },
+    Transcript {
+        text: String,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// What the daemon is doing right now, surfaced in [`DaemonStatus`].
@@ -163,6 +230,12 @@ pub struct DaemonStatus {
     /// truth every surface displays and cycles from.
     #[serde(default = "default_status_speed")]
     pub speed: f32,
+    /// Current conversational voice-mode state machine position.
+    #[serde(default)]
+    pub voice_state: VoiceSessionState,
+    /// Latest microphone RMS energy meter reading (0.0 when inactive).
+    #[serde(default)]
+    pub mic_rms: f32,
 }
 
 impl Default for DaemonStatus {
@@ -185,6 +258,8 @@ impl Default for DaemonStatus {
             unload_in_secs: None,
             worker_rss_mb: None,
             speed: default_status_speed(),
+            voice_state: VoiceSessionState::default(),
+            mic_rms: 0.0,
         }
     }
 }
@@ -207,6 +282,16 @@ pub enum WorkerRequest {
         #[serde(default)]
         reference_text: Option<String>,
     },
+    /// Followed immediately by a raw little-endian f32 PCM frame of
+    /// `pcm_f32_le_bytes` bytes (expected mono @ `sample_rate`).
+    Transcribe {
+        sample_rate: u32,
+        pcm_f32_le_bytes: usize,
+        #[serde(default)]
+        language: Option<String>,
+    },
+    Cancel,
+    UnloadModel,
     Shutdown,
 }
 
@@ -222,6 +307,14 @@ pub enum WorkerResponse {
         sample_rate: u32,
         pcm_f32_le_bytes: usize,
     },
+    Transcript {
+        text: String,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    Unloaded,
     Error {
         message: String,
     },
@@ -260,6 +353,12 @@ pub async fn write_raw_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     bytes: &[u8],
 ) -> std::io::Result<()> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("frame exceeds {MAX_FRAME_BYTES} bytes"),
+        ));
+    }
     let len = u32::try_from(bytes.len())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
     writer.write_all(&len.to_le_bytes()).await?;
@@ -271,11 +370,11 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let first = reader.read(&mut len_buf[..1]).await?;
+    if first == 0 {
+        return Ok(None);
     }
+    reader.read_exact(&mut len_buf[1..]).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_FRAME_BYTES {
         return Err(std::io::Error::new(
@@ -283,8 +382,18 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(
             format!("frame exceeds {MAX_FRAME_BYTES} bytes"),
         ));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
+    let mut buf = Vec::with_capacity(len.min(1024 * 1024));
+    let mut limited = reader.take(len as u64);
+    limited.read_to_end(&mut buf).await?;
+    if buf.len() != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "truncated frame payload: expected {len} bytes, got {}",
+                buf.len()
+            ),
+        ));
+    }
     Ok(Some(buf))
 }
 
@@ -296,6 +405,12 @@ where
 {
     let payload = serde_json::to_vec(msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("frame exceeds {MAX_FRAME_BYTES} bytes"),
+        ));
+    }
     let len = u32::try_from(payload.len())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
     writer.write_all(&len.to_le_bytes())?;
@@ -309,12 +424,13 @@ where
     R: std::io::Read + ?Sized,
     T: for<'de> Deserialize<'de>,
 {
+    use std::io::Read as _;
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let first = reader.read(&mut len_buf[..1])?;
+    if first == 0 {
+        return Ok(None);
     }
+    reader.read_exact(&mut len_buf[1..])?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_FRAME_BYTES {
         return Err(std::io::Error::new(
@@ -322,8 +438,17 @@ where
             format!("frame exceeds {MAX_FRAME_BYTES} bytes"),
         ));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    let mut buf = Vec::with_capacity(len.min(1024 * 1024));
+    reader.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "truncated frame payload: expected {len} bytes, got {}",
+                buf.len()
+            ),
+        ));
+    }
     let val = serde_json::from_slice(&buf)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(Some(val))
@@ -344,6 +469,17 @@ pub fn le_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
         .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+/// Strict conversion that rejects trailing non-aligned bytes.
+pub fn le_bytes_to_f32_vec_checked(bytes: &[u8]) -> std::io::Result<Vec<f32>> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("PCM f32 byte length {} is not a multiple of 4", bytes.len()),
+        ));
+    }
+    Ok(le_bytes_to_f32_vec(bytes))
 }
 
 #[cfg(test)]

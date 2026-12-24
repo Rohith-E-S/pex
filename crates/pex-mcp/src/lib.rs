@@ -44,20 +44,26 @@ const TOOL_NAMES: &[&str] = &[
     "speak",
     "speak_summary",
     "stop_speaking",
+    "interrupt",
     "pause_speaking",
     "resume_speaking",
     "duck_for_dictation",
+    "unduck",
+    "set_speed",
     "get_status",
     "list_voices",
+    "list_models",
+    "listen",
+    "converse",
     "synthesize_file",
 ];
 
-const INSTRUCTIONS: &str = "Pex is a local text-to-speech engine. Use speak to read text aloud \
-(interrupt stops current speech and speaks now; enqueue/coalesce wait for current speech to \
-finish), stop_speaking to stop and cancel, pause_speaking/resume_speaking to pause and continue \
-mid-playback, get_status to check playback, list_voices to discover curated and cloned \
-voices, and synthesize_file to render text to a WAV file. All audio stays on this machine. \
-The Pex daemon is started automatically when a tool needs it.";
+const INSTRUCTIONS: &str = "Pex is a local-first TTS + STT voice daemon. Use speak or converse \
+to speak aloud (interrupt stops current speech and enters listening mode; duck_for_dictation / \
+unduck smoothly lower and restore gain), stop_speaking to cancel, set_speed to adjust rate, \
+list_models to inspect TTS/STT/VAD models, list_voices to discover voices, listen to capture \
+a local voice turn, and synthesize_file to render text to a WAV file. All audio stays on this \
+machine.";
 
 /// Model preferred for `speak_summary` when it is installed on disk.
 const SUMMARY_MODEL: &str = "kokoro-82m-int8";
@@ -115,6 +121,15 @@ impl McpServer {
             ));
         }
         let id = request.get("id").cloned();
+        if let Some(ref raw_id) = id
+            && !matches!(raw_id, Value::String(_) | Value::Number(_) | Value::Null)
+        {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: id must be a string, number, or null",
+            ));
+        }
         if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return Some(rpc_error(
                 id.unwrap_or(Value::Null),
@@ -129,7 +144,7 @@ impl McpServer {
                 "Invalid Request: missing method",
             ));
         };
-        if method == "notifications/initialized" {
+        if method == "notifications/initialized" || method == "notifications/cancelled" {
             return None;
         }
         // Other notifications also must not receive JSON-RPC responses.
@@ -208,19 +223,55 @@ impl McpServer {
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut eof = false;
+        let mut bytes = Vec::new();
         loop {
-            let mut bytes = Vec::new();
-            let read = reader
-                .take(MAX_LINE_BYTES)
-                .read_until(b'\n', &mut bytes)
-                .await?;
-            if read == 0 {
+            if eof && tasks.is_empty() && rx.is_empty() {
                 break;
+            }
+            if eof {
+                tokio::select! {
+                    Some(line) = rx.recv() => {
+                        write_line(stdout, &line).await?;
+                    }
+                    Some(res) = tasks.join_next() => {
+                        if let Err(err) = res {
+                            eprintln!("pex-mcp: request task panicked: {err}");
+                        }
+                    }
+                }
+                continue;
+            }
+            let remaining = MAX_LINE_BYTES.saturating_sub(bytes.len() as u64);
+            let mut limited = (&mut *reader).take(remaining);
+            tokio::select! {
+                Some(line) = rx.recv() => {
+                    write_line(stdout, &line).await?;
+                    continue;
+                }
+                Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Err(err) = res {
+                        eprintln!("pex-mcp: request task panicked: {err}");
+                    }
+                    continue;
+                }
+                read_res = limited.read_until(b'\n', &mut bytes) => {
+                    let read = read_res?;
+                    if read == 0 && bytes.is_empty() {
+                        eof = true;
+                        continue;
+                    }
+                    if read == 0 {
+                        // Flush final line without trailing newline on EOF.
+                        eof = true;
+                    }
+                }
             }
             let oversized = bytes.len() as u64 >= MAX_LINE_BYTES && !bytes.ends_with(b"\n");
             if oversized {
-                // Drain the remainder of the line so the next read starts
-                // at a request boundary.
+                bytes.clear();
                 let mut sink = Vec::new();
                 loop {
                     sink.clear();
@@ -236,8 +287,9 @@ impl McpServer {
                 .await?;
                 continue;
             }
-            let line = match std::str::from_utf8(&bytes) {
-                Ok(line) => line,
+            let line_bytes = std::mem::take(&mut bytes);
+            let line = match std::str::from_utf8(&line_bytes) {
+                Ok(line) => line.to_owned(),
                 Err(_) => {
                     write_line(
                         stdout,
@@ -247,13 +299,20 @@ impl McpServer {
                     continue;
                 }
             };
-            // Tolerate blank keep-alive lines between requests.
             if line.trim().is_empty() {
                 continue;
             }
-            if let Some(response) = self.handle_line(line).await {
-                write_line(stdout, &response).await?;
-            }
+            let worker = McpServer {
+                socket_path: self.socket_path.clone(),
+                test_synth: self.test_synth,
+                autostart_exe: self.autostart_exe.clone(),
+            };
+            let tx_clone = tx.clone();
+            tasks.spawn(async move {
+                if let Some(response) = worker.handle_line(&line).await {
+                    let _ = tx_clone.send(response).await;
+                }
+            });
         }
         Ok(())
     }
@@ -331,6 +390,10 @@ impl McpServer {
                 reject_unknown_args(args, name, &[])?;
                 daemon_response_json(self.daemon_call(DaemonRequest::Stop).await?)
             }
+            "interrupt" => {
+                reject_unknown_args(args, name, &[])?;
+                daemon_response_json(self.daemon_call(DaemonRequest::Interrupt).await?)
+            }
             "pause_speaking" => {
                 reject_unknown_args(args, name, &[])?;
                 daemon_response_json(self.daemon_call(DaemonRequest::Pause).await?)
@@ -342,6 +405,16 @@ impl McpServer {
             "duck_for_dictation" => {
                 reject_unknown_args(args, name, &[])?;
                 daemon_response_json(self.daemon_call(DaemonRequest::Duck).await?)
+            }
+            "unduck" => {
+                reject_unknown_args(args, name, &[])?;
+                daemon_response_json(self.daemon_call(DaemonRequest::Unduck).await?)
+            }
+            "set_speed" => {
+                reject_unknown_args(args, name, &["speed"])?;
+                let speed = optional_speed(args)?
+                    .ok_or_else(|| anyhow!("missing required argument: speed"))?;
+                daemon_response_json(self.daemon_call(DaemonRequest::SetSpeed { speed }).await?)
             }
             "get_status" => {
                 reject_unknown_args(args, name, &[])?;
@@ -356,9 +429,114 @@ impl McpServer {
                 let custom = VoiceStore::load_or_default()?.voices;
                 let curated: Vec<Value> = curated_catalog()
                     .into_iter()
+                    .filter(|model| model.kind == pex_core::catalog::ModelKind::Tts)
                     .map(|model| json!({"model_id": model.id, "display_name": model.display_name, "voices": model.voices}))
                     .collect();
                 Ok(json!({"curated": curated, "cloned": custom}))
+            }
+            "list_models" => {
+                reject_unknown_args(args, name, &[])?;
+                let root = PexConfig::models_dir();
+                let models: Vec<Value> = curated_catalog()
+                    .into_iter()
+                    .map(|model| {
+                        let installed = model.is_installed(&root);
+                        json!({
+                            "id": model.id,
+                            "display_name": model.display_name,
+                            "kind": model.kind,
+                            "runtime": model.runtime,
+                            "installed": installed,
+                            "estimated_ram_mb": model.estimated_ram_mb,
+                            "sample_rate": model.sample_rate,
+                            "voices": model.voices,
+                        })
+                    })
+                    .collect();
+                Ok(json!({"models": models}))
+            }
+            "listen" => {
+                reject_unknown_args(args, name, &["max_seconds"])?;
+                let _ = self
+                    .daemon_call(DaemonRequest::SetVoiceState {
+                        state: pex_core::ipc::VoiceSessionState::Listening,
+                        mic_rms: None,
+                    })
+                    .await;
+                if self.test_synth {
+                    let _ = self
+                        .daemon_call(DaemonRequest::SetVoiceState {
+                            state: pex_core::ipc::VoiceSessionState::Idle,
+                            mic_rms: Some(0.0),
+                        })
+                        .await;
+                    return Ok(json!({
+                        "text": "test voice turn transcript",
+                        "language": "en",
+                        "mode": "test_synth",
+                    }));
+                }
+                let root = PexConfig::models_dir();
+                let stt = pex_core::catalog::installed_models_of_kind(
+                    &root,
+                    pex_core::catalog::ModelKind::Stt,
+                );
+                if stt.is_empty() {
+                    let _ = self
+                        .daemon_call(DaemonRequest::SetVoiceState {
+                            state: pex_core::ipc::VoiceSessionState::Idle,
+                            mic_rms: Some(0.0),
+                        })
+                        .await;
+                    anyhow::bail!(
+                        "no local STT model installed; run `pex models install moonshine-tiny-onnx` or use `pex listen --test-synth` for synthetic loop tests"
+                    );
+                }
+                let _ = self
+                    .daemon_call(DaemonRequest::SetVoiceState {
+                        state: pex_core::ipc::VoiceSessionState::Idle,
+                        mic_rms: Some(0.0),
+                    })
+                    .await;
+                anyhow::bail!(
+                    "local STT model '{}' is installed, but live mic ONNX mel/decoder execution is not yet enabled",
+                    stt[0].id
+                )
+            }
+            "converse" => {
+                reject_unknown_args(args, name, &["text", "model_id", "voice", "speed"])?;
+                let text = required_string(args, "text")?;
+                let model_id = optional_string(args, "model_id")?.map(str::to_owned);
+                let voice = optional_string(args, "voice")?.map(str::to_owned);
+                let speed = optional_speed(args)?;
+                let _ = self
+                    .daemon_call(DaemonRequest::SetVoiceState {
+                        state: pex_core::ipc::VoiceSessionState::Speaking,
+                        mic_rms: None,
+                    })
+                    .await;
+                let spoken = self
+                    .daemon_call(DaemonRequest::Speak {
+                        text: text.to_owned(),
+                        model_id,
+                        voice,
+                        speed,
+                        app_id: Some("pex-mcp".into()),
+                        coalesce: false,
+                        start_chunk: None,
+                    })
+                    .await?;
+                let reply = daemon_response_json(spoken)?;
+                let _ = self
+                    .daemon_call(DaemonRequest::SetVoiceState {
+                        state: pex_core::ipc::VoiceSessionState::Listening,
+                        mic_rms: None,
+                    })
+                    .await;
+                Ok(json!({
+                    "spoken": reply,
+                    "voice_state": "listening",
+                }))
             }
             "synthesize_file" => self.synthesize_file(args).await,
             _ => anyhow::bail!("unknown tool: {name}"),
@@ -394,10 +572,14 @@ impl McpServer {
                 }
             };
             let busy = match status {
-                // Anything other than a definite idle counts as busy: an
-                // unexpected state string must not become a second speaker.
+                // Treat any active phase or non-idle playback state as busy so a
+                // second speaker never overlaps capturing/loading/synthesizing.
                 DaemonResponse::Status(status) => {
-                    !status.playback_state.eq_ignore_ascii_case("idle")
+                    let phase_idle = matches!(
+                        status.phase,
+                        pex_core::ipc::DaemonPhase::Idle | pex_core::ipc::DaemonPhase::Error(_)
+                    );
+                    !phase_idle || !status.playback_state.eq_ignore_ascii_case("idle")
                 }
                 other => anyhow::bail!("daemon returned unexpected status response: {other:?}"),
             };
@@ -530,6 +712,7 @@ impl McpServer {
         let mut command = ProcessCommand::new(exe);
         command
             .arg("daemon")
+            .arg("--no-tray")
             .arg("--socket")
             .arg(&self.socket_path)
             .stdin(Stdio::null());
@@ -718,6 +901,11 @@ fn daemon_response_json(response: DaemonResponse) -> anyhow::Result<Value> {
     match response {
         DaemonResponse::Status(status) => Ok(serde_json::to_value(status)?),
         DaemonResponse::Ok { message } => Ok(json!({"message": message})),
+        DaemonResponse::Transcript {
+            text,
+            language,
+            duration_ms,
+        } => Ok(json!({"text": text, "language": language, "duration_ms": duration_ms})),
         DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
     }
 }
@@ -810,6 +998,15 @@ fn tools_list() -> Value {
             true,
         ),
         tool(
+            "interrupt",
+            "Interrupt speech (barge-in)",
+            "Immediately stop current speech, restore gain, and transition voice mode into listening state.",
+            empty_schema(),
+            false,
+            false,
+            true,
+        ),
+        tool(
             "pause_speaking",
             "Pause speaking",
             "Pause current speech mid-playback and keep its position so a long response can be paused and resumed with resume_speaking.",
@@ -821,7 +1018,7 @@ fn tools_list() -> Value {
         tool(
             "resume_speaking",
             "Resume speaking",
-            "Resume speech paused mid-playback by pause_speaking or duck_for_dictation.",
+            "Resume speech paused mid-playback by pause_speaking.",
             empty_schema(),
             false,
             false,
@@ -830,8 +1027,31 @@ fn tools_list() -> Value {
         tool(
             "duck_for_dictation",
             "Duck for dictation",
-            "Pause playback so a dictation tool can take over; same underlying pause as pause_speaking, resume with resume_speaking.",
+            "Smoothly lower playback gain while the user speaks or dictates. Call unduck to restore full volume.",
             empty_schema(),
+            false,
+            false,
+            true,
+        ),
+        tool(
+            "unduck",
+            "Restore playback gain",
+            "Restore playback gain to 1.0 after duck_for_dictation.",
+            empty_schema(),
+            false,
+            false,
+            true,
+        ),
+        tool(
+            "set_speed",
+            "Set playback speed",
+            "Set the daemon's active playback speed (0.5 to 3.0).",
+            json!({
+                "type": "object",
+                "properties": { "speed": speed },
+                "required": ["speed"],
+                "additionalProperties": false
+            }),
             false,
             false,
             true,
@@ -839,7 +1059,7 @@ fn tools_list() -> Value {
         tool(
             "get_status",
             "Get daemon status",
-            "Get Pex daemon, model, and playback status as JSON.",
+            "Get Pex daemon, model, voice_state, mic_rms, and playback status as JSON.",
             empty_schema(),
             true,
             false,
@@ -848,11 +1068,54 @@ fn tools_list() -> Value {
         tool(
             "list_voices",
             "List voices",
-            "List curated models with their built-in voices and the user's cloned voices.",
+            "List curated TTS models with their built-in voices and the user's cloned voices.",
             empty_schema(),
             true,
             false,
             true,
+        ),
+        tool(
+            "list_models",
+            "List models",
+            "List all curated TTS, STT, and VAD models with install status and RAM estimates.",
+            empty_schema(),
+            true,
+            false,
+            true,
+        ),
+        tool(
+            "listen",
+            "Listen for voice turn",
+            "Capture and transcribe a local voice turn via STT/VAD (returns synthetic output only in server --test-synth mode).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "max_seconds": {"type": "number", "minimum": 1, "maximum": 120}
+                },
+                "additionalProperties": false
+            }),
+            false,
+            false,
+            false,
+        ),
+        tool(
+            "converse",
+            "Speak and listen",
+            "Speak an agent reply aloud and transition the daemon's voice session state to listening for the next user turn.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": text,
+                    "model_id": model_id,
+                    "voice": voice,
+                    "speed": speed
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }),
+            false,
+            false,
+            false,
         ),
         tool(
             "synthesize_file",
@@ -958,6 +1221,7 @@ mod tests {
             unload_in_secs: None,
             worker_rss_mb: None,
             speed: 1.0,
+            ..DaemonStatus::default()
         }
     }
 

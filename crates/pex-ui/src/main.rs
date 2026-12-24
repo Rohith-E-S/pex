@@ -73,7 +73,10 @@ where
                     passthrough.push(iter.next().expect("peeked value exists"));
                 }
             }
-            flag if RUNE_VALUE_FLAGS.iter().any(|f| flag.starts_with(f)) && flag.contains('=') => {
+            flag if flag
+                .split_once('=')
+                .is_some_and(|(name, _)| RUNE_VALUE_FLAGS.contains(&name)) =>
+            {
                 headless = true;
                 passthrough.push(flag.to_string());
             }
@@ -147,6 +150,48 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Single crate-wide lock serializing every test that reads/writes the
+    /// configured `config.toml` file, preventing cross-module races between
+    /// `player`, `studio`, and `studio::models`.
+    pub(crate) static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) struct ConfigGuard {
+        path: std::path::PathBuf,
+        previous: Option<Vec<u8>>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ConfigGuard {
+        pub(crate) fn new() -> Self {
+            let lock = CONFIG_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = PexConfig::config_path();
+            let previous = std::fs::read(&path).ok();
+            Self {
+                path,
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for ConfigGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(bytes) => {
+                    if let Some(parent) = self.path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&self.path, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
 
     fn parse(args: &[&str]) -> Result<ParsedArgs, String> {
         parse_pex_args(args.iter().map(|s| s.to_string()))

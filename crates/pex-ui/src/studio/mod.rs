@@ -138,9 +138,10 @@ impl StudioState {
                 load_warnings.push(format!("voices.json could not be loaded ({error})"));
                 Vec::new()
             });
-        let has_installed_model = curated_catalog()
-            .iter()
-            .any(|model| model.is_installed(&PexConfig::models_dir()));
+        let has_installed_model = curated_catalog().iter().any(|model| {
+            model.kind == pex_core::catalog::ModelKind::Tts
+                && model.is_installed(&PexConfig::models_dir())
+        });
         let mut status = crate::player::UiState::default().status;
         if config_override.default_speed.is_finite() && config_override.default_speed > 0.0 {
             status.speed = config_override.default_speed;
@@ -310,49 +311,7 @@ mod tests {
         click(rt, key);
     }
 
-    /// Restores the user's real config file on disk when the test ends, even on panic.
-    ///
-    /// Tests run in parallel on one machine with one real config file, so the whole
-    /// read-modify-restore sequence holds [`CONFIG_LOCK`]: without it one test's restore can
-    /// land in the middle of another test's write.
-    pub(super) static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct ConfigGuard {
-        path: std::path::PathBuf,
-        previous: Option<Vec<u8>>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl ConfigGuard {
-        fn new() -> Self {
-            let lock = CONFIG_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let path = PexConfig::config_path();
-            let previous = std::fs::read(&path).ok();
-            Self {
-                path,
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for ConfigGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(bytes) => {
-                    if let Some(parent) = self.path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&self.path, bytes);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&self.path);
-                }
-            }
-        }
-    }
+    pub(super) type ConfigGuard = crate::tests::ConfigGuard;
 
     /// Every built-in voice row that renders with the selected `"✓  "` prefix.
     fn selected_builtin_rows(rt: &Runtime<StudioState>) -> Vec<String> {
@@ -782,7 +741,7 @@ mod tests {
             .expect("voices-scroll has a layout")
             .0;
         let seventh = rt
-            .presented("curated-voice-kokoro-82m-fp32-am_michael")
+            .presented("curated-voice-kokoro-82m-int8-bf_emma")
             .expect("the 7th curated voice has a layout")
             .0;
         (card, scroll, seventh)

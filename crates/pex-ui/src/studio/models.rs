@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use pex_core::catalog::{ModelSpec, RuntimeKind, curated_catalog, find_model};
 use pex_core::config::PexConfig;
@@ -35,13 +35,23 @@ use super::widgets::{studio_btn_styled, studio_button, studio_danger_button, stu
 // The tab rebuilds its whole tree on every frame (and on every hover), so anything that touches
 // the filesystem or allocates a catalog belongs in a process-wide cache, not in `view`.
 
-/// Detected once per process: [`HardwareProfile::detect`] forks `nvidia-smi` and scans `/proc`
-/// and `/sys`, which is far too heavy to repeat for a view rebuild.
-static HARDWARE_PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
+/// Detected with a 60 s TTL: [`HardwareProfile::detect`] forks `nvidia-smi` and scans `/proc`
+/// and `/sys` (too heavy per view rebuild), while still reflecting changing free RAM/VRAM.
+static HARDWARE_PROFILE: Mutex<Option<(std::time::Instant, HardwareProfile)>> = Mutex::new(None);
 
-/// This machine's hardware, detected at most once.
-fn cached_hardware() -> &'static HardwareProfile {
-    HARDWARE_PROFILE.get_or_init(HardwareProfile::detect)
+/// This machine's hardware profile, refreshed every 60 s.
+fn cached_hardware() -> HardwareProfile {
+    let mut cache = HARDWARE_PROFILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, profile)) = cache.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return profile.clone();
+    }
+    let fresh = HardwareProfile::detect();
+    *cache = Some((std::time::Instant::now(), fresh.clone()));
+    fresh
 }
 
 /// Ids of models currently installed on disk, cached because `is_installed`
@@ -105,6 +115,7 @@ fn engine_rank(model: &ModelSpec) -> u8 {
         EngineKind::Piper => 1,
         EngineKind::Kokoro => 3,
         EngineKind::F5Tts | EngineKind::Chatterbox | EngineKind::Qwen3Tts => 2,
+        EngineKind::SileroVad | EngineKind::WhisperOnnx | EngineKind::MoonshineOnnx => 0,
     }
 }
 
@@ -138,13 +149,17 @@ pub fn recommend(
     guard_mb: u64,
     is_installed: impl Fn(&ModelSpec) -> bool,
 ) -> Option<ModelSpec> {
-    if let Some(spec) = catalog.iter().find(|model| model.id == default_model)
+    if let Some(spec) = catalog
+        .iter()
+        .find(|model| model.kind == pex_core::catalog::ModelKind::Tts && model.id == default_model)
         && is_installed(spec)
         && fits_machine(profile, spec, guard_mb)
     {
         return Some(spec.clone());
     }
-    let fitted = |model: &&ModelSpec| fits_machine(profile, model, guard_mb);
+    let fitted = |model: &&ModelSpec| {
+        model.kind == pex_core::catalog::ModelKind::Tts && fits_machine(profile, model, guard_mb)
+    };
     if let Some(spec) = best(
         catalog
             .iter()
@@ -582,7 +597,7 @@ fn offload_card(s: &StudioState, st: &StitchTheme) -> El {
 // --------------------------------------------------------------------- view
 
 pub fn view(s: &StudioState, st: &StitchTheme) -> El {
-    let hardware = cached_hardware();
+    let hardware = &cached_hardware();
     let guard_mb = s.config.unified_memory_floor_mb;
     let models_root = PexConfig::models_dir();
     let catalog = super::cached_catalog();
@@ -1162,46 +1177,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// Restores the user's real config when the test ends, even on panic: tests run in parallel
-    /// against one config file, so read-modify-restore holds a lock for the whole test.
-    /// Shares the lock in `studio::tests` so guards in different test modules
-    /// still serialize against each other.
-    struct ConfigGuard {
-        path: std::path::PathBuf,
-        previous: Option<Vec<u8>>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl ConfigGuard {
-        fn new() -> Self {
-            let lock = crate::studio::tests::CONFIG_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let path = PexConfig::config_path();
-            let previous = std::fs::read(&path).ok();
-            Self {
-                path,
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for ConfigGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(bytes) => {
-                    if let Some(parent) = self.path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&self.path, bytes);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&self.path);
-                }
-            }
-        }
-    }
+    type ConfigGuard = crate::tests::ConfigGuard;
 
     /// This machine's recommendation, recomputed the way the view does.
     fn machine_pick(rt: &mut Runtime<StudioState>) -> (ModelSpec, bool) {

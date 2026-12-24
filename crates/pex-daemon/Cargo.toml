@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 axum = "0.8"
+hound.workspace = true
 libc.workspace = true
 pex-audio = { path = "../pex-audio" }
 pex-core = { path = "../pex-core" }
