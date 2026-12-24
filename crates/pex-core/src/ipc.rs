@@ -33,6 +33,18 @@ pub enum DaemonRequest {
         #[serde(default)]
         mic_rms: Option<f32>,
     },
+    /// Capture one live microphone utterance (VAD-segmented, echo-suppressed)
+    /// and transcribe it with the active local STT model.
+    Listen {
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        language: Option<String>,
+    },
+    /// Mute or unmute microphone capture for conversational voice mode.
+    SetMicMuted {
+        muted: bool,
+    },
     Stop,
     NextSentence,
     PrevSentence,
@@ -236,6 +248,9 @@ pub struct DaemonStatus {
     /// Latest microphone RMS energy meter reading (0.0 when inactive).
     #[serde(default)]
     pub mic_rms: f32,
+    /// Whether microphone capture is muted for voice mode.
+    #[serde(default)]
+    pub mic_muted: bool,
 }
 
 impl Default for DaemonStatus {
@@ -260,6 +275,7 @@ impl Default for DaemonStatus {
             speed: default_status_speed(),
             voice_state: VoiceSessionState::default(),
             mic_rms: 0.0,
+            mic_muted: false,
         }
     }
 }

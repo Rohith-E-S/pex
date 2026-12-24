@@ -193,7 +193,7 @@ pub async fn install_model_cancellable(
         }
         let dest = dir.join(&art.filename);
         if dest.is_file() {
-            if existing_file_is_valid(&dest, art.sha256.as_deref()).await? {
+            if existing_file_is_valid(&dest, art.sha256.as_deref(), art.expected_size).await? {
                 continue;
             }
             tokio::fs::remove_file(&dest).await?;
@@ -217,6 +217,7 @@ pub async fn install_model_cancellable(
 
         let mut file = tokio::fs::File::create(&tmp).await?;
         let mut hasher = Sha256::new();
+        let mut written: u64 = 0;
         let download_res: Result<()> = async {
             loop {
                 let chunk = tokio::select! {
@@ -226,6 +227,7 @@ pub async fn install_model_cancellable(
                         .map_err(|e| PexError::Worker(format!("stream read error: {e}")))?,
                 };
                 let Some(chunk) = chunk else { break };
+                written = written.saturating_add(chunk.len() as u64);
                 hasher.update(&chunk);
                 file.write_all(&chunk).await?;
             }
@@ -250,6 +252,15 @@ pub async fn install_model_cancellable(
             return Err(cancelled(&spec.id));
         }
 
+        if let Some(expected_size) = art.expected_size
+            && written != expected_size
+        {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(PexError::Worker(format!(
+                "size mismatch for {}: expected {expected_size} bytes, got {written} bytes",
+                art.filename
+            )));
+        }
         if let Some(expected) = &art.sha256 {
             let actual = hex::encode(hasher.finalize());
             if !actual.eq_ignore_ascii_case(expected) {
@@ -278,13 +289,22 @@ fn part_tmp_path(dest: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Whether an existing destination file can be trusted: with an expected
-/// sha256, the file's hash must match; without one, at least the file
-/// must be non-empty.
-async fn existing_file_is_valid(dest: &Path, expected_sha256: Option<&str>) -> Result<bool> {
+/// Whether an existing destination file can be trusted: enforce `expected_size`
+/// when pinned, check SHA-256 when pinned, or require non-empty otherwise.
+async fn existing_file_is_valid(
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<bool> {
+    let len = tokio::fs::metadata(dest).await?.len();
+    if let Some(size) = expected_size
+        && len != size
+    {
+        return Ok(false);
+    }
     match expected_sha256 {
         Some(expected) => file_matches_sha256(dest, expected).await,
-        None => Ok(tokio::fs::metadata(dest).await?.len() > 0),
+        None => Ok(len > 0),
     }
 }
 
@@ -439,17 +459,31 @@ mod tests {
         let file = root.join("model.onnx");
         std::fs::write(&file, b"payload").unwrap();
         let good = hex::encode(Sha256::digest(b"payload"));
-        assert!(existing_file_is_valid(&file, Some(&good)).await.unwrap());
         assert!(
-            !existing_file_is_valid(&file, Some(&"0".repeat(64)))
+            existing_file_is_valid(&file, Some(&good), Some(7))
                 .await
                 .unwrap()
         );
-        assert!(existing_file_is_valid(&file, None).await.unwrap());
+        assert!(
+            !existing_file_is_valid(&file, Some(&good), Some(8))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !existing_file_is_valid(&file, Some(&"0".repeat(64)), None)
+                .await
+                .unwrap()
+        );
+        assert!(existing_file_is_valid(&file, None, Some(7)).await.unwrap());
+        assert!(!existing_file_is_valid(&file, None, Some(9)).await.unwrap());
 
         std::fs::write(&file, b"").unwrap();
-        assert!(!existing_file_is_valid(&file, None).await.unwrap());
-        assert!(!existing_file_is_valid(&file, Some(&good)).await.unwrap());
+        assert!(!existing_file_is_valid(&file, None, None).await.unwrap());
+        assert!(
+            !existing_file_is_valid(&file, Some(&good), None)
+                .await
+                .unwrap()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -2,7 +2,10 @@ pub mod input;
 pub mod vad;
 
 pub use input::{AudioInput, AudioInputRing, INPUT_TARGET_SAMPLE_RATE};
-pub use vad::{EnergyVad, VadConfig, VadEvent, VoiceActivityDetector, frame_rms};
+pub use vad::{
+    BargeInAction, BargeInTracker, DeadInputDetector, EnergyVad, VadConfig, VadEvent,
+    VoiceActivityDetector, frame_rms,
+};
 
 use std::{
     collections::HashSet,

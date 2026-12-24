@@ -22,9 +22,9 @@ use pex_core::{
     download::JobRegistry,
     hardware::{HardwareProfile, LoadFitDecision},
     ipc::{
-        DaemonPhase, DaemonRequest, DaemonResponse, DaemonStatus, VoiceEvent, VoiceSessionState,
-        WorkerRequest, WorkerResponse, le_bytes_to_f32_vec, read_json_frame, read_raw_frame,
-        write_json_frame,
+        DaemonPhase, DaemonRequest, DaemonResponse, DaemonStatus, MAX_FRAME_BYTES, VoiceEvent,
+        VoiceSessionState, WorkerRequest, WorkerResponse, f32_slice_to_le_bytes,
+        le_bytes_to_f32_vec, read_json_frame, read_raw_frame, write_json_frame, write_raw_frame,
     },
     lifecycle::{ModelBackendLifecycle, ModelLifecycleManager, ModelState},
     voices::{VoiceProfile, VoiceStore},
@@ -51,8 +51,16 @@ struct WorkerHandle {
     supports_native_speed: bool,
 }
 
+struct SttWorkerHandle {
+    model_id: String,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
 const WORKER_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const WORKER_SYNTH_TIMEOUT: Duration = Duration::from_secs(600);
+const WORKER_TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
 /// A paused speech unloads its model after this long; resume reloads it.
 const PAUSE_UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Max segments allowed to queue ahead of playback before synthesis pauses.
@@ -138,6 +146,76 @@ fn create_spill_wav(sample_rate: u32, samples: &[f32]) -> Result<PathBuf> {
     Err(PexError::Audio(
         "could not create a unique chapter spill file".into(),
     ))
+}
+
+const MAX_FAILED_RECORDINGS: usize = 20;
+
+/// Directory where failed voice recordings are kept for retry with `pex transcribe`.
+pub fn failed_audio_dir() -> PathBuf {
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
+        let path = PathBuf::from(state);
+        if path.is_absolute() {
+            return path.join("pex").join("failed-audio");
+        }
+    }
+    PexConfig::data_dir().join("failed-audio")
+}
+
+/// Save a failed utterance WAV (`0o600` on Unix) and prune older files beyond 20.
+fn save_failed_recording(sample_rate: u32, samples: &[f32]) -> Result<PathBuf> {
+    let dir = failed_audio_dir();
+    std::fs::create_dir_all(&dir)?;
+    chmod_best_effort(&dir, 0o700);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let path = dir.join(format!("failed-{stamp}-{}.wav", std::process::id()));
+    let mut file = std::fs::File::create(&path)?;
+    chmod_best_effort(&path, 0o600);
+    write_wav_to(&mut file, sample_rate, samples)?;
+    prune_failed_recordings(&dir, MAX_FAILED_RECORDINGS);
+    Ok(path)
+}
+
+fn prune_failed_recordings(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut wavs: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")))
+        .map(|p| {
+            let mtime = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            (mtime, p)
+        })
+        .collect();
+    if wavs.len() <= keep {
+        return;
+    }
+    wavs.sort_by_key(|(t, _)| *t);
+    let remove_count = wavs.len() - keep;
+    for (_, path) in wavs.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Most recent failed recording saved by `listen_once`, if any.
+pub fn latest_failed_recording() -> Option<PathBuf> {
+    let dir = failed_audio_dir();
+    let entries = std::fs::read_dir(dir).ok()?;
+    entries
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")))
+        .max_by_key(|p| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH)
+        })
 }
 
 /// Clamp a requested speed to 0.5..=3.0; non-finite speeds fall back.
@@ -743,8 +821,10 @@ pub struct PexDaemon {
     pause_unload_timeout: Duration,
     voice_state: Mutex<VoiceSessionState>,
     mic_rms: Mutex<f32>,
+    mic_muted: AtomicBool,
     ducked: AtomicBool,
     events_tx: broadcast::Sender<VoiceEvent>,
+    stt_worker: Mutex<Option<SttWorkerHandle>>,
     test_synth: bool,
     shutdown_tx: watch::Sender<bool>,
     // Kept alive so `request_shutdown` still records the flag before the
@@ -808,8 +888,10 @@ impl PexDaemon {
             pause_unload_timeout,
             voice_state: Mutex::new(VoiceSessionState::Idle),
             mic_rms: Mutex::new(0.0),
+            mic_muted: AtomicBool::new(false),
             ducked: AtomicBool::new(false),
             events_tx,
+            stt_worker: Mutex::new(None),
             test_synth,
             shutdown_tx,
             _shutdown_rx: shutdown_rx,
@@ -849,6 +931,112 @@ impl PexDaemon {
         });
     }
 
+    async fn stop_stt_worker(&self) {
+        let mut guard = self.stt_worker.lock().await;
+        let Some(mut worker) = guard.take() else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let _ = write_json_frame(&mut worker.stdin, &WorkerRequest::Shutdown).await;
+        if tokio::time::timeout_at(
+            deadline,
+            read_json_frame::<_, WorkerResponse>(&mut worker.stdout),
+        )
+        .await
+        .is_ok_and(|res| matches!(res, Ok(Some(WorkerResponse::Bye))))
+        {
+            let _ = tokio::time::timeout_at(deadline, worker.child.wait()).await;
+        }
+        if worker.child.try_wait().ok().flatten().is_none() {
+            signal_process_group(worker.child.id(), libc::SIGTERM);
+            if tokio::time::timeout(Duration::from_millis(500), worker.child.wait())
+                .await
+                .is_err()
+            {
+                signal_process_group(worker.child.id(), libc::SIGKILL);
+                let _ = worker.child.wait().await;
+            }
+        }
+    }
+
+    async fn poison_stt_worker(guard: &mut Option<SttWorkerHandle>) {
+        if let Some(mut worker) = guard.take() {
+            signal_process_group(worker.child.id(), libc::SIGKILL);
+            let _ = tokio::time::timeout(Duration::from_millis(500), worker.child.wait()).await;
+        }
+    }
+
+    async fn spawn_stt_worker(
+        &self,
+        model: &pex_core::catalog::ModelSpec,
+        root: &Path,
+    ) -> Result<SttWorkerHandle> {
+        let worker_bin = WorkerProcessBackend::worker_path();
+        if !worker_bin.is_file() {
+            return Err(PexError::Worker(format!(
+                "native worker binary not found at {}",
+                worker_bin.display()
+            )));
+        }
+        let mut cmd = Command::new(&worker_bin);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| PexError::Worker(format!("failed to spawn STT worker: {e}")))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| PexError::Worker("STT worker missing stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| PexError::Worker("STT worker missing stdout".into()))?;
+        let mut stdout = BufReader::new(stdout);
+        let threads = self
+            .config
+            .max_cpu_threads
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get().min(4)));
+        let req = WorkerRequest::LoadModel {
+            model_id: model.id.clone(),
+            model_dir: model.model_dir(root).to_string_lossy().into_owned(),
+            use_gpu: false,
+            threads,
+        };
+        write_json_frame(&mut stdin, &req)
+            .await
+            .map_err(WorkerProcessBackend::map_worker_io)?;
+        let resp: WorkerResponse =
+            tokio::time::timeout(WORKER_LOAD_TIMEOUT, read_json_frame(&mut stdout))
+                .await
+                .map_err(|_| PexError::Worker("STT worker timed out while loading model".into()))?
+                .map_err(WorkerProcessBackend::map_worker_io)?
+                .ok_or_else(|| PexError::Worker("STT worker exited during model load".into()))?;
+        match resp {
+            WorkerResponse::Loaded { .. } => Ok(SttWorkerHandle {
+                model_id: model.id.clone(),
+                child,
+                stdin,
+                stdout,
+            }),
+            WorkerResponse::Error { message } => {
+                signal_process_group(child.id(), libc::SIGKILL);
+                let _ = child.wait().await;
+                Err(PexError::Worker(message))
+            }
+            other => {
+                signal_process_group(child.id(), libc::SIGKILL);
+                let _ = child.wait().await;
+                Err(PexError::Worker(format!(
+                    "unexpected STT worker load response: {other:?}"
+                )))
+            }
+        }
+    }
+
     /// Transcribe mono f32 PCM samples using the configured local STT backend.
     /// In `test_synth` mode returns a deterministic transcript so the full
     /// voice-mode loop can be tested without external model weights.
@@ -881,16 +1069,263 @@ impl PexDaemon {
         let root = PexConfig::models_dir();
         let stt_models =
             pex_core::catalog::installed_models_of_kind(&root, pex_core::catalog::ModelKind::Stt);
-        self.set_voice_state(VoiceSessionState::Idle, None).await;
-        let Some(model) = stt_models.into_iter().next() else {
+        if stt_models.is_empty() {
+            self.set_voice_state(VoiceSessionState::Idle, None).await;
             return Err(PexError::ModelNotInstalled(
-                "no local STT model is installed (run `pex models install moonshine-tiny-onnx` or `whisper-tiny-en-onnx`)".into(),
+                "no local STT model is installed — run `pex models pull moonshine-tiny-onnx` (fast EN, ~32 MB), `moonshine-base-onnx` (balanced EN, ~251 MB), `parakeet-tdt-0.6b-v3-int8` (EU+punct), or `dolphin-base` (40+ langs incl. hi/ar)".into(),
             ));
+        }
+        let is_supported_stt = |e: EngineKind| {
+            matches!(
+                e,
+                EngineKind::MoonshineOnnx | EngineKind::ParakeetOnnx | EngineKind::CohereOnnx
+            )
         };
-        Err(PexError::Worker(format!(
-            "local STT model '{}' is installed, but native ONNX mel/decoder execution is not yet enabled; start daemon with --test-synth for synthetic loop tests",
-            model.id
-        )))
+        let preferred_id = self.effective_config().default_stt_model;
+        let model = preferred_id
+            .as_deref()
+            .and_then(|id| stt_models.iter().find(|m| m.id == id))
+            .or_else(|| stt_models.iter().find(|m| is_supported_stt(m.engine)))
+            .unwrap_or(&stt_models[0]);
+        if !is_supported_stt(model.engine) {
+            self.set_voice_state(VoiceSessionState::Idle, None).await;
+            return Err(PexError::Worker(format!(
+                "local STT model '{}' ({}) is installed, but native execution currently supports Moonshine, Parakeet TDT, and Cohere Transcribe; Wave 1C adds SenseVoice/Dolphin/Paraformer/Whisper",
+                model.id, model.engine
+            )));
+        }
+
+        let pcm_16k: std::borrow::Cow<'_, [f32]> = if sample_rate == 16_000 {
+            std::borrow::Cow::Borrowed(samples)
+        } else {
+            let owned = samples.to_vec();
+            let resampled = tokio::task::spawn_blocking(move || {
+                pex_audio::resample_mono(&owned, sample_rate, 16_000)
+            })
+            .await
+            .map_err(|e| PexError::Worker(format!("resample task failed: {e}")))?;
+            std::borrow::Cow::Owned(resampled)
+        };
+        let bytes = f32_slice_to_le_bytes(&pcm_16k);
+        if bytes.len() > MAX_FRAME_BYTES {
+            self.set_voice_state(VoiceSessionState::Idle, None).await;
+            return Err(PexError::Config(format!(
+                "audio payload too large for local STT ({} bytes > {MAX_FRAME_BYTES} max)",
+                bytes.len()
+            )));
+        }
+
+        let mut guard = self.stt_worker.lock().await;
+        if guard.as_ref().is_some_and(|w| w.model_id != model.id) {
+            Self::poison_stt_worker(&mut guard).await;
+        }
+        if guard.is_none() {
+            match self.spawn_stt_worker(model, &root).await {
+                Ok(worker) => *guard = Some(worker),
+                Err(err) => {
+                    self.set_voice_state(VoiceSessionState::Idle, None).await;
+                    return Err(err);
+                }
+            }
+        }
+        let worker = guard.as_mut().expect("stt worker initialized");
+        let req = WorkerRequest::Transcribe {
+            sample_rate: 16_000,
+            pcm_f32_le_bytes: bytes.len(),
+            language: language.clone(),
+        };
+        let mut framed_error = false;
+        let result: Result<(String, Option<String>, u64)> = async {
+            write_json_frame(&mut worker.stdin, &req)
+                .await
+                .map_err(WorkerProcessBackend::map_worker_io)?;
+            write_raw_frame(&mut worker.stdin, &bytes)
+                .await
+                .map_err(WorkerProcessBackend::map_worker_io)?;
+            let resp: WorkerResponse = tokio::time::timeout(
+                WORKER_TRANSCRIBE_TIMEOUT,
+                read_json_frame(&mut worker.stdout),
+            )
+            .await
+            .map_err(|_| PexError::Worker("STT worker timed out while transcribing".into()))?
+            .map_err(WorkerProcessBackend::map_worker_io)?
+            .ok_or_else(|| PexError::Worker("STT worker exited during transcription".into()))?;
+            match resp {
+                WorkerResponse::Transcript {
+                    text,
+                    language,
+                    duration_ms,
+                } => Ok((text, language, duration_ms)),
+                WorkerResponse::Error { message } => {
+                    framed_error = true;
+                    Err(PexError::Worker(message))
+                }
+                other => Err(PexError::Worker(format!(
+                    "unexpected STT worker response: {other:?}"
+                ))),
+            }
+        }
+        .await;
+        if result.is_err() && !framed_error {
+            Self::poison_stt_worker(&mut guard).await;
+        }
+        drop(guard);
+        self.set_voice_state(VoiceSessionState::Idle, None).await;
+        if let Ok((ref text, _, ms)) = result {
+            let _ = self.events_tx.send(VoiceEvent::Transcript {
+                text: text.clone(),
+                duration_ms: ms,
+            });
+        }
+        result
+    }
+
+    /// Capture one live microphone utterance (VAD-segmented, echo-suppressed,
+    /// dead-input guarded, duck-then-interrupt barge-in) and transcribe it.
+    pub async fn listen_once(
+        self: &Arc<Self>,
+        timeout: Duration,
+        language: Option<String>,
+    ) -> Result<(String, Option<String>, u64)> {
+        if self.mic_muted.load(Ordering::Acquire) {
+            return Err(PexError::Config(
+                "microphone is muted — unmute before listening".into(),
+            ));
+        }
+        let cfg = self.effective_config();
+        if self.test_synth {
+            let synth = vec![0.0f32; 16_000 / 2];
+            self.set_voice_state(VoiceSessionState::Listening, Some(0.15))
+                .await;
+            let res = self.transcribe_pcm(16_000, &synth, language).await;
+            self.set_voice_state(VoiceSessionState::Idle, Some(0.0))
+                .await;
+            return res;
+        }
+
+        let input = pex_audio::AudioInput::open_default().map_err(|e| {
+            PexError::Audio(format!(
+                "no microphone available ({e}); check your input device or run `pex doctor`"
+            ))
+        })?;
+        let vad_cfg = pex_audio::VadConfig {
+            hangover_ms: cfg.silence_timeout_ms.clamp(160, 5_000) as u32,
+            ..pex_audio::VadConfig::default()
+        };
+        let frame_ms = vad_cfg.frame_ms;
+        let frame_samples = vad_cfg.frame_samples();
+        let mut vad = pex_audio::EnergyVad::new(vad_cfg);
+        use pex_audio::VoiceActivityDetector as _;
+        let mut dead_input = pex_audio::DeadInputDetector::new(cfg.dead_input_timeout_ms);
+        let mut barge_in = pex_audio::BargeInTracker::new(cfg.barge_in_confirm_ms);
+        let ref_buf = self.reference_buffer();
+        let mut pending = Vec::<f32>::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_rms_emit = tokio::time::Instant::now() - Duration::from_secs(1);
+        let mut we_ducked = false;
+
+        self.set_voice_state(VoiceSessionState::Listening, Some(0.0))
+            .await;
+
+        let captured: Result<Vec<f32>> = loop {
+            if self.mic_muted.load(Ordering::Acquire) {
+                break Err(PexError::Config("listening cancelled: mic muted".into()));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                if let Some(tail) = vad.flush() {
+                    break Ok(tail);
+                }
+                break Err(PexError::Audio("no speech detected before timeout".into()));
+            }
+            let _ = input.recover_if_needed();
+            pending.extend(input.drain_16k_mono());
+
+            let mut finished = None;
+            while pending.len() >= frame_samples {
+                let frame: Vec<f32> = pending.drain(..frame_samples).collect();
+                if dead_input.process_frame(&frame, frame_ms) {
+                    finished = Some(Err(PexError::Audio(
+                        "no mic signal detected (exact digital silence) — check your mute switch or input device".into(),
+                    )));
+                    break;
+                }
+                let rms = pex_audio::frame_rms(&frame);
+                if last_rms_emit.elapsed() >= Duration::from_millis(66) {
+                    last_rms_emit = tokio::time::Instant::now();
+                    self.set_voice_state(VoiceSessionState::Listening, Some(rms))
+                        .await;
+                }
+                let playback_rms = ref_buf.recent_rms(frame_samples);
+                let ev = vad.process_frame(&frame, playback_rms);
+                let is_speech = matches!(
+                    ev,
+                    pex_audio::VadEvent::SpeechStart | pex_audio::VadEvent::SpeechActive
+                );
+                if cfg.barge_in_enabled && self.speech_running().await {
+                    match barge_in.on_frame(is_speech, frame_ms) {
+                        pex_audio::BargeInAction::Duck => {
+                            self.ducked.store(true, Ordering::SeqCst);
+                            self.audio.set_gain(cfg.duck_gain);
+                            we_ducked = true;
+                        }
+                        pex_audio::BargeInAction::Unduck => {
+                            if we_ducked {
+                                self.ducked.store(false, Ordering::SeqCst);
+                                self.audio.set_gain(1.0);
+                                we_ducked = false;
+                            }
+                        }
+                        pex_audio::BargeInAction::Interrupt => {
+                            self.cancel_speech().await;
+                            self.ducked.store(false, Ordering::SeqCst);
+                            self.audio.set_gain(1.0);
+                            we_ducked = false;
+                            self.reset_phase().await;
+                        }
+                        pex_audio::BargeInAction::None => {}
+                    }
+                }
+                if let pex_audio::VadEvent::SpeechEnd(utterance) = ev {
+                    finished = Some(Ok(utterance));
+                    break;
+                }
+            }
+            if let Some(res) = finished {
+                break res;
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        };
+
+        input.stop();
+        if we_ducked {
+            self.ducked.store(false, Ordering::SeqCst);
+            self.audio.set_gain(1.0);
+        }
+
+        let utterance = match captured {
+            Ok(samples) => samples,
+            Err(err) => {
+                self.set_voice_state(VoiceSessionState::Idle, Some(0.0))
+                    .await;
+                return Err(err);
+            }
+        };
+
+        match self.transcribe_pcm(16_000, &utterance, language).await {
+            Ok(ok) => Ok(ok),
+            Err(err) => {
+                if cfg.keep_failed_recordings
+                    && let Ok(saved) = save_failed_recording(16_000, &utterance)
+                {
+                    return Err(PexError::Worker(format!(
+                        "{err} (saved recording to {}; retry with `pex transcribe {}`)",
+                        saved.display(),
+                        saved.display()
+                    )));
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Reference playback buffer for echo-suppressed VAD comparison.
@@ -1414,8 +1849,9 @@ impl PexDaemon {
             DaemonRequest::Duck => {
                 // Smooth gain ducking instead of hard-pausing keeps playback
                 // responsive while the user speaks or dictates.
+                let gain = self.effective_config().duck_gain;
                 self.ducked.store(true, Ordering::SeqCst);
-                self.audio.set_gain(0.20);
+                self.audio.set_gain(gain);
                 DaemonResponse::Ok {
                     message: "ducked".into(),
                 }
@@ -1445,6 +1881,33 @@ impl PexDaemon {
                 self.set_voice_state(state, mic_rms).await;
                 DaemonResponse::Ok {
                     message: state.to_string(),
+                }
+            }
+            DaemonRequest::SetMicMuted { muted } => {
+                self.mic_muted.store(muted, Ordering::Release);
+                if muted {
+                    self.set_voice_state(VoiceSessionState::Idle, Some(0.0))
+                        .await;
+                }
+                DaemonResponse::Ok {
+                    message: if muted { "mic muted" } else { "mic unmuted" }.into(),
+                }
+            }
+            DaemonRequest::Listen {
+                timeout_ms,
+                language,
+            } => {
+                let timeout =
+                    Duration::from_millis(timeout_ms.unwrap_or(20_000).clamp(500, 60_000));
+                match self.listen_once(timeout, language).await {
+                    Ok((text, language, duration_ms)) => DaemonResponse::Transcript {
+                        text,
+                        language,
+                        duration_ms,
+                    },
+                    Err(error) => DaemonResponse::Error {
+                        message: error.to_string(),
+                    },
                 }
             }
             DaemonRequest::Pause => {
@@ -1547,6 +2010,7 @@ impl PexDaemon {
                 let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
                 self.reset_phase().await;
+                self.stop_stt_worker().await;
                 match self.lifecycle.force_unload().await {
                     Ok(()) => DaemonResponse::Ok {
                         message: "model unloaded".into(),
@@ -1560,6 +2024,7 @@ impl PexDaemon {
                 let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
                 self.reset_phase().await;
+                self.stop_stt_worker().await;
                 match self.lifecycle.unload_now().await {
                     Ok(()) => DaemonResponse::Ok {
                         message: "worker unloaded immediately".into(),
@@ -1628,6 +2093,7 @@ impl PexDaemon {
                 let unload_in_secs = lifecycle.unload_in_secs();
                 let voice_state = *self.voice_state.lock().await;
                 let mic_rms = *self.mic_rms.lock().await;
+                let mic_muted = self.mic_muted.load(Ordering::Acquire);
                 DaemonResponse::Status(Box::new(DaemonStatus {
                     pid: std::process::id(),
                     loaded_model: lifecycle.loaded_model,
@@ -1648,12 +2114,14 @@ impl PexDaemon {
                     speed: *self.active_speed.lock().await,
                     voice_state,
                     mic_rms,
+                    mic_muted,
                 }))
             }
             DaemonRequest::ShutdownDaemon => {
                 let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
                 self.reset_phase().await;
+                self.stop_stt_worker().await;
                 let _ = self.lifecycle.force_unload().await;
                 DaemonResponse::Ok {
                     message: "daemon shutdown requested".into(),
@@ -2894,5 +3362,49 @@ mod tests {
         assert_eq!(st.playback_state, "idle");
         assert_eq!(st.total_chunks, 0);
         assert!((daemon.audio.gain() - 1.0).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn listen_mute_and_failed_recording_pruning() {
+        let daemon = daemon();
+        assert!(matches!(
+            daemon
+                .handle_request(DaemonRequest::SetMicMuted { muted: true })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+        assert!(status_of(&daemon).await.mic_muted);
+        let muted_resp = daemon
+            .handle_request(DaemonRequest::Listen {
+                timeout_ms: Some(1_000),
+                language: None,
+            })
+            .await;
+        assert!(matches!(muted_resp, DaemonResponse::Error { .. }));
+
+        assert!(matches!(
+            daemon
+                .handle_request(DaemonRequest::SetMicMuted { muted: false })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+        let ok_resp = daemon
+            .handle_request(DaemonRequest::Listen {
+                timeout_ms: Some(1_000),
+                language: Some("en".into()),
+            })
+            .await;
+        assert!(matches!(ok_resp, DaemonResponse::Transcript { .. }));
+
+        let tmp = std::env::temp_dir().join(format!("pex-prune-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for i in 0..25u32 {
+            let p = tmp.join(format!("f-{i:02}.wav"));
+            std::fs::write(&p, b"wav").unwrap();
+        }
+        prune_failed_recordings(&tmp, 20);
+        let left = std::fs::read_dir(&tmp).unwrap().count();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(left, 20);
     }
 }

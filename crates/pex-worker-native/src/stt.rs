@@ -1,0 +1,613 @@
+//! Native ONNX speech-to-text (Moonshine) and VAD (Silero v5) inference.
+//!
+//! Model contracts follow `peteonrails/voxtype`:
+//! - Moonshine runs encoder (`[1, N]` f32 @ 16 kHz) + merged KV-cache decoder
+//!   with `DECODER_START_TOKEN_ID = 1`, `EOS_TOKEN_ID = 2`, saving step-0
+//!   encoder cross-attention KV because cached steps emit empty encoder KV.
+//! - AMD MIGraphX 7.2 cannot compile Moonshine's `If` op, so Moonshine stays
+//!   on the CPU execution provider unless CUDA/ROCm is explicitly safe.
+//! - Silero VAD v5 takes 512-sample chunks @ 16 kHz prepended with 64 context
+//!   samples plus recurrent `state [2, 1, 128]` and `sr`.
+
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ort::environment::Environment;
+use ort::session::builder::GraphOptimizationLevel;
+use ort::session::{Session, SessionInputValue};
+use ort::value::{DynValue, Tensor};
+use tokenizers::Tokenizer;
+
+const DECODER_START_TOKEN_ID: i64 = 1;
+const EOS_TOKEN_ID: i64 = 2;
+const MAX_TOKENS_PER_SECOND: f32 = 8.0;
+const ABSOLUTE_MAX_TOKENS: usize = 512;
+
+/// Native ONNX Moonshine encoder-decoder STT engine.
+#[derive(Debug)]
+pub struct MoonshineStt {
+    encoder: Session,
+    decoder: Session,
+    tokenizer: Tokenizer,
+    encoder_output_name: String,
+    decoder_kv_inputs: Vec<String>,
+    encoder_kv_inputs: Vec<String>,
+    decoder_kv_outputs: Vec<String>,
+    encoder_kv_outputs: Vec<String>,
+    num_heads: usize,
+    head_dim: usize,
+    pub backend_label: String,
+}
+
+impl MoonshineStt {
+    pub fn load(
+        environment: &Environment,
+        model_id: &str,
+        dir: &Path,
+        threads: usize,
+    ) -> Result<Self, String> {
+        let (encoder_path, decoder_path) = resolve_moonshine_files(dir)?;
+        let tokenizer_path = dir.join("tokenizer.json");
+        if !tokenizer_path.is_file() {
+            return Err(format!(
+                "Moonshine tokenizer.json missing in {}",
+                dir.display()
+            ));
+        }
+
+        let tokenizer = Tokenizer::from_file(&tokenizer_path)
+            .map_err(|e| format!("Failed to load tokenizer {}: {e}", tokenizer_path.display()))?;
+
+        let encoder = build_cpu_session(environment, &encoder_path, threads)?;
+        let decoder = build_cpu_session(environment, &decoder_path, threads)?;
+
+        let encoder_output_name = encoder
+            .outputs()
+            .first()
+            .map(|o| o.name().to_string())
+            .unwrap_or_else(|| "last_hidden_state".to_string());
+
+        let mut kv_inputs: Vec<String> = decoder
+            .inputs()
+            .iter()
+            .map(|i| i.name().to_string())
+            .filter(|n| n.starts_with("past_key_values"))
+            .collect();
+        kv_inputs.sort();
+
+        let mut kv_outputs: Vec<String> = decoder
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_string())
+            .filter(|n| n.starts_with("present"))
+            .collect();
+        kv_outputs.sort();
+
+        let decoder_kv_inputs: Vec<String> = kv_inputs
+            .iter()
+            .filter(|n| n.contains(".decoder."))
+            .cloned()
+            .collect();
+        let encoder_kv_inputs: Vec<String> = kv_inputs
+            .iter()
+            .filter(|n| n.contains(".encoder."))
+            .cloned()
+            .collect();
+        let decoder_kv_outputs: Vec<String> = kv_outputs
+            .iter()
+            .filter(|n| n.contains(".decoder."))
+            .cloned()
+            .collect();
+        let encoder_kv_outputs: Vec<String> = kv_outputs
+            .iter()
+            .filter(|n| n.contains(".encoder."))
+            .cloned()
+            .collect();
+
+        if decoder_kv_inputs.is_empty() || decoder_kv_outputs.is_empty() {
+            return Err(format!(
+                "Moonshine decoder {} does not expose expected merged KV-cache slots",
+                decoder_path.display()
+            ));
+        }
+
+        let (num_heads, head_dim) = detect_kv_dims(&decoder, model_id);
+        Ok(Self {
+            encoder,
+            decoder,
+            tokenizer,
+            encoder_output_name,
+            decoder_kv_inputs,
+            encoder_kv_inputs,
+            decoder_kv_outputs,
+            encoder_kv_outputs,
+            num_heads,
+            head_dim,
+            backend_label: "onnx-cpu (moonshine)".to_string(),
+        })
+    }
+
+    /// Transcribe mono 16 kHz f32 PCM samples with cooperative cancellation.
+    pub fn transcribe(&mut self, samples: &[f32], cancel: &AtomicBool) -> Result<String, String> {
+        if samples.is_empty() {
+            return Err("Empty audio buffer".to_string());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("transcription cancelled".to_string());
+        }
+
+        // Sanitize non-finite samples so a single NaN cannot poison the encoder.
+        let clean: Vec<f32> = samples
+            .iter()
+            .map(|&s| {
+                if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let duration_secs = clean.len() as f32 / 16_000.0;
+
+        let input_tensor = Tensor::<f32>::from_array(([1usize, clean.len()], clean))
+            .map_err(|e| format!("Failed to build Moonshine encoder input tensor: {e}"))?;
+
+        let mut encoder_outputs = self
+            .encoder
+            .run(ort::inputs![input_tensor])
+            .map_err(|e| format!("Moonshine encoder inference failed: {e}"))?;
+
+        let encoder_hidden = encoder_outputs
+            .remove(&self.encoder_output_name)
+            .ok_or_else(|| "Moonshine encoder produced no output".to_string())?;
+        drop(encoder_outputs);
+
+        let max_tokens =
+            ((duration_secs * MAX_TOKENS_PER_SECOND) as usize).clamp(16, ABSOLUTE_MAX_TOKENS);
+        let mut generated: Vec<i64> = vec![DECODER_START_TOKEN_ID];
+        let mut decoder_kv_cache: Vec<DynValue> = Vec::new();
+        let mut encoder_kv_cache: Vec<DynValue> = Vec::new();
+        let dummy_size = self.num_heads * self.head_dim;
+
+        for step in 0..max_tokens {
+            if cancel.load(Ordering::Acquire) {
+                return Err("transcription cancelled".to_string());
+            }
+
+            let input_ids = if step == 0 {
+                Tensor::<i64>::from_array(([1usize, generated.len()], generated.clone()))
+            } else {
+                let last = *generated.last().unwrap_or(&DECODER_START_TOKEN_ID);
+                Tensor::<i64>::from_array(([1usize, 1usize], vec![last]))
+            }
+            .map_err(|e| format!("Failed to build input_ids tensor: {e}"))?;
+
+            let mut inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+                Vec::with_capacity(3 + self.decoder_kv_inputs.len() + self.encoder_kv_inputs.len());
+            inputs.push((Cow::Borrowed("input_ids"), input_ids.into()));
+            inputs.push((
+                Cow::Borrowed("encoder_hidden_states"),
+                SessionInputValue::from(&encoder_hidden),
+            ));
+
+            if step == 0 {
+                for kv_name in &self.decoder_kv_inputs {
+                    let dummy = Tensor::<f32>::from_array((
+                        [1usize, self.num_heads, 1usize, self.head_dim],
+                        vec![0.0f32; dummy_size],
+                    ))
+                    .map_err(|e| format!("Failed to build dummy decoder KV tensor: {e}"))?;
+                    inputs.push((Cow::Borrowed(kv_name.as_str()), dummy.into()));
+                }
+                for kv_name in &self.encoder_kv_inputs {
+                    let dummy = Tensor::<f32>::from_array((
+                        [1usize, self.num_heads, 1usize, self.head_dim],
+                        vec![0.0f32; dummy_size],
+                    ))
+                    .map_err(|e| format!("Failed to build dummy encoder KV tensor: {e}"))?;
+                    inputs.push((Cow::Borrowed(kv_name.as_str()), dummy.into()));
+                }
+            } else {
+                for (i, kv_name) in self.decoder_kv_inputs.iter().enumerate() {
+                    inputs.push((
+                        Cow::Borrowed(kv_name.as_str()),
+                        SessionInputValue::from(&decoder_kv_cache[i]),
+                    ));
+                }
+                for (i, kv_name) in self.encoder_kv_inputs.iter().enumerate() {
+                    inputs.push((
+                        Cow::Borrowed(kv_name.as_str()),
+                        SessionInputValue::from(&encoder_kv_cache[i]),
+                    ));
+                }
+            }
+
+            let use_cache = Tensor::<bool>::from_array(([1usize], vec![step > 0]))
+                .map_err(|e| format!("Failed to build use_cache_branch tensor: {e}"))?;
+            inputs.push((Cow::Borrowed("use_cache_branch"), use_cache.into()));
+
+            let mut outputs = self
+                .decoder
+                .run(inputs)
+                .map_err(|e| format!("Moonshine decoder failed at step {step}: {e}"))?;
+
+            let next_token = {
+                let logits_val = &outputs["logits"];
+                let (shape, data) = logits_val
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| format!("Failed to extract Moonshine logits: {e}"))?;
+                let slice: &[f32] = match shape.len() {
+                    3 => {
+                        let seq_len = shape[1].max(1) as usize;
+                        let vocab = shape[2] as usize;
+                        let offset = (seq_len - 1) * vocab;
+                        data.get(offset..offset + vocab)
+                            .ok_or_else(|| "Moonshine logits slice out of bounds".to_string())?
+                    }
+                    2 => {
+                        let vocab = shape[1] as usize;
+                        data.get(..vocab)
+                            .ok_or_else(|| "Moonshine logits slice out of bounds".to_string())?
+                    }
+                    _ => return Err(format!("Unexpected Moonshine logits shape: {shape:?}")),
+                };
+                argmax(slice).ok_or_else(|| "Empty logits vector".to_string())?
+            };
+
+            if next_token == EOS_TOKEN_ID {
+                break;
+            }
+            generated.push(next_token);
+
+            if is_stuck_repeating(&generated[1..]) {
+                break;
+            }
+
+            let mut next_decoder_kv = Vec::with_capacity(self.decoder_kv_outputs.len());
+            for name in &self.decoder_kv_outputs {
+                if let Some(val) = outputs.remove(name.as_str()) {
+                    next_decoder_kv.push(val);
+                }
+            }
+            if next_decoder_kv.len() != self.decoder_kv_inputs.len() {
+                return Err(format!(
+                    "Moonshine decoder KV output count mismatch: got {}, expected {}",
+                    next_decoder_kv.len(),
+                    self.decoder_kv_inputs.len()
+                ));
+            }
+            decoder_kv_cache = next_decoder_kv;
+
+            if step == 0 {
+                let mut enc_kv = Vec::with_capacity(self.encoder_kv_outputs.len());
+                for name in &self.encoder_kv_outputs {
+                    if let Some(val) = outputs.remove(name.as_str()) {
+                        enc_kv.push(val);
+                    }
+                }
+                if enc_kv.len() != self.encoder_kv_inputs.len() {
+                    return Err(format!(
+                        "Moonshine encoder KV output count mismatch: got {}, expected {}",
+                        enc_kv.len(),
+                        self.encoder_kv_inputs.len()
+                    ));
+                }
+                encoder_kv_cache = enc_kv;
+            }
+        }
+
+        let token_ids: Vec<u32> = generated.iter().skip(1).map(|&id| id as u32).collect();
+        let text = self
+            .tokenizer
+            .decode(&token_ids, true)
+            .map_err(|e| format!("Moonshine tokenizer decode failed: {e}"))?;
+        Ok(text.trim().to_string())
+    }
+}
+
+/// Native ONNX Silero VAD v5 engine (512 samples @ 16 kHz per frame).
+#[derive(Debug)]
+pub struct SileroVadOnnx {
+    session: Session,
+    state: Vec<f32>,
+    context: Vec<f32>,
+    pub backend_label: String,
+}
+
+impl SileroVadOnnx {
+    pub const CHUNK_SAMPLES: usize = 512;
+    const CONTEXT_SAMPLES: usize = 64;
+    const STATE_SIZE: usize = 2 * 128;
+
+    pub fn load(
+        environment: &Environment,
+        model_path: &Path,
+        threads: usize,
+    ) -> Result<Self, String> {
+        let session = build_cpu_session(environment, model_path, threads.clamp(1, 2))?;
+        Ok(Self {
+            session,
+            state: vec![0.0; Self::STATE_SIZE],
+            context: vec![0.0; Self::CONTEXT_SAMPLES],
+            backend_label: "onnx-cpu (silero-vad-v5)".to_string(),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn reset(&mut self) {
+        self.state.fill(0.0);
+        self.context.fill(0.0);
+    }
+
+    /// Return speech probability in `[0.0, 1.0]` for one 512-sample 16 kHz frame.
+    #[allow(dead_code)]
+    pub fn score_chunk(&mut self, chunk: &[f32]) -> Result<f32, String> {
+        if chunk.len() != Self::CHUNK_SAMPLES {
+            return Err(format!(
+                "Silero VAD v5 expects {} samples per chunk, got {}",
+                Self::CHUNK_SAMPLES,
+                chunk.len()
+            ));
+        }
+        let mut frame = Vec::with_capacity(Self::CONTEXT_SAMPLES + Self::CHUNK_SAMPLES);
+        frame.extend_from_slice(&self.context);
+        frame.extend(chunk.iter().map(|&s| {
+            if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }));
+        self.context
+            .copy_from_slice(&frame[frame.len() - Self::CONTEXT_SAMPLES..]);
+
+        let input_tensor = Tensor::<f32>::from_array(([1usize, frame.len()], frame))
+            .map_err(|e| format!("Failed to build Silero input tensor: {e}"))?;
+        let state_tensor =
+            Tensor::<f32>::from_array(([2usize, 1usize, 128usize], self.state.clone()))
+                .map_err(|e| format!("Failed to build Silero state tensor: {e}"))?;
+        let sr_tensor = Tensor::<i64>::from_array(([1usize], vec![16_000i64]))
+            .map_err(|e| format!("Failed to build Silero sr tensor: {e}"))?;
+
+        let outputs = self
+            .session
+            .run(ort::inputs![
+                "input" => input_tensor,
+                "state" => state_tensor,
+                "sr" => sr_tensor,
+            ])
+            .map_err(|e| format!("Silero VAD inference failed: {e}"))?;
+
+        let prob = match outputs.get("output") {
+            Some(v) => v,
+            None => return Err("Silero VAD missing 'output' tensor".to_string()),
+        }
+        .try_extract_tensor::<f32>()
+        .map_err(|e| format!("Failed to extract Silero probability: {e}"))?
+        .1
+        .first()
+        .copied()
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+
+        if let Some(next_state) = outputs.get("stateN") {
+            let data = next_state
+                .try_extract_tensor::<f32>()
+                .map_err(|e| format!("Failed to extract Silero stateN: {e}"))?
+                .1;
+            if data.len() == self.state.len() {
+                self.state.copy_from_slice(data);
+            }
+        }
+        Ok(prob)
+    }
+}
+
+fn resolve_moonshine_files(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let enc_q = dir.join("encoder_model_quantized.onnx");
+    let dec_q = dir.join("decoder_model_merged_quantized.onnx");
+    if enc_q.is_file() && dec_q.is_file() {
+        return Ok((enc_q, dec_q));
+    }
+    let enc = dir.join("encoder_model.onnx");
+    let dec = dir.join("decoder_model_merged.onnx");
+    if enc.is_file() && dec.is_file() {
+        return Ok((enc, dec));
+    }
+    Err(format!(
+        "Moonshine model files missing in {} (expected encoder_model[_quantized].onnx + decoder_model_merged[_quantized].onnx)",
+        dir.display()
+    ))
+}
+
+fn build_cpu_session(
+    environment: &Environment,
+    model_path: &Path,
+    threads: usize,
+) -> Result<Session, String> {
+    Session::builder(environment)
+        .map_err(|e| format!("Cannot create ONNX session builder: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| format!("Cannot set ONNX optimization level: {e}"))?
+        .with_intra_threads(threads.max(1))
+        .map_err(|e| format!("Cannot set ONNX intra threads: {e}"))?
+        .with_inter_threads(1)
+        .map_err(|e| format!("Cannot set ONNX inter threads: {e}"))?
+        .commit_from_file(model_path)
+        .map_err(|e| format!("Cannot load ONNX model {}: {e}", model_path.display()))
+}
+
+fn detect_kv_dims(decoder: &Session, model_id: &str) -> (usize, usize) {
+    for input in decoder.inputs() {
+        if input.name().starts_with("past_key_values")
+            && let Some(shape) = input.dtype().tensor_shape()
+            && shape.len() == 4
+            && shape[1] > 0
+            && shape[3] > 0
+        {
+            return (shape[1] as usize, shape[3] as usize);
+        }
+    }
+    if model_id.contains("tiny") {
+        (6, 44)
+    } else {
+        (8, 52)
+    }
+}
+
+fn argmax(logits: &[f32]) -> Option<i64> {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(idx, _)| idx as i64)
+}
+
+/// Detect degenerate greedy repetition loops (same token 4x or 2-3 token cycle 3x).
+fn is_stuck_repeating(tokens: &[i64]) -> bool {
+    let n = tokens.len();
+    if n >= 4
+        && tokens[n - 1] == tokens[n - 2]
+        && tokens[n - 2] == tokens[n - 3]
+        && tokens[n - 3] == tokens[n - 4]
+    {
+        return true;
+    }
+    for period in 2..=3 {
+        if n >= period * 3
+            && tokens[n - period..n] == tokens[n - 2 * period..n - period]
+            && tokens[n - period..n] == tokens[n - 3 * period..n - 2 * period]
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Native ONNX Parakeet TDT STT engine (built-in punctuation & capitalization).
+#[cfg(feature = "parakeet")]
+pub struct ParakeetStt {
+    model: parakeet_rs::ParakeetTDT,
+    pub backend_label: String,
+}
+
+#[cfg(feature = "parakeet")]
+impl std::fmt::Debug for ParakeetStt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParakeetStt")
+            .field("backend_label", &self.backend_label)
+            .finish()
+    }
+}
+
+#[cfg(feature = "parakeet")]
+fn parakeet_cpu_config(environment: &Environment, threads: usize) -> parakeet_rs::ExecutionConfig {
+    let mut cfg = parakeet_rs::ExecutionConfig::new()
+        .with_execution_provider(parakeet_rs::ExecutionProvider::Cpu)
+        .with_intra_threads(threads.max(1))
+        .with_inter_threads(1);
+    cfg.environment = Some(environment.clone());
+    cfg
+}
+
+#[cfg(feature = "parakeet")]
+impl ParakeetStt {
+    pub fn load(environment: &Environment, dir: &Path, threads: usize) -> Result<Self, String> {
+        let cfg = parakeet_cpu_config(environment, threads);
+        let model = parakeet_rs::ParakeetTDT::from_pretrained(dir, Some(cfg))
+            .map_err(|e| format!("Failed to load Parakeet TDT from {}: {e}", dir.display()))?;
+        Ok(Self {
+            model,
+            backend_label: "onnx-cpu (parakeet-tdt)".to_string(),
+        })
+    }
+
+    pub fn transcribe(&mut self, samples: &[f32]) -> Result<String, String> {
+        use parakeet_rs::Transcriber as _;
+        let clean: Vec<f32> = samples
+            .iter()
+            .map(|&s| {
+                if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let res = self
+            .model
+            .transcribe_samples(clean, 16_000, 1, None)
+            .map_err(|e| format!("Parakeet transcription failed: {e}"))?;
+        Ok(res.text.trim().to_string())
+    }
+}
+
+/// Native ONNX Cohere Transcribe STT engine (14 languages, punctuated).
+#[cfg(feature = "parakeet")]
+pub struct CohereStt {
+    model: parakeet_rs::CohereASR,
+    pub backend_label: String,
+}
+
+#[cfg(feature = "parakeet")]
+impl std::fmt::Debug for CohereStt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CohereStt")
+            .field("backend_label", &self.backend_label)
+            .finish()
+    }
+}
+
+#[cfg(feature = "parakeet")]
+impl CohereStt {
+    pub fn load(environment: &Environment, dir: &Path, threads: usize) -> Result<Self, String> {
+        let cfg = parakeet_cpu_config(environment, threads);
+        let model = parakeet_rs::CohereASR::from_pretrained(dir, Some(cfg)).map_err(|e| {
+            format!(
+                "Failed to load Cohere Transcribe from {}: {e}",
+                dir.display()
+            )
+        })?;
+        Ok(Self {
+            model,
+            backend_label: "onnx-cpu (cohere-transcribe)".to_string(),
+        })
+    }
+
+    pub fn transcribe(
+        &mut self,
+        samples: &[f32],
+        language: Option<&str>,
+    ) -> Result<String, String> {
+        let clean: Vec<f32> = samples
+            .iter()
+            .map(|&s| {
+                if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let res = self
+            .model
+            .transcribe(&clean, language, parakeet_rs::TranscriptMode::Clean, None)
+            .map_err(|e| format!("Cohere transcription failed: {e}"))?;
+        Ok(res.text.trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repetition_guard_catches_loops_without_false_positives() {
+        assert!(!is_stuck_repeating(&[10, 11, 12, 13]));
+        assert!(is_stuck_repeating(&[7, 7, 7, 7]));
+        assert!(is_stuck_repeating(&[4, 9, 4, 9, 4, 9]));
+        assert!(is_stuck_repeating(&[1, 2, 3, 1, 2, 3, 1, 2, 3]));
+        assert!(!is_stuck_repeating(&[1, 2, 1, 2, 3]));
+    }
+}
