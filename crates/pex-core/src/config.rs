@@ -37,6 +37,77 @@ pub enum VoiceMode {
     PushToTalk,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsStylePreset {
+    Natural,
+    #[default]
+    Conversational,
+    Expressive,
+    Calm,
+    Storyteller,
+}
+
+impl TtsStylePreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Natural => "natural",
+            Self::Conversational => "conversational",
+            Self::Expressive => "expressive",
+            Self::Calm => "calm",
+            Self::Storyteller => "storyteller",
+        }
+    }
+
+    pub fn default_exaggeration(self) -> f32 {
+        match self {
+            Self::Natural => 0.50,
+            Self::Conversational => 0.65,
+            Self::Expressive => 0.85,
+            Self::Calm => 0.35,
+            Self::Storyteller => 0.75,
+        }
+    }
+
+    pub fn default_cfg_weight(self) -> f32 {
+        match self {
+            Self::Natural => 0.50,
+            Self::Conversational => 0.40,
+            Self::Expressive => 0.30,
+            Self::Calm => 0.55,
+            Self::Storyteller => 0.35,
+        }
+    }
+
+    pub fn default_temperature(self) -> f32 {
+        match self {
+            Self::Natural => 0.80,
+            Self::Conversational => 0.85,
+            Self::Expressive => 0.95,
+            Self::Calm => 0.70,
+            Self::Storyteller => 0.90,
+        }
+    }
+
+    pub fn default_instruct(self) -> &'static str {
+        match self {
+            Self::Natural => "Speak clearly in a natural, relaxed human tone.",
+            Self::Conversational => {
+                "Speak warmly and naturally like a helpful friend in conversation, with gentle emphasis, varied pitch, and breathing pauses."
+            }
+            Self::Expressive => {
+                "Speak with rich emotional warmth, lively intonation, dynamic pacing, and natural human pauses."
+            }
+            Self::Calm => {
+                "Speak softly and calmly at a steady, reassuring pace with smooth phrasing."
+            }
+            Self::Storyteller => {
+                "Speak like an engaging storyteller with expressive cadence, clear dramatic pauses, and warm intonation."
+            }
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -90,6 +161,24 @@ pub struct PexConfig {
     pub show_transcript_captions: bool,
     #[serde(default)]
     pub streaming_partials: bool,
+    /// Expressiveness preset driving Chatterbox/Qwen3-TTS defaults.
+    #[serde(default)]
+    pub tts_style_preset: TtsStylePreset,
+    /// Optional Chatterbox exaggeration override (`0.25..=2.0`).
+    #[serde(default)]
+    pub tts_exaggeration: Option<f32>,
+    /// Optional Chatterbox cfg_weight override (`0.0..=1.0`, lower = slower/more expressive).
+    #[serde(default)]
+    pub tts_cfg_weight: Option<f32>,
+    /// Optional sampling temperature override (`0.05..=2.0`).
+    #[serde(default)]
+    pub tts_temperature: Option<f32>,
+    /// Optional natural-language style/emotion prompt for Qwen3-TTS (`instruct`).
+    #[serde(default)]
+    pub tts_instruct: Option<String>,
+    /// Insert natural punctuation-aware pauses between native TTS sentence batches.
+    #[serde(default = "default_true")]
+    pub natural_pauses: bool,
 }
 
 impl Default for PexConfig {
@@ -115,6 +204,12 @@ impl Default for PexConfig {
             silence_timeout_ms: default_silence_timeout_ms(),
             show_transcript_captions: true,
             streaming_partials: false,
+            tts_style_preset: TtsStylePreset::Conversational,
+            tts_exaggeration: None,
+            tts_cfg_weight: None,
+            tts_temperature: None,
+            tts_instruct: None,
+            natural_pauses: true,
         }
     }
 }
@@ -246,6 +341,27 @@ impl PexConfig {
                 self.duck_gain
             )));
         }
+        if let Some(ex) = self.tts_exaggeration
+            && (!ex.is_finite() || !(0.25..=2.0).contains(&ex))
+        {
+            return Err(PexError::Config(format!(
+                "tts_exaggeration must be in [0.25, 2.0], got {ex}"
+            )));
+        }
+        if let Some(cfg) = self.tts_cfg_weight
+            && (!cfg.is_finite() || !(0.0..=1.0).contains(&cfg))
+        {
+            return Err(PexError::Config(format!(
+                "tts_cfg_weight must be in [0.0, 1.0], got {cfg}"
+            )));
+        }
+        if let Some(temp) = self.tts_temperature
+            && (!temp.is_finite() || !(0.05..=2.0).contains(&temp))
+        {
+            return Err(PexError::Config(format!(
+                "tts_temperature must be in [0.05, 2.0], got {temp}"
+            )));
+        }
         Ok(())
     }
 
@@ -366,6 +482,12 @@ fn reject_unknown_config_keys(value: &toml::Value) -> Result<()> {
         "silence_timeout_ms",
         "show_transcript_captions",
         "streaming_partials",
+        "tts_style_preset",
+        "tts_exaggeration",
+        "tts_cfg_weight",
+        "tts_temperature",
+        "tts_instruct",
+        "natural_pauses",
     ];
     const HYGIENE: &[&str] = &["strip_markdown", "collapse_urls", "code_block_mode"];
     let Some(table) = value.as_table() else {

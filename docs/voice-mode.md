@@ -147,3 +147,35 @@ cargo build -p pex-worker-native --release --no-default-features --features moon
 ```
 
 Remaining optional items requiring real hardware or upstream ecosystem work: `parakeet-unified-en-0.6b` cache-aware streaming execution, physical mic/Bluetooth HFP/A2DP & CUDA/ROCm validation, workspace-level feature-gating of Studio/EPUB/PDF/Python sidecars, and re-evaluating the pinned `anomalyco/rune` dependency graph once upstream releases align.
+
+---
+
+## 7. Expressive, Human-Like Voices (Stop Sounding Robotic)
+
+Pex defaults to `tts_style_preset = "conversational"` and `natural_pauses = true`. Choose the TTS tier matching your hardware:
+
+| Hardware | Best Expressive Engine | Why It Sounds Human |
+| --- | --- | --- |
+| **GPU (4 GB+ VRAM)** | `chatterbox-expressive` or `chatterbox-turbo` *(MIT)* | Full emotion **`exaggeration`** + **`cfg_weight`** pacing control; Turbo supports native `[laugh]`, `[chuckle]`, `[sigh]`, `[gasp]` tags! |
+| **GPU (23 langs incl. Hindi)** | `chatterbox-multilingual` *(MIT)* | Zero-shot expressive cloning across 23 languages. |
+| **GPU (10 langs, Apache-2.0)** | `qwen3-tts-1.7b-customvoice` / `qwen3-tts-1.7b-voicedesign` | Natural-language **`instruct`** emotion/prosody prompts (e.g. `"Warm, lively, with gentle pauses"`). |
+| **CPU only (no Python)** | `kokoro-82m-int8` / `kokoro-82m-fp32` | Blend voices for warmer timbre (e.g. `af_heart:0.65+af_bella:0.35`) + automatic punctuation-aware breath pauses. |
+
+### Quick Tuning Commands
+```bash
+# Switch global style preset (natural | conversational | expressive | calm | storyteller)
+pex config set tts_style_preset expressive
+
+# Fine-tune Chatterbox emotion & pacing
+pex config set tts_exaggeration 0.75
+pex config set tts_cfg_weight 0.35
+pex config set tts_temperature 0.9
+
+# Direct Qwen3-TTS emotion/prosody in plain English
+pex config set tts_instruct "Speak warmly like a close friend with natural intonation and pauses."
+
+# Warm Kokoro CPU blend (no GPU needed)
+pex config set default_voice "af_heart:0.65+af_bella:0.35"
+pex config set natural_pauses true
+```
+

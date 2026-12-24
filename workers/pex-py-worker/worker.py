@@ -139,7 +139,7 @@ def _apply_thread_limit(request: dict[str, Any]) -> None:
         print(f"torch thread limit ignored: {exc}", file=sys.stderr)
 
 
-def _load_qwen_model(variant: str, device: str) -> Any:
+def _load_qwen_model(variant: str, device: str, model_id: str = "") -> Any:
     from qwen_tts import Qwen3TTSModel  # type: ignore
 
     kwargs: dict[str, Any] = {"device_map": device}
@@ -150,11 +150,20 @@ def _load_qwen_model(variant: str, device: str) -> Any:
             and _torch.cuda.is_bf16_supported()
         )
         kwargs["dtype"] = _torch.bfloat16 if cuda_bf16 else _torch.float16
-    repo = (
-        "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
-        if variant == "base"
-        else "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
-    )
+    if variant == "voicedesign":
+        repo = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+    elif "1.7b" in model_id.lower():
+        repo = (
+            "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+            if variant == "base"
+            else "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+        )
+    else:
+        repo = (
+            "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+            if variant == "base"
+            else "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+        )
     return Qwen3TTSModel.from_pretrained(repo, **kwargs)
 
 
@@ -190,17 +199,32 @@ def _load_model(request: dict[str, Any]) -> dict[str, Any]:
             _engine_variant = "base"
             rate = SAMPLE_RATE
         elif module_name == "chatterbox":
-            from chatterbox.tts_turbo import ChatterboxTurboTTS  # type: ignore
+            if "multilingual" in model_id.lower():
+                from chatterbox.mtl_tts import ChatterboxMultilingualTTS  # type: ignore
 
-            _engine = ChatterboxTurboTTS.from_pretrained(device=device)
-            _engine_variant = "turbo"
+                _engine = ChatterboxMultilingualTTS.from_pretrained(device=device)
+                _engine_variant = "multilingual"
+            elif "expressive" in model_id.lower() or "full" in model_id.lower():
+                from chatterbox.tts import ChatterboxTTS  # type: ignore
+
+                _engine = ChatterboxTTS.from_pretrained(device=device)
+                _engine_variant = "full"
+            else:
+                from chatterbox.tts_turbo import ChatterboxTurboTTS  # type: ignore
+
+                _engine = ChatterboxTurboTTS.from_pretrained(device=device)
+                _engine_variant = "turbo"
             rate = int(getattr(_engine, "sr", SAMPLE_RATE))
         else:
-            wants_base = bool(request.get("reference_audio")) or "base" in model_id or "clone" in model_id
-            _engine_variant = "base" if wants_base else "custom"
-            _engine = _load_qwen_model(_engine_variant, device)
+            if "voicedesign" in model_id.lower():
+                _engine_variant = "voicedesign"
+            elif bool(request.get("reference_audio")) or "base" in model_id or "clone" in model_id:
+                _engine_variant = "base"
+            else:
+                _engine_variant = "custom"
+            _engine = _load_qwen_model(_engine_variant, device, model_id=model_id)
             rate = SAMPLE_RATE
-        _load_options = {"device": device, "use_gpu": use_gpu}
+        _load_options = {"device": device, "use_gpu": use_gpu, "model_id": model_id}
     except ImportError as exc:
         _engine = None
         _engine_variant = None
@@ -310,6 +334,33 @@ def _inference_ctx() -> Any:
     return nullcontext()
 
 
+def _accepted_kwargs(fn: Any, candidates: dict[str, Any]) -> dict[str, Any]:
+    """Pass only kwargs supported by the installed engine version."""
+    import inspect
+
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return {k: v for k, v in candidates.items() if v is not None}
+    params = sig.parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if accepts_var_kw:
+        return {k: v for k, v in candidates.items() if v is not None}
+    return {k: v for k, v in candidates.items() if v is not None and k in params}
+
+
+def _optional_float(request: dict[str, Any], key: str, low: float, high: float) -> float | None:
+    raw = request.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be a finite number")
+    value = float(raw)
+    if not math.isfinite(value) or value < low or value > high:
+        raise ValueError(f"{key} must be in [{low}, {high}], got {value}")
+    return value
+
+
 def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
     global _engine, _engine_variant
     if _loaded_model is None:
@@ -325,8 +376,12 @@ def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
         return {"type": "error", "message": "text must not be empty"}, None
     try:
         speed = _parse_speed(request)
+        exaggeration = _optional_float(request, "exaggeration", 0.25, 2.0)
+        cfg_weight = _optional_float(request, "cfg_weight", 0.0, 1.0)
+        temperature = _optional_float(request, "temperature", 0.05, 2.0)
     except ValueError as exc:
         return {"type": "error", "message": str(exc)}, None
+    instruct = str(request.get("instruct") or "").strip() or None
     ref_audio = request.get("reference_audio")
     if ref_audio is not None:
         ref_audio = str(ref_audio)
@@ -341,17 +396,31 @@ def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
             wav, sr, _ = _engine.infer(ref_file=ref_audio, ref_text=ref_text, gen_text=text, speed=speed)
             return _audio_response(int(sr), _waveform_to_f32_le(wav))
         if _backend == "chatterbox":
-            kwargs: dict[str, Any] = {}
-            if ref_audio:
-                kwargs["audio_prompt_path"] = ref_audio
+            raw_kwargs: dict[str, Any] = {
+                "audio_prompt_path": ref_audio,
+                "exaggeration": exaggeration,
+                "cfg_weight": cfg_weight,
+                "temperature": temperature,
+            }
+            if _engine_variant == "multilingual":
+                lang_id = language[:2].lower() if len(language) >= 2 else "en"
+                raw_kwargs["language_id"] = lang_id
+            kwargs = _accepted_kwargs(_engine.generate, raw_kwargs)
             wav = _engine.generate(text, **kwargs)
             sr = int(getattr(_engine, "sr", SAMPLE_RATE))
             return _audio_response(sr, _waveform_to_f32_le(wav))
         if _backend == "qwen3":
             device = str(_load_options.get("device", "cpu"))
-            if ref_audio:
+            model_id = str(_load_options.get("model_id", ""))
+            if _engine_variant == "voicedesign":
+                vd_kwargs = _accepted_kwargs(
+                    _engine.generate_voice_design,
+                    {"text": text, "language": language, "instruct": instruct},
+                )
+                wavs, sr = _engine.generate_voice_design(**vd_kwargs)
+            elif ref_audio:
                 if _engine_variant != "base":
-                    _engine = _load_qwen_model("base", device)
+                    _engine = _load_qwen_model("base", device, model_id=model_id)
                     _engine_variant = "base"
                 clone_kwargs: dict[str, Any] = {
                     "text": text,
@@ -364,10 +433,19 @@ def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
                 wavs, sr = _engine.generate_voice_clone(**clone_kwargs)
             else:
                 if _engine_variant != "custom":
-                    _engine = _load_qwen_model("custom", device)
+                    _engine = _load_qwen_model("custom", device, model_id=model_id)
                     _engine_variant = "custom"
                 speaker = str(request.get("voice") or "default")
-                wavs, sr = _engine.generate_custom_voice(text=text, language=language, speaker=speaker)
+                cv_kwargs = _accepted_kwargs(
+                    _engine.generate_custom_voice,
+                    {
+                        "text": text,
+                        "language": language,
+                        "speaker": speaker,
+                        "instruct": instruct,
+                    },
+                )
+                wavs, sr = _engine.generate_custom_voice(**cv_kwargs)
             wav = wavs[0] if isinstance(wavs, (list, tuple)) else wavs
             return _audio_response(int(sr), _waveform_to_f32_le(wav))
     return {"type": "error", "message": f"Unknown active backend: {_backend}"}, None

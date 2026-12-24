@@ -617,10 +617,91 @@ fn resolve_kokoro_voice_path(default_voice: &Path, voice: &str) -> Result<PathBu
 }
 
 #[cfg(feature = "onnx")]
-fn append_with_crossfade(dest: &mut Vec<f32>, mut next: Vec<f32>, sample_rate: u32) {
+fn parse_kokoro_voice_blend(voice: &str) -> Result<Vec<(String, f32)>, String> {
+    let trimmed = voice.trim();
+    if trimmed.is_empty() || trimmed == "default" {
+        return Ok(vec![("default".to_string(), 1.0)]);
+    }
+    let mut parts = Vec::new();
+    for token in trimmed.split('+') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let (name, weight) = match token.split_once(':') {
+            Some((n, w)) => {
+                let parsed: f32 = w
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("Invalid Kokoro voice blend weight in '{token}'"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(format!("Kokoro blend weight must be > 0 in '{token}'"));
+                }
+                (n.trim(), parsed)
+            }
+            None => (token, 1.0),
+        };
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            return Err(format!("Invalid Kokoro voice name: {voice:?}"));
+        }
+        parts.push((name.to_string(), weight));
+    }
+    if parts.is_empty() {
+        return Ok(vec![("default".to_string(), 1.0)]);
+    }
+    let sum: f32 = parts.iter().map(|(_, w)| *w).sum();
+    for (_, w) in &mut parts {
+        *w /= sum;
+    }
+    Ok(parts)
+}
+
+#[cfg(feature = "onnx")]
+fn natural_pause_ms(text: &str) -> u32 {
+    let trimmed = text.trim_end();
+    if trimmed.ends_with("...") || trimmed.ends_with('…') {
+        320
+    } else if trimmed.ends_with('?') || trimmed.ends_with('!') {
+        230
+    } else if trimmed.ends_with('.') {
+        280
+    } else if trimmed.ends_with(';') || trimmed.ends_with(':') {
+        160
+    } else if trimmed.ends_with('—') || trimmed.ends_with('-') {
+        120
+    } else if trimmed.ends_with(',') {
+        110
+    } else {
+        180
+    }
+}
+
+#[cfg(feature = "onnx")]
+fn append_with_crossfade(dest: &mut Vec<f32>, next: Vec<f32>, sample_rate: u32) {
+    append_with_pause(dest, next, sample_rate, 0);
+}
+
+#[cfg(feature = "onnx")]
+fn append_with_pause(dest: &mut Vec<f32>, mut next: Vec<f32>, sample_rate: u32, pause_ms: u32) {
     next = trim_edge_silence(next, sample_rate);
     if dest.is_empty() {
         *dest = next;
+        return;
+    }
+    if pause_ms > 0 {
+        // Gentle 8 ms fade-out before the breath pause avoids hard clicks.
+        let fade = ((sample_rate as usize) * 8 / 1000).min(dest.len());
+        let len = dest.len();
+        for i in 0..fade {
+            dest[len - fade + i] *= 1.0 - (i as f32 / fade as f32);
+        }
+        let gap = (sample_rate as usize) * (pause_ms as usize) / 1000;
+        dest.resize(len + gap, 0.0);
+        let fade_in = ((sample_rate as usize) * 8 / 1000).min(next.len());
+        for (i, sample) in next.iter_mut().take(fade_in).enumerate() {
+            *sample *= i as f32 / fade_in as f32;
+        }
+        dest.extend(next);
         return;
     }
     let xfade = ((sample_rate as usize) * 15 / 1000)
@@ -645,6 +726,7 @@ fn synthesize_onnx(
     text: &str,
     voice: &str,
     speed: f32,
+    natural_pauses: bool,
 ) -> Result<Vec<f32>, String> {
     use ort::{inputs, value::Tensor};
     let Backend::Onnx(backend) = &mut model.backend else {
@@ -669,34 +751,58 @@ fn synthesize_onnx(
             if batches.is_empty() {
                 return Err("Text produced no Kokoro phoneme tokens".to_string());
             }
-            let voice_file = resolve_kokoro_voice_path(
-                backend
-                    .voice_path
-                    .as_ref()
-                    .ok_or("Kokoro voice file unavailable")?,
-                voice,
-            )?;
-            let raw_floats = match backend.voice_cache.get(&voice_file) {
-                Some(cached) => cached.clone(),
-                None => {
-                    let voice_data = std::fs::read(&voice_file)
-                        .map_err(|e| format!("Cannot read voice data: {e}"))?;
-                    if voice_data.len() % 4 != 0 || voice_data.len() < 256 * 4 {
-                        return Err(
-                            "Kokoro voice data size invalid; expected multiples of 256 f32s".into(),
-                        );
+            let default_voice = backend
+                .voice_path
+                .as_ref()
+                .ok_or("Kokoro voice file unavailable")?
+                .clone();
+            let blend = parse_kokoro_voice_blend(voice)?;
+            let mut loaded_parts: Vec<(std::sync::Arc<Vec<f32>>, f32)> =
+                Vec::with_capacity(blend.len());
+            for (name, weight) in blend {
+                let voice_file = resolve_kokoro_voice_path(&default_voice, &name)?;
+                let floats = match backend.voice_cache.get(&voice_file) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let voice_data = std::fs::read(&voice_file)
+                            .map_err(|e| format!("Cannot read voice data: {e}"))?;
+                        if voice_data.len() % 4 != 0 || voice_data.len() < 256 * 4 {
+                            return Err(
+                                "Kokoro voice data size invalid; expected multiples of 256 f32s"
+                                    .into(),
+                            );
+                        }
+                        let decoded = pex_core::ipc::le_bytes_to_f32_vec(&voice_data);
+                        let cached = std::sync::Arc::new(decoded);
+                        backend.voice_cache.insert(voice_file, cached.clone());
+                        cached
                     }
-                    let decoded = pex_core::ipc::le_bytes_to_f32_vec(&voice_data);
-                    let cached = std::sync::Arc::new(decoded);
-                    backend.voice_cache.insert(voice_file, cached.clone());
-                    cached
-                }
+                };
+                loaded_parts.push((floats, weight));
+            }
+            let min_slots = loaded_parts
+                .iter()
+                .map(|(f, _)| f.len() / 256)
+                .min()
+                .unwrap_or(1);
+            let pause_ms = if natural_pauses {
+                natural_pause_ms(text)
+            } else {
+                0
             };
-            let slots = raw_floats.len() / 256;
             let mut samples = Vec::new();
             for tokens in batches {
-                let slot = tokens.len().saturating_sub(2).min(slots.saturating_sub(1));
-                let style_vec = raw_floats[slot * 256..(slot + 1) * 256].to_vec();
+                let slot = tokens
+                    .len()
+                    .saturating_sub(2)
+                    .min(min_slots.saturating_sub(1));
+                let mut style_vec = vec![0.0f32; 256];
+                for (floats, weight) in &loaded_parts {
+                    let slice = &floats[slot * 256..(slot + 1) * 256];
+                    for (dst, &src) in style_vec.iter_mut().zip(slice.iter()) {
+                        *dst += src * *weight;
+                    }
+                }
                 let voice_tensor =
                     Tensor::from_array(([1, 256], style_vec)).map_err(|e| e.to_string())?;
                 let token_tensor =
@@ -715,7 +821,7 @@ fn synthesize_onnx(
                     .map_err(|e| e.to_string())?
                     .1
                     .to_vec();
-                append_with_crossfade(&mut samples, chunk, model.sample_rate);
+                append_with_pause(&mut samples, chunk, model.sample_rate, pause_ms);
             }
             samples
         }
@@ -923,6 +1029,11 @@ where
             speed,
             reference_audio: _,
             reference_text: _,
+            exaggeration: _,
+            cfg_weight: _,
+            temperature: _,
+            instruct: _,
+            natural_pauses,
         } => {
             #[cfg_attr(not(feature = "onnx"), allow(unused_mut))]
             let Some(mut model) = loaded.take() else {
@@ -937,12 +1048,13 @@ where
             };
             let (model, audio_result) = match &model.backend {
                 Backend::Test => {
+                    let _ = natural_pauses;
                     let result = Ok(synthesize_test(&model, &text, speed, &voice));
                     (model, result)
                 }
                 #[cfg(feature = "onnx")]
                 Backend::Onnx(_) => tokio::task::spawn_blocking(move || {
-                    let result = synthesize_onnx(&mut model, &text, &voice, speed);
+                    let result = synthesize_onnx(&mut model, &text, &voice, speed, natural_pauses);
                     (model, result)
                 })
                 .await
@@ -1477,6 +1589,11 @@ mod tests {
                 speed: 1.0,
                 reference_audio: None,
                 reference_text: None,
+                exaggeration: Some(0.65),
+                cfg_weight: Some(0.4),
+                temperature: Some(0.85),
+                instruct: Some("Warm and natural".into()),
+                natural_pauses: true,
             },
         )
         .await
@@ -1625,5 +1742,26 @@ mod tests {
             Some(WorkerResponse::Bye)
         ));
         task.await.unwrap();
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn kokoro_voice_blend_and_natural_pauses() {
+        let blend = parse_kokoro_voice_blend("af_heart:0.65+af_bella:0.35").unwrap();
+        assert_eq!(blend.len(), 2);
+        assert_eq!(blend[0].0, "af_heart");
+        assert!((blend[0].1 - 0.65).abs() < 1e-5);
+        assert!((blend[1].1 - 0.35).abs() < 1e-5);
+        assert!(parse_kokoro_voice_blend("../evil").is_err());
+        assert!(parse_kokoro_voice_blend("af_heart:0").is_err());
+
+        assert!(natural_pause_ms("Wait...") > natural_pause_ms("Hi."));
+        assert!(natural_pause_ms("Hi.") > natural_pause_ms("Hi,"));
+
+        let mut dest = vec![0.5f32; 400];
+        let next = vec![0.5f32; 400];
+        append_with_pause(&mut dest, next, 24_000, 100);
+        // 400 + 2400 (100 ms silence @ 24 kHz) + 400 = 3200 samples.
+        assert_eq!(dest.len(), 3200);
     }
 }

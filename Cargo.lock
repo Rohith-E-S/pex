@@ -3678,6 +3678,7 @@ dependencies = [
  "clap",
  "dirs",
  "hound",
+ "pex-audio",
  "pex-core",
  "pex-daemon",
  "pex-mcp",

@@ -1766,6 +1766,69 @@ fn apply_config_key(config: &mut PexConfig, key: &str, value: &str) -> anyhow::R
                 .parse::<bool>()
                 .with_context(|| format!("invalid bool for streaming_partials: {value}"))?;
         }
+        "tts_style_preset" => {
+            config.tts_style_preset = match value.to_ascii_lowercase().as_str() {
+                "natural" => pex_core::config::TtsStylePreset::Natural,
+                "conversational" => pex_core::config::TtsStylePreset::Conversational,
+                "expressive" => pex_core::config::TtsStylePreset::Expressive,
+                "calm" => pex_core::config::TtsStylePreset::Calm,
+                "storyteller" => pex_core::config::TtsStylePreset::Storyteller,
+                _ => bail!(
+                    "invalid tts_style_preset '{value}' (expected: natural, conversational, expressive, calm, storyteller)"
+                ),
+            };
+        }
+        "tts_exaggeration" => {
+            config.tts_exaggeration =
+                if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(
+                        value.parse::<f32>().with_context(|| {
+                            format!("invalid float for tts_exaggeration: {value}")
+                        })?,
+                    )
+                };
+        }
+        "tts_cfg_weight" => {
+            config.tts_cfg_weight =
+                if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(
+                        value.parse::<f32>().with_context(|| {
+                            format!("invalid float for tts_cfg_weight: {value}")
+                        })?,
+                    )
+                };
+        }
+        "tts_temperature" => {
+            config.tts_temperature =
+                if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(
+                        value.parse::<f32>().with_context(|| {
+                            format!("invalid float for tts_temperature: {value}")
+                        })?,
+                    )
+                };
+        }
+        "tts_instruct" => {
+            config.tts_instruct = if value.eq_ignore_ascii_case("none")
+                || value.eq_ignore_ascii_case("auto")
+                || value.trim().is_empty()
+            {
+                None
+            } else {
+                Some(value.to_string())
+            };
+        }
+        "natural_pauses" => {
+            config.natural_pauses = value
+                .parse::<bool>()
+                .with_context(|| format!("invalid bool for natural_pauses: {value}"))?;
+        }
         "idle_unload_secs" => {
             config.idle_unload_secs = value
                 .parse::<u64>()
@@ -1801,6 +1864,21 @@ fn get_config_key(config: &PexConfig, key: &str) -> anyhow::Result<String> {
         "silence_timeout_ms" => config.silence_timeout_ms.to_string(),
         "show_transcript_captions" => config.show_transcript_captions.to_string(),
         "streaming_partials" => config.streaming_partials.to_string(),
+        "tts_style_preset" => config.tts_style_preset.as_str().into(),
+        "tts_exaggeration" => config
+            .tts_exaggeration
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "auto".into()),
+        "tts_cfg_weight" => config
+            .tts_cfg_weight
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "auto".into()),
+        "tts_temperature" => config
+            .tts_temperature
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "auto".into()),
+        "tts_instruct" => config.tts_instruct.clone().unwrap_or_else(|| "auto".into()),
+        "natural_pauses" => config.natural_pauses.to_string(),
         "idle_unload_secs" => config.idle_unload_secs.to_string(),
         _ => bail!("unknown config key '{key}'"),
     })
@@ -1820,6 +1898,12 @@ const CONFIG_KEYS: &[&str] = &[
     "silence_timeout_ms",
     "show_transcript_captions",
     "streaming_partials",
+    "tts_style_preset",
+    "tts_exaggeration",
+    "tts_cfg_weight",
+    "tts_temperature",
+    "tts_instruct",
+    "natural_pauses",
     "idle_unload_secs",
 ];
 

@@ -369,6 +369,77 @@ class WorkerInternalsTests(unittest.TestCase):
             self.assertEqual(calls[1][0], "clone")
             self.assertTrue(calls[1][1].get("x_vector_only_mode"))
 
+    def test_expressive_kwargs_forwarded_and_validated(self) -> None:
+        cb_calls: list[dict[str, object]] = []
+
+        class _FakeChatterbox:
+            sr = 24000
+
+            def generate(
+                self,
+                text: str,
+                audio_prompt_path: str | None = None,
+                exaggeration: float = 0.5,
+                cfg_weight: float = 0.5,
+                temperature: float = 0.8,
+            ) -> list[float]:
+                cb_calls.append(
+                    {
+                        "text": text,
+                        "exaggeration": exaggeration,
+                        "cfg_weight": cfg_weight,
+                        "temperature": temperature,
+                    }
+                )
+                return [0.0, 0.1, -0.1]
+
+        self.worker._loaded_model = "chatterbox-expressive"
+        self.worker._backend = "chatterbox"
+        self.worker._engine_variant = "full"
+        self.worker._engine = _FakeChatterbox()
+        self.worker._test_mode = False
+        resp, pcm = self.worker._synthesize(
+            {
+                "text": "Oh! [chuckle] That actually worked.",
+                "exaggeration": 0.75,
+                "cfg_weight": 0.35,
+                "temperature": 0.9,
+            }
+        )
+        self.assertEqual(resp["type"], "audio_chunk")
+        assert pcm is not None
+        self.assertEqual(cb_calls[0]["exaggeration"], 0.75)
+        self.assertEqual(cb_calls[0]["cfg_weight"], 0.35)
+        self.assertEqual(cb_calls[0]["temperature"], 0.9)
+
+        # Out-of-range exaggeration is rejected cleanly.
+        resp, pcm = self.worker._synthesize({"text": "hi", "exaggeration": 9.9})
+        self.assertEqual(resp["type"], "error")
+        self.assertIsNone(pcm)
+
+        qwen_calls: list[dict[str, object]] = []
+
+        class _FakeQwenInstruct:
+            def generate_custom_voice(
+                self, text: str, language: str, speaker: str, instruct: str | None = None
+            ) -> tuple[list[list[float]], int]:
+                qwen_calls.append({"text": text, "speaker": speaker, "instruct": instruct})
+                return ([[0.0, 0.2, -0.2]], 24000)
+
+        self.worker._loaded_model = "qwen3-tts-1.7b-customvoice"
+        self.worker._backend = "qwen3"
+        self.worker._engine_variant = "custom"
+        self.worker._engine = _FakeQwenInstruct()
+        resp, _ = self.worker._synthesize(
+            {
+                "text": "Hey, how are you doing?",
+                "voice": "Vivian",
+                "instruct": "Warm and friendly",
+            }
+        )
+        self.assertEqual(resp["type"], "audio_chunk")
+        self.assertEqual(qwen_calls[0]["instruct"], "Warm and friendly")
+
 
 if __name__ == "__main__":
     unittest.main()
