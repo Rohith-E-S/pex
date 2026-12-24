@@ -1039,6 +1039,31 @@ impl PexDaemon {
         }
     }
 
+    async fn score_silero_frame(
+        worker: &mut SttWorkerHandle,
+        frame: &[f32],
+        reset: bool,
+    ) -> Option<f32> {
+        let bytes = f32_slice_to_le_bytes(frame);
+        let req = WorkerRequest::ScoreVad {
+            reset,
+            pcm_f32_le_bytes: bytes.len(),
+        };
+        write_json_frame(&mut worker.stdin, &req).await.ok()?;
+        write_raw_frame(&mut worker.stdin, &bytes).await.ok()?;
+        let resp: WorkerResponse = tokio::time::timeout(
+            Duration::from_millis(250),
+            read_json_frame(&mut worker.stdout),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        match resp {
+            WorkerResponse::VadScore { probability } => Some(probability),
+            _ => None,
+        }
+    }
+
     /// Transcribe mono f32 PCM samples using the configured local STT backend.
     /// In `test_synth` mode returns a deterministic transcript so the full
     /// voice-mode loop can be tested without external model weights.
@@ -1081,7 +1106,14 @@ impl PexDaemon {
         let is_supported_stt = |e: EngineKind| {
             matches!(
                 e,
-                EngineKind::MoonshineOnnx | EngineKind::ParakeetOnnx | EngineKind::CohereOnnx
+                EngineKind::MoonshineOnnx
+                    | EngineKind::ParakeetOnnx
+                    | EngineKind::CohereOnnx
+                    | EngineKind::SenseVoiceOnnx
+                    | EngineKind::ParaformerOnnx
+                    | EngineKind::DolphinOnnx
+                    | EngineKind::OmnilingualOnnx
+                    | EngineKind::WhisperOnnx
             )
         };
         let preferred_id = self.effective_config().default_stt_model;
@@ -1093,7 +1125,7 @@ impl PexDaemon {
         if !is_supported_stt(model.engine) {
             self.set_voice_state(VoiceSessionState::Idle, None).await;
             return Err(PexError::Worker(format!(
-                "local STT model '{}' ({}) is installed, but native execution currently supports Moonshine, Parakeet TDT, and Cohere Transcribe; Wave 1C adds SenseVoice/Dolphin/Paraformer/Whisper",
+                "local STT model '{}' ({}) is installed, but not yet supported by native worker execution",
                 model.id, model.engine
             )));
         }
@@ -1226,6 +1258,16 @@ impl PexDaemon {
             vad_cfg.energy_threshold,
             vad_cfg.echo_ratio_threshold,
         );
+        let root = PexConfig::models_dir();
+        let vad_model =
+            pex_core::catalog::installed_models_of_kind(&root, pex_core::catalog::ModelKind::Vad)
+                .into_iter()
+                .next();
+        let mut silero_worker = match vad_model {
+            Some(spec) => self.spawn_stt_worker(&spec, &root).await.ok(),
+            None => None,
+        };
+        let mut silero_needs_reset = true;
         let ref_buf = self.reference_buffer();
         let mut pending = Vec::<f32>::new();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -1265,8 +1307,28 @@ impl PexDaemon {
                 }
                 let playback_rms = ref_buf.recent_rms(frame_samples);
                 echo_guard.observe_ambient(rms, playback_rms);
-                vad.set_energy_threshold(echo_guard.effective_threshold(playback_rms));
-                let ev = vad.process_frame(&frame, playback_rms);
+                let eff_threshold = echo_guard.effective_threshold(playback_rms);
+                vad.set_energy_threshold(eff_threshold);
+                let ev = if let Some(worker) = silero_worker.as_mut()
+                    && frame.len() == 512
+                {
+                    let reset = std::mem::take(&mut silero_needs_reset);
+                    match Self::score_silero_frame(worker, &frame, reset).await {
+                        Some(prob) => {
+                            let active = prob >= 0.5 && rms >= eff_threshold;
+                            vad.process_frame_with_activity(&frame, active)
+                        }
+                        None => {
+                            if let Some(mut dead) = silero_worker.take() {
+                                signal_process_group(dead.child.id(), libc::SIGKILL);
+                                let _ = dead.child.wait().await;
+                            }
+                            vad.process_frame(&frame, playback_rms)
+                        }
+                    }
+                } else {
+                    vad.process_frame(&frame, playback_rms)
+                };
                 let is_speech = matches!(
                     ev,
                     pex_audio::VadEvent::SpeechStart | pex_audio::VadEvent::SpeechActive
@@ -1312,6 +1374,12 @@ impl PexDaemon {
         };
 
         input.stop();
+        if let Some(mut worker) = silero_worker.take() {
+            let _ = write_json_frame(&mut worker.stdin, &WorkerRequest::Shutdown).await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), worker.child.wait()).await;
+            signal_process_group(worker.child.id(), libc::SIGKILL);
+            let _ = worker.child.wait().await;
+        }
         if we_ducked {
             self.ducked.store(false, Ordering::SeqCst);
             self.audio.set_gain(1.0);

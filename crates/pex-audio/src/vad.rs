@@ -151,9 +151,10 @@ impl EnergyVad {
     }
 }
 
-impl VoiceActivityDetector for EnergyVad {
-    fn process_frame(&mut self, frame: &[f32], playback_rms: f32) -> VadEvent {
-        let active = self.frame_is_speech(frame, playback_rms);
+impl EnergyVad {
+    /// Segment a frame using an external speech-activity decision (e.g. Silero VAD)
+    /// while preserving the unmodified raw PCM inside the buffered utterance.
+    pub fn process_frame_with_activity(&mut self, frame: &[f32], active: bool) -> VadEvent {
         if !self.in_speech {
             self.push_pre_roll(frame);
             if active {
@@ -188,6 +189,13 @@ impl VoiceActivityDetector for EnergyVad {
                 VadEvent::SpeechActive
             }
         }
+    }
+}
+
+impl VoiceActivityDetector for EnergyVad {
+    fn process_frame(&mut self, frame: &[f32], playback_rms: f32) -> VadEvent {
+        let active = self.frame_is_speech(frame, playback_rms);
+        self.process_frame_with_activity(frame, active)
     }
 
     fn flush(&mut self) -> Option<Vec<f32>> {
