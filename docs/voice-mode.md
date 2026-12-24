@@ -118,10 +118,32 @@ pex transcribe clip.wav      # transcribe a local WAV file offline (64 MiB cap)
 pex config show              # print current config.toml settings
 pex config set duck_gain 0.15
 pex config set default_stt_model parakeet-tdt-0.6b-v3-int8
+pex config set streaming_partials false
 pex interrupt                # cut playback immediately
 pex doctor                   # grouped diagnostics with Fix: lines
+pex doctor --bench           # local VAD, resampling, and echo-gate latency check
 ```
 
+### Floating Voice HUD Shortcuts
+- `Space` — pause/resume (or replay last text)
+- `m` — mute/unmute microphone
+- `i` — interrupt playback and listen (barge-in)
+- `[` / `]` — step playback speed ±0.1× (2 s toast, persisted)
+- `s` — stop playback
+- `Esc` / `q` — hide HUD only (playback continues until Stop, Interrupt, or tray Stop)
+
 - **Muted mic safeguard:** `listen` detects 5 s of exact digital silence and stops with a clear message instead of hanging.
+- **Speaker echo safeguard:** `AdaptiveEchoGuard` adapts to room noise floor and emits a one-time hint to try `push_to_talk` or headphones after repeated brief echo false triggers.
 - **Failed recordings never lost:** up to 20 failed utterances are saved privately (`0600`) under `$XDG_STATE_HOME/pex/failed-audio/` — retry anytime with `/retry` or `pex transcribe <file>`.
-- **Closing the floating HUD** (`Esc` / `q`) only hides the pill; playback continues until you press `s` (Stop), `i` (Interrupt), or use the tray menu.
+
+---
+
+## 6. Slim Builds & Packaging
+
+The default `pex-worker-native` build enables `onnx` (Kokoro, Piper, Moonshine, Silero VAD) and `parakeet` (Parakeet TDT v2/v3, Cohere Transcribe). Packagers targeting minimal CPU-only installs can omit `parakeet-rs`:
+
+```bash
+cargo build -p pex-worker-native --release --no-default-features --features moonshine
+```
+
+Remaining optional roadmap items: Wave 1C native CTC/Whisper decoders (`sensevoice-small`, `paraformer-*`, `dolphin-base`, `omnilingual-300m`, `whisper-*-en-onnx`), `parakeet-unified-en-0.6b` cache-aware streaming partials, mid-decode `Cancel` reader split, and re-evaluating the pinned `anomalyco/rune` dependency graph.

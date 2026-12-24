@@ -8,6 +8,9 @@ license.workspace = true
 [features]
 default = ["onnx", "parakeet"]
 onnx = ["dep:ort", "dep:tokenizers"]
+# Slim aliases for packagers building CPU-only voice bundles without parakeet-rs.
+moonshine = ["onnx"]
+silero-vad = ["onnx"]
 parakeet = ["onnx", "dep:parakeet-rs"]
 # GPU execution providers, off by default. `gpu-cuda` forwards to `ort/cuda`
 # and `gpu-rocm` to `ort/rocm`: ort-sys downloads/builds a prebuilt ONNX

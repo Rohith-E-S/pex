@@ -1082,3 +1082,70 @@ pub fn recommended_models_for_tier(tier: HardwareTier) -> Vec<ModelSpec> {
         .filter(|m| m.min_tier <= tier)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn catalog_manifests_are_valid_and_follow_voxtype_rules() {
+        let catalog = curated_catalog();
+        assert!(!catalog.is_empty());
+        let mut seen = HashSet::new();
+        for spec in &catalog {
+            assert!(seen.insert(&spec.id), "duplicate model id: {}", spec.id);
+            assert!(
+                !matches!(spec.id.as_str(), "moonshine-tiny-ja" | "moonshine-tiny-zh"),
+                "broken upstream export must not be cataloged: {}",
+                spec.id
+            );
+            if spec.runtime == RuntimeKind::NativeOnnx {
+                assert!(!spec.artifacts.is_empty(), "empty artifacts: {}", spec.id);
+            }
+            for art in &spec.artifacts {
+                assert!(!art.filename.is_empty(), "empty filename in {}", spec.id);
+                assert!(
+                    art.url.starts_with("https://"),
+                    "non-HTTPS url in {}: {}",
+                    spec.id,
+                    art.url
+                );
+                if let Some(sha) = &art.sha256 {
+                    assert_eq!(
+                        sha.len(),
+                        64,
+                        "sha256 must be 64 hex chars in {}/{}",
+                        spec.id,
+                        art.filename
+                    );
+                    assert!(
+                        sha.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                        "sha256 must be lowercase hex in {}/{}",
+                        spec.id,
+                        art.filename
+                    );
+                }
+            }
+            if spec.kind == ModelKind::Stt {
+                assert!(!spec.languages.is_empty(), "missing languages: {}", spec.id);
+                assert!(spec.license.is_some(), "missing license: {}", spec.id);
+            }
+            if matches!(
+                spec.engine,
+                EngineKind::MoonshineOnnx
+                    | EngineKind::SenseVoiceOnnx
+                    | EngineKind::ParaformerOnnx
+                    | EngineKind::DolphinOnnx
+                    | EngineKind::OmnilingualOnnx
+            ) {
+                assert!(
+                    spec.amd_cpu_only,
+                    "expected amd_cpu_only=true for {}",
+                    spec.id
+                );
+            }
+        }
+    }
+}

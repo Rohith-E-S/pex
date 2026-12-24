@@ -868,6 +868,7 @@ where
             reference_audio: _,
             reference_text: _,
         } => {
+            #[cfg_attr(not(feature = "onnx"), allow(unused_mut))]
             let Some(mut model) = loaded.take() else {
                 write_json_frame(
                     writer,
@@ -973,6 +974,7 @@ where
                 .await?;
                 return Ok(true);
             }
+            #[cfg_attr(not(feature = "onnx"), allow(unused_mut))]
             let Some(mut model) = loaded.take() else {
                 write_json_frame(
                     writer,
