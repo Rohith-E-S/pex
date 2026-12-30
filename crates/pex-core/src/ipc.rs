@@ -67,6 +67,36 @@ pub enum DaemonRequest {
     CancelJob {
         job_id: String,
     },
+    /// Capture one dictation utterance and inject it into the focused application.
+    Dictate {
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        submit: Option<bool>,
+        #[serde(default)]
+        inject_mode: Option<crate::config::DictationInjectMode>,
+        #[serde(default)]
+        trailing_space: Option<bool>,
+        #[serde(default)]
+        app_id: Option<String>,
+    },
+    /// Begin push-to-talk dictation capture until `StopPtt` arrives.
+    StartPtt {
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        submit: Option<bool>,
+        #[serde(default)]
+        inject_mode: Option<crate::config::DictationInjectMode>,
+        #[serde(default)]
+        trailing_space: Option<bool>,
+        #[serde(default)]
+        app_id: Option<String>,
+    },
+    /// Stop active push-to-talk capture, transcribe, and inject the result.
+    StopPtt,
     Status,
     ShutdownDaemon,
 }
@@ -78,6 +108,7 @@ pub enum VoiceSessionState {
     Idle,
     Listening,
     Transcribing,
+    Injecting,
     WaitingForAgent,
     Speaking,
     Interrupting,
@@ -89,6 +120,7 @@ impl std::fmt::Display for VoiceSessionState {
             Self::Idle => "idle",
             Self::Listening => "listening",
             Self::Transcribing => "transcribing",
+            Self::Injecting => "injecting",
             Self::WaitingForAgent => "waiting_for_agent",
             Self::Speaking => "speaking",
             Self::Interrupting => "interrupting",
@@ -105,10 +137,21 @@ pub enum VoiceEvent {
         #[serde(default)]
         mic_rms: f32,
     },
+    PartialTranscript {
+        text: String,
+    },
     Transcript {
         text: String,
         #[serde(default)]
         duration_ms: u64,
+    },
+    Injected {
+        text: String,
+        #[serde(default)]
+        target_app: Option<String>,
+        method: String,
+        #[serde(default)]
+        fallback_clipboard_only: bool,
     },
     Error {
         message: String,
@@ -129,6 +172,18 @@ pub enum DaemonResponse {
         text: String,
         #[serde(default)]
         language: Option<String>,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    DictationResult {
+        text: String,
+        #[serde(default)]
+        target_app: Option<String>,
+        method: String,
+        #[serde(default)]
+        submitted: bool,
+        #[serde(default)]
+        fallback_clipboard_only: bool,
         #[serde(default)]
         duration_ms: u64,
     },
@@ -254,6 +309,18 @@ pub struct DaemonStatus {
     /// Most recent local STT transcript produced by the daemon.
     #[serde(default)]
     pub last_transcript: Option<String>,
+    /// App id/name of the most recent dictation target window.
+    #[serde(default)]
+    pub last_target_app: Option<String>,
+    /// Human-readable status of the most recent text injection attempt.
+    #[serde(default)]
+    pub inject_status: Option<String>,
+    /// Streaming partial transcript text while actively capturing/transcribing.
+    #[serde(default)]
+    pub partial_transcript: Option<String>,
+    /// Identifier of the active coding agent currently interacting with Pex.
+    #[serde(default)]
+    pub active_agent: Option<String>,
 }
 
 impl Default for DaemonStatus {
@@ -280,6 +347,10 @@ impl Default for DaemonStatus {
             mic_rms: 0.0,
             mic_muted: false,
             last_transcript: None,
+            last_target_app: None,
+            inject_status: None,
+            partial_transcript: None,
+            active_agent: None,
         }
     }
 }
@@ -598,5 +669,64 @@ mod tests {
         assert_eq!(DaemonPhase::Error("boom".into()).to_string(), "error: boom");
         assert_eq!(DaemonPhase::Error("boom".into()).as_error(), Some("boom"));
         assert!(DaemonPhase::Idle.is_idle());
+    }
+
+    #[test]
+    fn dictation_ipc_types_round_trip_and_status_is_backward_compatible() {
+        assert_eq!(VoiceSessionState::Injecting.to_string(), "injecting");
+        for req in [
+            DaemonRequest::Dictate {
+                timeout_ms: Some(5000),
+                language: Some("en".into()),
+                submit: Some(true),
+                inject_mode: Some(crate::config::DictationInjectMode::Clipboard),
+                trailing_space: Some(false),
+                app_id: Some("kitty".into()),
+            },
+            DaemonRequest::StartPtt {
+                language: None,
+                submit: Some(false),
+                inject_mode: Some(crate::config::DictationInjectMode::Auto),
+                trailing_space: None,
+                app_id: None,
+            },
+            DaemonRequest::StopPtt,
+        ] {
+            let json = serde_json::to_string(&req).unwrap();
+            let parsed: DaemonRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        }
+
+        let evt = VoiceEvent::Injected {
+            text: "hello".into(),
+            target_app: Some("ghostty".into()),
+            method: "clipboard_wtype".into(),
+            fallback_clipboard_only: false,
+        };
+        let evt_json = serde_json::to_string(&evt).unwrap();
+        let _: VoiceEvent = serde_json::from_str(&evt_json).unwrap();
+        let partial = VoiceEvent::PartialTranscript { text: "hel".into() };
+        let _: VoiceEvent =
+            serde_json::from_str(&serde_json::to_string(&partial).unwrap()).unwrap();
+
+        let resp = DaemonResponse::DictationResult {
+            text: "hello".into(),
+            target_app: Some("ghostty".into()),
+            method: "clipboard_wtype".into(),
+            submitted: true,
+            fallback_clipboard_only: false,
+            duration_ms: 420,
+        };
+        let _: DaemonResponse =
+            serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
+
+        let legacy = r#"{"pid":1,"loaded_model":null,"worker_pid":null,"model_state":"unloaded",
+            "idle_remaining_secs":null,"playback_state":"idle","current_sentence":0,
+            "total_sentences":0,"audio_stream_active":false,"rss_mb":4}"#;
+        let status: DaemonStatus = serde_json::from_str(legacy).unwrap();
+        assert_eq!(status.last_target_app, None);
+        assert_eq!(status.inject_status, None);
+        assert_eq!(status.partial_transcript, None);
+        assert_eq!(status.active_agent, None);
     }
 }

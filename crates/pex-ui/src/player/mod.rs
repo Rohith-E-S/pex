@@ -204,6 +204,20 @@ fn state_label(s: &UiState, phase_label: &str) -> String {
         pex_core::ipc::VoiceSessionState::Interrupting => {
             return "Interrupting...".to_string();
         }
+        pex_core::ipc::VoiceSessionState::Injecting => {
+            if let Some(note) = inject_status_note(s) {
+                return note;
+            }
+            return match s
+                .status
+                .last_target_app
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+            {
+                Some(app) => format!("Inserting into {app}\u{2026}"),
+                None => "Inserting text\u{2026}".to_string(),
+            };
+        }
         pex_core::ipc::VoiceSessionState::Speaking | pex_core::ipc::VoiceSessionState::Idle => {}
     }
     let model = s.status.loaded_model.as_deref().unwrap_or("model");
@@ -218,9 +232,30 @@ fn state_label(s: &UiState, phase_label: &str) -> String {
     }
 }
 
+/// Concise dictation injection status when present, keeping clipboard-only
+/// fallback visually distinct from direct insertion.
+fn inject_status_note(s: &UiState) -> Option<String> {
+    let raw = s.status.inject_status.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// True when the latest dictation status reports cancellation rather than insertion.
+fn dictation_cancelled(s: &UiState) -> bool {
+    inject_status_note(s).is_some_and(|note| note.to_ascii_lowercase().contains("cancel"))
+}
+
 fn chapter_label(s: &UiState) -> String {
     if let Some(toast) = s.speed_toast.as_deref() {
         return toast.to_string();
+    }
+    let nothing_queued = s.status.total_chunks == 0 && s.status.total_sentences == 0;
+    if (s.status.voice_state == pex_core::ipc::VoiceSessionState::Injecting || nothing_queued)
+        && let Some(note) = inject_status_note(s)
+    {
+        return note;
     }
     if s.status.total_chunks > 0 {
         format!(
@@ -254,6 +289,7 @@ fn phase_animating(s: &UiState) -> bool {
             s.status.voice_state,
             pex_core::ipc::VoiceSessionState::Transcribing
                 | pex_core::ipc::VoiceSessionState::WaitingForAgent
+                | pex_core::ipc::VoiceSessionState::Injecting
         )
 }
 
@@ -548,11 +584,26 @@ fn preview_line_text(s: &UiState) -> String {
     if let Some(error) = s.error.as_deref() {
         return truncate_preview(error);
     }
+    if s.status.voice_state == pex_core::ipc::VoiceSessionState::Injecting
+        && let Some(note) = inject_status_note(s)
+    {
+        return truncate_preview(&note);
+    }
+    if s.status.voice_state == pex_core::ipc::VoiceSessionState::Listening
+        && let Some(partial) = s
+            .status
+            .partial_transcript
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+    {
+        return format!("You: {}", truncate_preview(partial));
+    }
     if matches!(
         s.status.voice_state,
         pex_core::ipc::VoiceSessionState::Listening
             | pex_core::ipc::VoiceSessionState::Transcribing
             | pex_core::ipc::VoiceSessionState::WaitingForAgent
+            | pex_core::ipc::VoiceSessionState::Injecting
     ) && let Some(transcript) = s
         .last_transcript
         .as_deref()
@@ -560,6 +611,12 @@ fn preview_line_text(s: &UiState) -> String {
         .filter(|t| !t.trim().is_empty())
     {
         return format!("You: {}", truncate_preview(transcript));
+    }
+    if let Some(note) = inject_status_note(s)
+        && (note.to_ascii_lowercase().contains("clipboard")
+            || note.to_ascii_lowercase().contains("cancel"))
+    {
+        return truncate_preview(&note);
     }
     let preview = active_text_ref(s).map(truncate_preview).unwrap_or_default();
     if preview.is_empty() {
@@ -599,15 +656,21 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
         "Mute microphone"
     };
 
-    let header = row()
+    let cancelled = dictation_cancelled(s);
+    let amber = hex(0xf59e0b, 0.92);
+    let mut header = row()
         .w_full()
         .center_y()
         .gap(10.0)
         .child({
-            let dot = el().w(8.0).h(8.0).radius(9999.0);
+            let dot = el().key("status-dot").w(8.0).h(8.0).radius(9999.0);
             if s.error.is_some() {
                 dot.fill(hex(0x000000, 0.0))
                     .border(1.5, hex(0xffffff, 0.85))
+            } else if cancelled {
+                dot.fill(amber)
+            } else if s.status.voice_state == pex_core::ipc::VoiceSessionState::Injecting {
+                dot.fill(st.green)
             } else {
                 dot.fill(hex(0xffffff, 1.0))
             }
@@ -619,31 +682,57 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
                 .truncate()
                 .font(TextStyle::new(14.0, 600.0))
                 .color(hex(0xffffff, 0.96)),
-        )
-        .child(
-            el().key("close")
-                .role("button")
-                .label("Close overlay")
-                .hit()
-                .w(32.0)
-                .h(32.0)
+        );
+    if let Some(agent) = s
+        .status
+        .active_agent
+        .as_deref()
+        .filter(|a| !a.trim().is_empty())
+    {
+        header = header.child(
+            el().key("active-agent-badge")
+                .px(8.0)
+                .py(2.0)
                 .radius(9999.0)
-                .center()
-                .fill(hex(0xffffff, 0.08))
-                .on_press_tx(close_overlay)
+                .fill(st.green_tint)
+                .border(1.0, st.green_border)
                 .child(
-                    text("×")
-                        .font(TextStyle::new(14.0, 500.0))
-                        .color(hex(0xffffff, 0.72)),
+                    text(agent)
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(st.green),
                 ),
         );
+    }
+    let header = header.child(
+        el().key("close")
+            .role("button")
+            .label("Close overlay")
+            .hit()
+            .w(32.0)
+            .h(32.0)
+            .radius(9999.0)
+            .center()
+            .fill(hex(0xffffff, 0.08))
+            .on_press_tx(close_overlay)
+            .child(
+                text("×")
+                    .font(TextStyle::new(14.0, 500.0))
+                    .color(hex(0xffffff, 0.72)),
+            ),
+    );
 
     let preview_line = text(preview)
         .key("preview-text")
         .w_full()
         .truncate()
         .font(TextStyle::new(12.0, 400.0))
-        .color(hex(0xffffff, if s.error.is_some() { 0.55 } else { 0.74 }));
+        .color(if s.error.is_some() {
+            hex(0xffffff, 0.55)
+        } else if cancelled {
+            amber
+        } else {
+            hex(0xffffff, 0.74)
+        });
 
     let controls = row()
         .w_full()
@@ -655,7 +744,11 @@ fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
                 .grow(1.0)
                 .truncate()
                 .font(TextStyle::new(12.0, 400.0))
-                .color(hex(0xffffff, 0.62)),
+                .color(if cancelled && s.speed_toast.is_none() {
+                    amber
+                } else {
+                    hex(0xffffff, 0.62)
+                }),
         )
         // No Prev/Next chunk buttons: chunks are internal synthesis units
         // (~1200 chars), so stepping between them is unpredictable and
@@ -1296,5 +1389,95 @@ mod tests {
         let err_phase = phase_progress(&s);
         assert_eq!(bar_fraction(&s, &err_phase), None);
         assert!(!phase_animating(&s));
+    }
+
+    #[test]
+    fn voice_hud_injecting_partial_caption_agent_badge_and_clipboard_fallback() {
+        let mut s = test_state();
+        s.status.phase = DaemonPhase::Idle;
+        s.status.playback_state = "idle".into();
+        s.status.total_chunks = 0;
+        s.status.total_sentences = 0;
+        s.status.voice_state = pex_core::ipc::VoiceSessionState::Injecting;
+        s.status.last_target_app = Some("kitty".into());
+        s.status.active_agent = Some("claude".into());
+        assert_eq!(state_label(&s, "Idle"), "Inserting into kitty\u{2026}");
+        assert!(phase_animating(&s));
+
+        // Partial transcript overrides idle/final transcript while listening.
+        s.status.voice_state = pex_core::ipc::VoiceSessionState::Listening;
+        s.status.last_transcript = Some("old final".into());
+        s.status.partial_transcript = Some("live partial words".into());
+        assert_eq!(preview_line_text(&s), "You: live partial words");
+
+        // Clipboard-only fallback is surfaced unmistakably in both chapter and preview lines.
+        s.status.voice_state = pex_core::ipc::VoiceSessionState::Idle;
+        s.status.partial_transcript = None;
+        s.status.inject_status = Some("Copied to clipboard (wtype unavailable)".into());
+        assert_eq!(chapter_label(&s), "Copied to clipboard (wtype unavailable)");
+        assert_eq!(
+            preview_line_text(&s),
+            "Copied to clipboard (wtype unavailable)"
+        );
+
+        let mut rt = runtime(s);
+        rt.frame(0.0);
+        assert!(rt.find("active-agent-badge").is_some());
+        let texts: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(texts.iter().any(|t| t == "claude"), "{texts:?}");
+    }
+
+    #[test]
+    fn voice_hud_cancelled_dictation_tone_and_long_partial_truncation() {
+        let mut s = test_state();
+        s.status.phase = DaemonPhase::Idle;
+        s.status.playback_state = "idle".into();
+        s.status.total_chunks = 0;
+        s.status.total_sentences = 0;
+
+        // Long live partial transcripts truncate cleanly with ellipsis.
+        s.status.voice_state = pex_core::ipc::VoiceSessionState::Listening;
+        s.status.partial_transcript = Some(
+            "this is a very long live rolling partial transcript that definitely exceeds the mini player caption width limit"
+                .into(),
+        );
+        let partial_line = preview_line_text(&s);
+        assert!(partial_line.starts_with("You: "), "{partial_line}");
+        assert!(partial_line.ends_with("..."), "{partial_line}");
+        assert!(
+            partial_line.chars().count() <= "You: ".len() + PREVIEW_CHARS + 3,
+            "{partial_line}"
+        );
+
+        // Single huge word still truncates cleanly instead of overflowing.
+        s.status.partial_transcript = Some("x".repeat(120));
+        let word_line = preview_line_text(&s);
+        assert!(word_line.ends_with("..."), "{word_line}");
+        assert_eq!(word_line.chars().count(), "You: ".len() + PREVIEW_CHARS + 3);
+
+        // Cancelled dictation uses amber/neutral status instead of green insertion tone.
+        s.status.partial_transcript = None;
+        s.status.voice_state = pex_core::ipc::VoiceSessionState::Idle;
+        s.status.inject_status = Some("Dictation cancelled".into());
+        assert!(dictation_cancelled(&s));
+        assert_eq!(chapter_label(&s), "Dictation cancelled");
+        assert_eq!(preview_line_text(&s), "Dictation cancelled");
+
+        let mut rt = runtime(s);
+        rt.frame(0.0);
+        assert!(rt.find("status-dot").is_some());
+
+        // Normal insertion status is not flagged as cancelled.
+        rt.update(|st, _| {
+            st.status.voice_state = pex_core::ipc::VoiceSessionState::Injecting;
+            st.status.inject_status = Some("Inserted into kitty".into());
+        });
+        assert!(!dictation_cancelled(&rt.state));
+        assert_eq!(state_label(&rt.state, "Idle"), "Inserted into kitty");
     }
 }

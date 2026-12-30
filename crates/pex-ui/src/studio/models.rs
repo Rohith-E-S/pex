@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use pex_core::catalog::{ModelSpec, RuntimeKind, curated_catalog, find_model};
-use pex_core::config::PexConfig;
+use pex_core::config::{DictationInjectMode, PexConfig, SpokenMode};
 use pex_core::hardware::{HardwareProfile, LoadFitDecision};
 #[cfg(test)]
 use pex_core::ipc::DaemonRequest;
@@ -23,9 +23,11 @@ use crate::theme::StitchTheme;
 
 use super::StudioState;
 use super::actions::{
-    cancel_remove, confirm_remove, install_launcher, install_model, offload_30, offload_60,
-    offload_120, remove_model, save_configs, set_default_model, speed_08, speed_10, speed_15,
-    speed_20, speed_125,
+    cancel_remove, confirm_remove, cycle_dictation_inject_mode, cycle_spoken_mode,
+    install_launcher, install_model, offload_30, offload_60, offload_120, remove_model,
+    save_configs, set_default_model, speed_08, speed_10, speed_15, speed_20, speed_125,
+    toggle_agent_announce_prefix, toggle_dictation_auto_submit, toggle_dictation_strip_fillers,
+    toggle_dictation_voice_commands, toggle_earcons_enabled,
 };
 use super::jobs;
 use super::widgets::{studio_btn_styled, studio_button, studio_danger_button, studio_white_button};
@@ -607,6 +609,132 @@ fn offload_card(s: &StudioState, st: &StitchTheme) -> El {
         )
 }
 
+fn compact_pill(
+    st: &StitchTheme,
+    key: &str,
+    label_txt: &str,
+    active: bool,
+    on_click: fn(&mut StudioState, &mut rune::Tx),
+) -> El {
+    let (bg, border_color, fg) = if active {
+        (st.pill_active, st.pill_border, st.text)
+    } else {
+        (st.btn_bg, st.border, st.text_muted)
+    };
+    el().key(key)
+        .role("button")
+        .label(label_txt)
+        .hit()
+        .px(8.0)
+        .py(4.0)
+        .radius(9999.0)
+        .fill(bg)
+        .border(1.0, border_color)
+        .on_press_tx(on_click)
+        .child(text(label_txt).font(TextStyle::new(11.0, 600.0)).color(fg))
+}
+
+fn voice_mode_card(s: &StudioState, st: &StitchTheme) -> El {
+    let inject_label = match s.config.dictation_inject_mode {
+        DictationInjectMode::Auto => "Inject: Auto",
+        DictationInjectMode::Wtype => "Inject: wtype",
+        DictationInjectMode::Clipboard => "Inject: Clipboard",
+        DictationInjectMode::Ydotool => "Inject: ydotool",
+        DictationInjectMode::Xdotool => "Inject: xdotool",
+        DictationInjectMode::ClipboardOnly => "Inject: Copy",
+    };
+    let spoken_label = match s.config.spoken_mode {
+        SpokenMode::Full => "Replies: Full",
+        SpokenMode::Concise => "Replies: Concise",
+        SpokenMode::Summary => "Replies: Summary",
+    };
+    row()
+        .key("voice-mode-settings")
+        .w_full()
+        .center_y()
+        .gap(5.0)
+        .px(12.0)
+        .py(6.0)
+        .radius(12.0)
+        .fill(st.card)
+        .border(1.0, st.border)
+        .child(
+            text("Voice Mode")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(st.text)
+                .grow(1.0),
+        )
+        .child(compact_pill(
+            st,
+            "dictation-inject-mode",
+            inject_label,
+            false,
+            cycle_dictation_inject_mode,
+        ))
+        .child(compact_pill(
+            st,
+            "dictation-auto-submit",
+            if s.config.dictation_auto_submit {
+                "Submit: ON"
+            } else {
+                "Submit: OFF"
+            },
+            s.config.dictation_auto_submit,
+            toggle_dictation_auto_submit,
+        ))
+        .child(compact_pill(
+            st,
+            "earcons-enabled",
+            if s.config.earcons_enabled {
+                "Earcons: ON"
+            } else {
+                "Earcons: OFF"
+            },
+            s.config.earcons_enabled,
+            toggle_earcons_enabled,
+        ))
+        .child(compact_pill(
+            st,
+            "spoken-mode",
+            spoken_label,
+            false,
+            cycle_spoken_mode,
+        ))
+        .child(compact_pill(
+            st,
+            "dictation-voice-commands",
+            if s.config.dictation_voice_commands {
+                "Commands: ON"
+            } else {
+                "Commands: OFF"
+            },
+            s.config.dictation_voice_commands,
+            toggle_dictation_voice_commands,
+        ))
+        .child(compact_pill(
+            st,
+            "dictation-strip-fillers",
+            if s.config.dictation_strip_fillers {
+                "Fillers: ON"
+            } else {
+                "Fillers: OFF"
+            },
+            s.config.dictation_strip_fillers,
+            toggle_dictation_strip_fillers,
+        ))
+        .child(compact_pill(
+            st,
+            "agent-announce-prefix",
+            if s.config.agent_announce_prefix {
+                "Prefix: ON"
+            } else {
+                "Prefix: OFF"
+            },
+            s.config.agent_announce_prefix,
+            toggle_agent_announce_prefix,
+        ))
+}
+
 // --------------------------------------------------------------------- view
 
 pub fn view(s: &StudioState, st: &StitchTheme) -> El {
@@ -695,6 +823,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
             .child(speed_card(s, st))
             .child(offload_card(s, st)),
     );
+    root = root.child(voice_mode_card(s, st));
 
     if let Some(model) = &recommended {
         root = root.child(recommended_card(
@@ -757,6 +886,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
         col()
             .w_full()
             .grow(1.0)
+            .min_h(0.0)
             .scroll(rune::ScrollSpec::default())
             .child(model_rows),
     )
@@ -1249,5 +1379,48 @@ mod tests {
                 other => panic!("Download must queue an install, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn voice_mode_settings_cycle_toggle_and_fit_in_window() {
+        let _config = ConfigGuard::new();
+        let (mut rt, _rx) = models_runtime(StudioState::with_config(PexConfig::default()));
+        for key in [
+            "voice-mode-settings",
+            "dictation-inject-mode",
+            "dictation-auto-submit",
+            "earcons-enabled",
+            "spoken-mode",
+            "dictation-voice-commands",
+            "dictation-strip-fillers",
+            "agent-announce-prefix",
+        ] {
+            rect_in_window(&rt, key);
+        }
+        click(&mut rt, "dictation-inject-mode");
+        click(&mut rt, "dictation-auto-submit");
+        click(&mut rt, "earcons-enabled");
+        click(&mut rt, "spoken-mode");
+        click(&mut rt, "dictation-voice-commands");
+        click(&mut rt, "dictation-strip-fillers");
+        click(&mut rt, "agent-announce-prefix");
+        assert_eq!(
+            rt.state.config.dictation_inject_mode,
+            DictationInjectMode::Wtype
+        );
+        assert!(rt.state.config.dictation_auto_submit);
+        assert!(!rt.state.config.earcons_enabled);
+        assert_eq!(rt.state.config.spoken_mode, SpokenMode::Concise);
+        assert!(!rt.state.config.dictation_voice_commands);
+        assert!(!rt.state.config.dictation_strip_fillers);
+        assert!(rt.state.config.agent_announce_prefix);
+        let saved = PexConfig::load_from(&PexConfig::config_path()).expect("saved voice mode");
+        assert_eq!(saved.dictation_inject_mode, DictationInjectMode::Wtype);
+        assert!(saved.dictation_auto_submit);
+        assert!(!saved.earcons_enabled);
+        assert_eq!(saved.spoken_mode, SpokenMode::Concise);
+        assert!(!saved.dictation_voice_commands);
+        assert!(!saved.dictation_strip_fillers);
+        assert!(saved.agent_announce_prefix);
     }
 }

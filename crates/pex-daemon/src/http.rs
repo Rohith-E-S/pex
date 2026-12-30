@@ -127,6 +127,7 @@ async fn health_handler(State(state): State<Arc<HttpState>>) -> impl IntoRespons
         ),
         DaemonResponse::Ok { message } => (StatusCode::OK, message).into_response(),
         DaemonResponse::Transcript { text, .. } => (StatusCode::OK, text).into_response(),
+        DaemonResponse::DictationResult { text, .. } => (StatusCode::OK, text).into_response(),
     }
 }
 
@@ -608,6 +609,10 @@ async fn voice_events_handler(State(state): State<Arc<HttpState>>) -> Response {
                 "phase": status.phase,
                 "mic_rms": status.mic_rms,
                 "playback_state": status.playback_state,
+                "last_target_app": status.last_target_app,
+                "inject_status": status.inject_status,
+                "partial_transcript": status.partial_transcript,
+                "active_agent": status.active_agent,
             })),
         )
             .into_response(),
@@ -619,5 +624,6 @@ async fn voice_events_handler(State(state): State<Arc<HttpState>>) -> Response {
         ),
         DaemonResponse::Ok { message } => (StatusCode::OK, message).into_response(),
         DaemonResponse::Transcript { text, .. } => (StatusCode::OK, text).into_response(),
+        DaemonResponse::DictationResult { text, .. } => (StatusCode::OK, text).into_response(),
     }
 }

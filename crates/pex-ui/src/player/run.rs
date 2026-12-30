@@ -215,6 +215,7 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                         pill_poll.update_if(move |s, tx| {
                             let next_error = if status.model_state == "loading"
                                 || status.playback_state.eq_ignore_ascii_case("playing")
+                                || status.voice_state == pex_core::ipc::VoiceSessionState::Injecting
                                 || s.error.as_deref() == Some(UNREACHABLE)
                             {
                                 None
@@ -281,7 +282,7 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                             true
                         });
                     }
-                    Ok(DaemonResponse::Ok { .. }) => {}
+                    Ok(DaemonResponse::Ok { .. } | DaemonResponse::DictationResult { .. }) => {}
                     Err(_) => {
                         failures = failures.saturating_add(1);
                         let unreachable = failures >= 12;

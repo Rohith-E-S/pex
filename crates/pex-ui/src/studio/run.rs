@@ -95,6 +95,34 @@ pub fn run(socket: PathBuf, args: Vec<String>) {
                             tx.animated();
                         });
                     }
+                    Ok(DaemonResponse::DictationResult {
+                        text,
+                        target_app,
+                        method,
+                        submitted,
+                        fallback_clipboard_only,
+                        ..
+                    }) => {
+                        let message = if text.trim().is_empty() {
+                            "No speech captured".to_string()
+                        } else if fallback_clipboard_only {
+                            format!("Copied to clipboard ({method} fallback)")
+                        } else {
+                            let suffix = if submitted { " + Enter" } else { "" };
+                            match target_app.as_deref().filter(|a| !a.trim().is_empty()) {
+                                Some(app) => format!("Inserted into {app} via {method}{suffix}"),
+                                None => format!("Inserted via {method}{suffix}"),
+                            }
+                        };
+                        handle.update_if(move |s, tx| {
+                            if s.message == message {
+                                return false;
+                            }
+                            s.message = message;
+                            tx.animated();
+                            true
+                        });
+                    }
                     Err(err) => {
                         let message = format!("Daemon unavailable: {err}");
                         handle.update_if(move |s, tx| {

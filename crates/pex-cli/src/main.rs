@@ -1,7 +1,8 @@
 use std::{
-    io::Read,
+    io::{IsTerminal, Read},
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
+    str::FromStr,
     time::Duration,
 };
 
@@ -9,7 +10,7 @@ use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use pex_core::{
     catalog::{EngineKind, RuntimeKind, curated_catalog, find_model, recommended_models_for_tier},
-    config::PexConfig,
+    config::{AgentProfile, DictationInjectMode, PexConfig, SpokenMode, default_agent_label},
     download::{install_model, uninstall_model},
     hardware::{HardwareProfile, HardwareTier},
     ipc::{DaemonRequest, DaemonResponse, DaemonStatus, read_json_frame, write_json_frame},
@@ -22,6 +23,7 @@ use pex_text::{
     ingest::ingest_target,
     prepare_speech,
     sandbox::{SpeakHookContext, maybe_run_before_speak},
+    spoken::{format_agent_reply, format_agent_reply_with_prefix},
 };
 use tokio::net::UnixStream;
 
@@ -242,7 +244,7 @@ enum Commands {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Run a playback or selection action.
+    /// Run a playback, selection, or dictation action.
     Trigger {
         #[arg(value_enum)]
         action: TriggerAction,
@@ -250,6 +252,33 @@ enum Commands {
         socket: Option<PathBuf>,
         #[arg(long)]
         no_ui: bool,
+        /// Press Enter after inserting dictated text.
+        #[arg(long)]
+        submit: bool,
+        /// Override dictation injection mode (auto, wtype, clipboard, ydotool, xdotool, clipboard_only).
+        #[arg(long)]
+        mode: Option<String>,
+        /// Do not append a trailing space after inserted dictation text.
+        #[arg(long)]
+        no_trailing_space: bool,
+        /// Print transcript to stdout instead of injecting into the focused window.
+        #[arg(long)]
+        stdout: bool,
+    },
+    /// Agent hook entry points (Claude Code, Codex, Antigravity, T3 Code).
+    Hook {
+        #[command(subcommand)]
+        command: HookCommand,
+    },
+    /// Install or inspect coding-agent integrations.
+    Integrations {
+        #[command(subcommand)]
+        command: IntegrationsCommand,
+    },
+    /// Manage personal dictation phrase replacements (config.toml dictation_dictionary).
+    Dict {
+        #[command(subcommand)]
+        command: DictCommand,
     },
     /// Open the Rune floating mini-player or Studio window.
     Ui {
@@ -303,6 +332,62 @@ enum TriggerAction {
     ReadSelection,
     VoiceToggle,
     PushToTalk,
+    Dictate,
+    PttStart,
+    PttStop,
+}
+
+#[derive(Debug, Subcommand)]
+enum HookCommand {
+    /// Read a coding-agent hook payload and speak the cleaned reply aloud.
+    SpeakReply {
+        /// Optional agent identifier (e.g. claude, codex, antigravity, t3code).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Spoken cleaning mode: full, concise, or summary (defaults to config).
+        #[arg(long)]
+        mode: Option<String>,
+        /// Maximum sentences in concise mode (defaults to config).
+        #[arg(long)]
+        max_sentences: Option<usize>,
+        /// Explicitly read hook payload from stdin.
+        #[arg(long)]
+        stdin: bool,
+        /// Do not auto-start the daemon if it is not running.
+        #[arg(long)]
+        no_autostart: bool,
+        /// Interrupt active speech instead of coalescing behind it.
+        #[arg(long)]
+        no_coalesce: bool,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Optional raw JSON or text payload passed as a positional argument (e.g. Codex notify).
+        #[arg(value_name = "PAYLOAD")]
+        payload: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum IntegrationsCommand {
+    /// Install or print integration config for claude, codex, antigravity, t3code, or all.
+    Install {
+        target: String,
+        /// Show planned changes without writing files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Inspect detected coding-agent configuration files and Pex integration status.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum DictCommand {
+    /// List configured dictation phrase replacements.
+    List,
+    /// Add or update a dictation phrase replacement.
+    Add { phrase: String, replacement: String },
+    /// Remove a dictation phrase replacement (case-insensitive).
+    Remove { phrase: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -687,11 +772,13 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             test_synth,
         } => {
             if let Some(addr) = http {
-                bail!(
-                    "--http ({addr}) is not yet supported by `pex transcribe`; omit --http to run local STT or POST directly to http://{addr}/v1/audio/transcriptions"
-                );
+                let bytes = read_bounded_file(&path, MAX_TRANSCRIBE_WAV_BYTES)?;
+                let text = transcribe_via_http(&addr.to_string(), "audio/wav", &bytes).await?;
+                println!("{text}");
+                Ok(())
+            } else {
+                run_transcribe(&path, test_synth).await
             }
-            run_transcribe(&path, test_synth).await
         }
         Commands::Voice {
             socket,
@@ -704,14 +791,34 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             action,
             socket,
             no_ui,
+            submit,
+            mode,
+            no_trailing_space,
+            stdout,
         } => {
+            let inject_mode = match mode.as_deref() {
+                None => None,
+                Some(raw) => Some(DictationInjectMode::from_str(raw).map_err(|_| {
+                    anyhow!("invalid --mode '{raw}' (expected auto, wtype, clipboard, ydotool, xdotool, clipboard_only)")
+                })?),
+            };
+            let opts = TriggerOptions {
+                submit,
+                inject_mode,
+                trailing_space: no_trailing_space.then_some(false),
+                stdout,
+            };
             trigger(
                 action,
                 socket.unwrap_or_else(PexConfig::socket_path),
                 !no_ui,
+                opts,
             )
             .await
         }
+        Commands::Hook { command } => handle_hook(command).await,
+        Commands::Integrations { command } => handle_integrations(command),
+        Commands::Dict { command } => handle_dict(command),
         Commands::Ui {
             studio,
             socket,
@@ -797,7 +904,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             command: ModelsCommand::SetupWorker { engine },
         } => setup_python_worker(&engine),
         Commands::Config { command } => handle_config(command),
-        Commands::Doctor { json, bench } => doctor(json, bench),
+        Commands::Doctor { json, bench } => doctor(json, bench).await,
     }
 }
 
@@ -866,20 +973,25 @@ async fn run_listen(
 
 const MAX_TRANSCRIBE_WAV_BYTES: u64 = 64 * 1024 * 1024;
 
-async fn run_transcribe(path: &Path, test_synth: bool) -> anyhow::Result<()> {
+fn read_bounded_file(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("opening audio file {}", path.display()))?;
     let mut bytes = Vec::new();
-    file.take(MAX_TRANSCRIBE_WAV_BYTES + 1)
+    file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("reading audio file {}", path.display()))?;
-    if bytes.len() as u64 > MAX_TRANSCRIBE_WAV_BYTES {
+    if bytes.len() as u64 > max_bytes {
         bail!(
             "audio file {} exceeds the {} MiB limit",
             path.display(),
-            MAX_TRANSCRIBE_WAV_BYTES / (1024 * 1024)
+            max_bytes / (1024 * 1024)
         );
     }
+    Ok(bytes)
+}
+
+async fn run_transcribe(path: &Path, test_synth: bool) -> anyhow::Result<()> {
+    let bytes = read_bounded_file(path, MAX_TRANSCRIBE_WAV_BYTES)?;
     let mut reader = hound::WavReader::new(std::io::Cursor::new(&bytes))
         .with_context(|| format!("decoding WAV file {}", path.display()))?;
     let spec = reader.spec();
@@ -1097,6 +1209,24 @@ fn print_response(response: DaemonResponse) -> anyhow::Result<()> {
             println!("{text}");
             Ok(())
         }
+        DaemonResponse::DictationResult {
+            text,
+            target_app,
+            method,
+            fallback_clipboard_only,
+            ..
+        } => {
+            if text.is_empty() {
+                println!("(no speech captured)");
+            } else if fallback_clipboard_only {
+                println!("Copied to clipboard ({method}): {text}");
+            } else if let Some(app) = target_app {
+                println!("Inserted into {app} ({method}): {text}");
+            } else {
+                println!("Inserted ({method}): {text}");
+            }
+            Ok(())
+        }
         DaemonResponse::Error { message } => bail!("{message}"),
         DaemonResponse::Status(status) => {
             print_status(&status);
@@ -1159,7 +1289,33 @@ fn print_status(status: &DaemonStatus) {
     }
 }
 
-async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyhow::Result<()> {
+#[derive(Debug, Default, Clone)]
+struct TriggerOptions {
+    submit: bool,
+    inject_mode: Option<DictationInjectMode>,
+    trailing_space: Option<bool>,
+    stdout: bool,
+}
+
+async fn run_dictate(socket: &Path, opts: &TriggerOptions) -> anyhow::Result<()> {
+    let request = DaemonRequest::Dictate {
+        timeout_ms: Some(20_000),
+        language: None,
+        submit: opts.submit.then_some(true),
+        inject_mode: opts.inject_mode,
+        trailing_space: opts.trailing_space,
+        app_id: None,
+    };
+    let response = send_request_with_timeout(socket, request, Duration::from_secs(130)).await?;
+    print_response(response)
+}
+
+async fn trigger(
+    action: TriggerAction,
+    socket: PathBuf,
+    show_ui: bool,
+    opts: TriggerOptions,
+) -> anyhow::Result<()> {
     if matches!(action, TriggerAction::ReadSelection) {
         let captured = pex_platform::capture_selected_text()
             .await
@@ -1201,14 +1357,45 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
             status.voice_state,
             pex_core::ipc::VoiceSessionState::Listening
                 | pex_core::ipc::VoiceSessionState::Speaking
+                | pex_core::ipc::VoiceSessionState::Injecting
         ) {
             return print_response(send_request(&socket, DaemonRequest::Interrupt).await?);
         }
-        return run_listen(Some(socket), false, false).await;
+        return if opts.stdout {
+            run_listen(Some(socket), false, false).await
+        } else {
+            run_dictate(&socket, &opts).await
+        };
     }
-    if matches!(action, TriggerAction::PushToTalk) {
+    if matches!(action, TriggerAction::Dictate | TriggerAction::PushToTalk) {
         ensure_daemon(&socket, true).await?;
-        return run_listen(Some(socket), false, false).await;
+        return if opts.stdout {
+            run_listen(Some(socket), false, false).await
+        } else {
+            run_dictate(&socket, &opts).await
+        };
+    }
+    if matches!(action, TriggerAction::PttStart) {
+        ensure_daemon(&socket, true).await?;
+        return print_response(
+            send_request(
+                &socket,
+                DaemonRequest::StartPtt {
+                    language: None,
+                    submit: opts.submit.then_some(true),
+                    inject_mode: opts.inject_mode,
+                    trailing_space: opts.trailing_space,
+                    app_id: None,
+                },
+            )
+            .await?,
+        );
+    }
+    if matches!(action, TriggerAction::PttStop) {
+        return print_response(
+            send_request_with_timeout(&socket, DaemonRequest::StopPtt, Duration::from_secs(90))
+                .await?,
+        );
     }
 
     let request = match action {
@@ -1234,7 +1421,12 @@ async fn trigger(action: TriggerAction, socket: PathBuf, show_ui: bool) -> anyho
         TriggerAction::Unload => DaemonRequest::UnloadModel,
         // Handled by early returns above; bail instead of unreachable!
         // so a future refactor cannot turn this into a panic.
-        TriggerAction::ReadSelection | TriggerAction::VoiceToggle | TriggerAction::PushToTalk => {
+        TriggerAction::ReadSelection
+        | TriggerAction::VoiceToggle
+        | TriggerAction::PushToTalk
+        | TriggerAction::Dictate
+        | TriggerAction::PttStart
+        | TriggerAction::PttStop => {
             bail!("action is handled before transport actions")
         }
     };
@@ -1727,24 +1919,36 @@ fn print_hotkey_snippets() {
         println!(
             "  o.bind(\"SUPER + ALT + V\", \"Voice toggle with Pex\", \"pex trigger voice-toggle\")"
         );
+        println!(
+            "  o.bind(\"SUPER + ALT + D\", \"Dictate into focused window\", \"pex trigger dictate\")"
+        );
     } else if desktop.contains("hyprland") {
         println!("Hyprland keybinds (~/.config/hypr/hyprland.conf):");
         println!("  bind = SUPER ALT, R, exec, pex trigger read-selection");
         println!("  bind = SUPER ALT, V, exec, pex trigger voice-toggle");
-        println!("  bind = SUPER ALT, P, exec, pex trigger push-to-talk");
+        println!("  bind = SUPER ALT, D, exec, pex trigger dictate");
+        println!("  bind = SUPER ALT, P, exec, pex trigger ptt-start");
+        println!("  bindr = SUPER ALT, P, exec, pex trigger ptt-stop");
     } else if desktop.contains("sway") {
         println!("Sway keybinds (~/.config/sway/config):");
         println!("  bindsym $mod+Mod1+r exec pex trigger read-selection");
         println!("  bindsym $mod+Mod1+v exec pex trigger voice-toggle");
+        println!("  bindsym $mod+Mod1+d exec pex trigger dictate");
+        println!("  bindsym $mod+Mod1+p exec pex trigger ptt-start");
+        println!("  bindsym --release $mod+Mod1+p exec pex trigger ptt-stop");
     } else if desktop.contains("river") {
         println!("River keybinds (~/.config/river/init):");
         println!("  riverctl map normal Super+Alt R spawn 'pex trigger read-selection'");
         println!("  riverctl map normal Super+Alt V spawn 'pex trigger voice-toggle'");
+        println!("  riverctl map normal Super+Alt D spawn 'pex trigger dictate'");
+        println!("  riverctl map normal Super+Alt P spawn 'pex trigger ptt-start'");
+        println!("  riverctl map -release normal Super+Alt P spawn 'pex trigger ptt-stop'");
     } else {
         println!("Desktop shortcuts (GNOME/KDE Custom Shortcuts):");
         println!("  Read selection: pex trigger read-selection");
         println!("  Voice toggle:   pex trigger voice-toggle");
-        println!("  Push-to-talk:   pex trigger push-to-talk");
+        println!("  Dictate:        pex trigger dictate");
+        println!("  PTT start/stop: pex trigger ptt-start / pex trigger ptt-stop");
     }
 }
 
@@ -1885,6 +2089,71 @@ fn apply_config_key(config: &mut PexConfig, key: &str, value: &str) -> anyhow::R
                 .parse::<u64>()
                 .with_context(|| format!("invalid integer for idle_unload_secs: {value}"))?;
         }
+        "dictation_inject_mode" => {
+            config.dictation_inject_mode = DictationInjectMode::from_str(value).map_err(|_| {
+                anyhow!("invalid dictation_inject_mode '{value}' (expected: auto, wtype, clipboard, ydotool, xdotool, clipboard_only)")
+            })?;
+        }
+        "dictation_auto_submit" => {
+            config.dictation_auto_submit = value
+                .parse::<bool>()
+                .with_context(|| format!("invalid bool for dictation_auto_submit: {value}"))?;
+        }
+        "dictation_trailing_space" => {
+            config.dictation_trailing_space = value
+                .parse::<bool>()
+                .with_context(|| format!("invalid bool for dictation_trailing_space: {value}"))?;
+        }
+        "dictation_restore_clipboard" => {
+            config.dictation_restore_clipboard = value.parse::<bool>().with_context(|| {
+                format!("invalid bool for dictation_restore_clipboard: {value}")
+            })?;
+        }
+        "earcons_enabled" => {
+            config.earcons_enabled = value
+                .parse::<bool>()
+                .with_context(|| format!("invalid bool for earcons_enabled: {value}"))?;
+        }
+        "spoken_mode" => {
+            config.spoken_mode = SpokenMode::from_str(value).map_err(|_| {
+                anyhow!("invalid spoken_mode '{value}' (expected: full, concise, summary)")
+            })?;
+        }
+        "agent_reply_max_sentences" => {
+            config.agent_reply_max_sentences = value.parse::<usize>().with_context(|| {
+                format!("invalid integer for agent_reply_max_sentences: {value}")
+            })?;
+        }
+        "dictation_voice_commands" => {
+            config.dictation_voice_commands = value
+                .parse::<bool>()
+                .with_context(|| format!("invalid bool for dictation_voice_commands: {value}"))?;
+        }
+        "dictation_strip_fillers" => {
+            config.dictation_strip_fillers = value
+                .parse::<bool>()
+                .with_context(|| format!("invalid bool for dictation_strip_fillers: {value}"))?;
+        }
+        "agent_announce_prefix" => {
+            config.agent_announce_prefix = value
+                .parse::<bool>()
+                .with_context(|| format!("invalid bool for agent_announce_prefix: {value}"))?;
+        }
+        "inject_offer_settle_ms" => {
+            config.inject_offer_settle_ms = value
+                .parse::<u64>()
+                .with_context(|| format!("invalid integer for inject_offer_settle_ms: {value}"))?;
+        }
+        "inject_restore_settle_ms" => {
+            config.inject_restore_settle_ms = value.parse::<u64>().with_context(|| {
+                format!("invalid integer for inject_restore_settle_ms: {value}")
+            })?;
+        }
+        "inject_submit_settle_ms" => {
+            config.inject_submit_settle_ms = value
+                .parse::<u64>()
+                .with_context(|| format!("invalid integer for inject_submit_settle_ms: {value}"))?;
+        }
         _ => bail!(
             "unknown config key '{key}' (valid keys: {})",
             CONFIG_KEYS.join(", ")
@@ -1931,6 +2200,19 @@ fn get_config_key(config: &PexConfig, key: &str) -> anyhow::Result<String> {
         "tts_instruct" => config.tts_instruct.clone().unwrap_or_else(|| "auto".into()),
         "natural_pauses" => config.natural_pauses.to_string(),
         "idle_unload_secs" => config.idle_unload_secs.to_string(),
+        "dictation_inject_mode" => config.dictation_inject_mode.as_str().into(),
+        "dictation_auto_submit" => config.dictation_auto_submit.to_string(),
+        "dictation_trailing_space" => config.dictation_trailing_space.to_string(),
+        "dictation_restore_clipboard" => config.dictation_restore_clipboard.to_string(),
+        "earcons_enabled" => config.earcons_enabled.to_string(),
+        "spoken_mode" => config.spoken_mode.as_str().into(),
+        "agent_reply_max_sentences" => config.agent_reply_max_sentences.to_string(),
+        "dictation_voice_commands" => config.dictation_voice_commands.to_string(),
+        "dictation_strip_fillers" => config.dictation_strip_fillers.to_string(),
+        "agent_announce_prefix" => config.agent_announce_prefix.to_string(),
+        "inject_offer_settle_ms" => config.inject_offer_settle_ms.to_string(),
+        "inject_restore_settle_ms" => config.inject_restore_settle_ms.to_string(),
+        "inject_submit_settle_ms" => config.inject_submit_settle_ms.to_string(),
         _ => bail!("unknown config key '{key}'"),
     })
 }
@@ -1956,6 +2238,19 @@ const CONFIG_KEYS: &[&str] = &[
     "tts_instruct",
     "natural_pauses",
     "idle_unload_secs",
+    "dictation_inject_mode",
+    "dictation_auto_submit",
+    "dictation_trailing_space",
+    "dictation_restore_clipboard",
+    "dictation_voice_commands",
+    "dictation_strip_fillers",
+    "earcons_enabled",
+    "spoken_mode",
+    "agent_reply_max_sentences",
+    "agent_announce_prefix",
+    "inject_offer_settle_ms",
+    "inject_restore_settle_ms",
+    "inject_submit_settle_ms",
 ];
 
 fn handle_config(command: ConfigCommand) -> anyhow::Result<()> {
@@ -1966,6 +2261,33 @@ fn handle_config(command: ConfigCommand) -> anyhow::Result<()> {
             println!("# {}", path.display());
             for key in CONFIG_KEYS {
                 println!("{key} = {}", get_config_key(&config, key)?);
+            }
+            println!(
+                "dictation_dictionary = {} entries",
+                config.dictation_dictionary.len()
+            );
+            for (phrase, replacement) in &config.dictation_dictionary {
+                println!("  \"{phrase}\" -> \"{replacement}\"");
+            }
+            println!("agent_profiles = {} entries", config.agent_profiles.len());
+            for (id, profile) in &config.agent_profiles {
+                println!(
+                    "  [{id}] voice={} speed={} model={} spoken_mode={} announce_prefix={}",
+                    profile.voice.as_deref().unwrap_or("(default)"),
+                    profile
+                        .speed
+                        .map(|s| format!("{s}x"))
+                        .unwrap_or_else(|| "(default)".into()),
+                    profile.model.as_deref().unwrap_or("(default)"),
+                    profile
+                        .spoken_mode
+                        .map(|m| m.as_str())
+                        .unwrap_or("(default)"),
+                    profile
+                        .announce_prefix
+                        .map(|b| b.to_string())
+                        .unwrap_or_else(|| "(default)".into()),
+                );
             }
         }
         ConfigCommand::Get { key } => {
@@ -2144,7 +2466,7 @@ fn print_models() {
     }
 }
 
-fn run_latency_bench(config: &PexConfig) -> serde_json::Value {
+fn run_latency_bench(config: &PexConfig, detect_active_app_ms: Option<f64>) -> serde_json::Value {
     use pex_audio::VoiceActivityDetector as _;
     use std::time::Instant;
 
@@ -2203,6 +2525,13 @@ fn run_latency_bench(config: &PexConfig) -> serde_json::Value {
     let barge_in_triggered =
         echo_vad.process_frame(&speech_frame, 0.1) == pex_audio::VadEvent::SpeechStart;
 
+    let sample_reply = "Updated the handler.\n```rust\nfn main() {}\n```\nSee /tmp/a/b/main.rs:12.";
+    let t_fmt = Instant::now();
+    for _ in 0..100 {
+        let _ = format_agent_reply(sample_reply, SpokenMode::Summary, 3);
+    }
+    let format_reply_us = t_fmt.elapsed().as_secs_f64() * 1_000_000.0 / 100.0;
+
     serde_json::json!({
         "vad_frame_avg_us": (vad_avg_us * 10.0).round() / 10.0,
         "vad_frame_p95_us": (vad_p95_us * 10.0).round() / 10.0,
@@ -2211,6 +2540,8 @@ fn run_latency_bench(config: &PexConfig) -> serde_json::Value {
         "resampled_samples": resampled.len(),
         "echo_suppressed": echo_blocked,
         "barge_in_triggered": barge_in_triggered,
+        "format_agent_reply_us": (format_reply_us * 10.0).round() / 10.0,
+        "detect_active_app_ms": detect_active_app_ms.map(|ms| (ms * 100.0).round() / 100.0),
         "targets_ms": {
             "vad_hangover_default": vad_cfg.hangover_ms,
             "stt_moonshine_tiny_cpu": 500,
@@ -2221,7 +2552,47 @@ fn run_latency_bench(config: &PexConfig) -> serde_json::Value {
     })
 }
 
-fn doctor(json: bool, bench: bool) -> anyhow::Result<()> {
+async fn run_cmd_with_timeout(program: &str, args: &[&str], limit: Duration) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+async fn detect_bluetooth_audio_hint() -> Option<String> {
+    if let Some(out) =
+        run_cmd_with_timeout("pactl", &["list", "cards"], Duration::from_millis(1500)).await
+    {
+        if out.contains("bluez_card.") {
+            if out.contains("headset-head-unit") && out.contains("Active Profile: headset") {
+                return Some(
+                    "Bluetooth headset is in HFP/HSP call profile (lower audio quality); switch to A2DP when only listening".into(),
+                );
+            }
+            if out.contains("Active Profile: a2dp") {
+                return Some("Bluetooth headset detected in A2DP profile (good for TTS; mic will switch to HFP when recording)".into());
+            }
+        }
+    } else if let Some(out) =
+        run_cmd_with_timeout("wpctl", &["status"], Duration::from_millis(1500)).await
+        && out.to_ascii_lowercase().contains("bluez")
+    {
+        return Some(
+            "Bluetooth audio device detected (verify mic profile in wpctl if STT sounds muffled)"
+                .into(),
+        );
+    }
+    None
+}
+
+async fn doctor(json: bool, bench: bool) -> anyhow::Result<()> {
     let hardware = HardwareProfile::detect();
     let config = PexConfig::load_or_default().context("loading Pex configuration")?;
     let uv_available = find_in_path("uv").is_some();
@@ -2289,7 +2660,16 @@ fn doctor(json: bool, bench: bool) -> anyhow::Result<()> {
                 .count()
         })
         .unwrap_or(0);
-    let bench_report = bench.then(|| run_latency_bench(&config));
+    let injection_tools = pex_platform::inject::available_injection_tools();
+    let bt_hint = detect_bluetooth_audio_hint().await;
+    let bench_report = if bench {
+        let t_app = std::time::Instant::now();
+        let _ = pex_platform::active_window::detect_active_app().await;
+        let app_ms = t_app.elapsed().as_secs_f64() * 1000.0;
+        Some(run_latency_bench(&config, Some(app_ms)))
+    } else {
+        None
+    };
     if json {
         let mut report = serde_json::json!({
             "hardware": hardware,
@@ -2307,6 +2687,17 @@ fn doctor(json: bool, bench: bool) -> anyhow::Result<()> {
             "ui_sibling": ui_sibling,
             "ffmpeg": ffmpeg,
             "capture_tools": capture_tools.iter().map(|(k, v)| (*k, *v)).collect::<std::collections::BTreeMap<_, _>>(),
+            "injection_tools": {
+                "wl_copy": injection_tools.wl_copy,
+                "wl_paste": injection_tools.wl_paste,
+                "wtype": injection_tools.wtype,
+                "ydotool": injection_tools.ydotool,
+                "ydotoold_running": injection_tools.ydotoold_running,
+                "xdotool": injection_tools.xdotool,
+                "xclip": injection_tools.xclip,
+                "xsel": injection_tools.xsel,
+            },
+            "bluetooth_hint": bt_hint,
             "wayland_display": wayland_display,
             "daemon_socket": socket_path,
             "daemon_socket_exists": daemon_socket_exists,
@@ -2425,6 +2816,35 @@ fn doctor(json: bool, bench: bool) -> anyhow::Result<()> {
             println!("    Fix: install `xclip` or `xsel` for X11 clipboard fallback");
         }
 
+        println!("\n[Dictation Injection]");
+        println!(
+            "  wtype: {} | wl-copy: {} | ydotool: {} (daemon: {}) | xdotool: {} | xclip: {} | xsel: {}",
+            yes_no(injection_tools.wtype),
+            yes_no(injection_tools.wl_copy),
+            yes_no(injection_tools.ydotool),
+            yes_no(injection_tools.ydotoold_running),
+            yes_no(injection_tools.xdotool),
+            yes_no(injection_tools.xclip),
+            yes_no(injection_tools.xsel),
+        );
+        if wayland_display.is_some()
+            && !injection_tools.wtype
+            && !(injection_tools.ydotool && injection_tools.ydotoold_running)
+        {
+            println!(
+                "    Fix: install `wtype` (wlroots) or enable `ydotoold` for universal Wayland typing"
+            );
+        }
+        if wayland_display.is_some() && !injection_tools.wl_copy {
+            println!("    Fix: install `wl-clipboard` for clipboard fallback/paste");
+        }
+        if injection_tools.ydotool && !injection_tools.ydotoold_running {
+            println!("    Fix: start `ydotoold` service so `ydotool` can inject keystrokes");
+        }
+        if let Some(hint) = bt_hint.as_deref() {
+            println!("  Bluetooth: {hint}");
+        }
+
         println!("\n[Daemon & MCP]");
         println!(
             "  Daemon socket: {} ({})",
@@ -2475,6 +2895,14 @@ fn doctor(json: bool, bench: bool) -> anyhow::Result<()> {
                 bench_data["resample_1s_48k_to_16k_ms"]
             );
             println!(
+                "  format_agent_reply: {} µs | detect_active_app: {} ms",
+                bench_data["format_agent_reply_us"],
+                bench_data["detect_active_app_ms"]
+                    .as_f64()
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "n/a".into())
+            );
+            println!(
                 "  Echo gate: {} | Barge-in trigger: {}",
                 if bench_data["echo_suppressed"].as_bool().unwrap_or(false) {
                     "ok"
@@ -2493,6 +2921,764 @@ fn doctor(json: bool, bench: bool) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+const MAX_HOOK_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
+
+fn extract_content_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        serde_json::Value::Array(items) => {
+            let parts: Vec<&str> = items
+                .iter()
+                .filter_map(|item| {
+                    let kind = item.get("type").and_then(|t| t.as_str());
+                    if matches!(kind, None | Some("text") | Some("output_text")) {
+                        item.get("text").and_then(|t| t.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+        serde_json::Value::Object(obj) => obj
+            .get("content")
+            .and_then(extract_content_text)
+            .or_else(|| obj.get("text").and_then(extract_content_text)),
+        _ => None,
+    }
+}
+
+fn read_last_assistant_from_jsonl(path: &Path) -> Option<String> {
+    // Reject symlinks before opening so a hook payload cannot coerce reading
+    // an arbitrary symlinked target.
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return None;
+    }
+    let mut reader = std::fs::File::open(path).ok()?;
+    let meta = reader.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let seeked_mid_file = meta.len() > MAX_HOOK_PAYLOAD_BYTES;
+    if seeked_mid_file {
+        use std::io::{Seek, SeekFrom};
+        let _ = reader.seek(SeekFrom::End(-(MAX_HOOK_PAYLOAD_BYTES as i64)));
+    }
+    let mut raw = Vec::new();
+    reader
+        .take(MAX_HOOK_PAYLOAD_BYTES)
+        .read_to_end(&mut raw)
+        .ok()?;
+    let slice = if seeked_mid_file {
+        // Seeking from EOF can land mid-line or mid-UTF-8 codepoint; discard
+        // the partial first line before decoding.
+        let idx = raw.iter().position(|&b| b == b'\n')?;
+        &raw[idx + 1..]
+    } else {
+        &raw[..]
+    };
+    let buf = String::from_utf8_lossy(slice);
+    for line in buf.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let role = value
+            .get("role")
+            .and_then(|r| r.as_str())
+            .or_else(|| {
+                value
+                    .get("message")
+                    .and_then(|m| m.get("role"))
+                    .and_then(|r| r.as_str())
+            })
+            .or_else(|| value.get("type").and_then(|t| t.as_str()));
+        if !matches!(role, Some("assistant")) {
+            continue;
+        }
+        if let Some(text) = value
+            .get("message")
+            .and_then(extract_content_text)
+            .or_else(|| value.get("content").and_then(extract_content_text))
+            .or_else(|| value.get("text").and_then(extract_content_text))
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn parse_hook_payload(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Some(trimmed.to_string());
+    };
+    let Some(obj) = value.as_object() else {
+        return match value {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s),
+            _ => None,
+        };
+    };
+    for key in [
+        "last_assistant_message",
+        "last-assistant-message",
+        "text",
+        "reply",
+        "content",
+        "output",
+        "message",
+    ] {
+        if let Some(text) = obj.get(key).and_then(extract_content_text) {
+            return Some(text);
+        }
+    }
+    if let Some(path) = obj.get("transcript_path").and_then(|v| v.as_str()) {
+        return read_last_assistant_from_jsonl(Path::new(path));
+    }
+    None
+}
+
+fn resolve_cli_agent_profile<'a>(
+    config: &'a PexConfig,
+    agent_id: Option<&str>,
+) -> Option<&'a AgentProfile> {
+    let raw = agent_id?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let label = default_agent_label(raw).to_ascii_lowercase();
+    config
+        .agent_profiles
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(raw))
+        .or_else(|| {
+            config.agent_profiles.iter().find(|(key, _)| {
+                let key_label = default_agent_label(key).to_ascii_lowercase();
+                key.to_ascii_lowercase() == lower || key_label == label
+            })
+        })
+        .map(|(_, profile)| profile)
+}
+
+struct HookSpeakParams {
+    text: String,
+    model_id: Option<String>,
+    voice: Option<String>,
+    speed: Option<f32>,
+}
+
+fn prepare_hook_speak_params(
+    extracted: &str,
+    config: &PexConfig,
+    agent: Option<&str>,
+    explicit_mode: Option<&str>,
+    max_sentences: Option<usize>,
+) -> anyhow::Result<HookSpeakParams> {
+    let profile = resolve_cli_agent_profile(config, agent);
+    let spoken_mode = match explicit_mode {
+        Some(raw_mode) => SpokenMode::from_str(raw_mode).map_err(|_| {
+            anyhow!("invalid --mode '{raw_mode}' (expected full, concise, or summary)")
+        })?,
+        None => profile
+            .and_then(|p| p.spoken_mode)
+            .unwrap_or(config.spoken_mode),
+    };
+    let max_s = max_sentences.unwrap_or(config.agent_reply_max_sentences);
+    let announce = profile
+        .and_then(|p| p.announce_prefix)
+        .unwrap_or(config.agent_announce_prefix);
+    let prefix = if announce {
+        let label = default_agent_label(agent.unwrap_or("agent"));
+        Some(format!("{label} finished"))
+    } else {
+        None
+    };
+    let text = format_agent_reply_with_prefix(extracted, spoken_mode, max_s, prefix.as_deref());
+    Ok(HookSpeakParams {
+        text,
+        model_id: profile.and_then(|p| p.model.clone()),
+        voice: profile.and_then(|p| p.voice.clone()),
+        speed: profile.and_then(|p| p.speed),
+    })
+}
+
+fn apply_dict_command(config: &mut PexConfig, command: &DictCommand) -> anyhow::Result<bool> {
+    match command {
+        DictCommand::List => Ok(false),
+        DictCommand::Add {
+            phrase,
+            replacement,
+        } => {
+            let key = phrase.trim();
+            if key.is_empty() {
+                bail!("dictionary phrase must not be empty");
+            }
+            config
+                .dictation_dictionary
+                .insert(key.to_string(), replacement.clone());
+            config.validate().map_err(|e| anyhow!("{e}"))?;
+            Ok(true)
+        }
+        DictCommand::Remove { phrase } => {
+            let target = phrase.trim().to_ascii_lowercase();
+            let matching_key = config
+                .dictation_dictionary
+                .keys()
+                .find(|k| k.to_ascii_lowercase() == target)
+                .cloned();
+            match matching_key {
+                Some(key) => {
+                    config.dictation_dictionary.remove(&key);
+                    Ok(true)
+                }
+                None => bail!("dictionary phrase '{phrase}' not found"),
+            }
+        }
+    }
+}
+
+fn handle_dict(command: DictCommand) -> anyhow::Result<()> {
+    let path = PexConfig::config_path();
+    let mut config = PexConfig::load_or_default().context("loading Pex configuration")?;
+    match &command {
+        DictCommand::List => {
+            if config.dictation_dictionary.is_empty() {
+                println!("No dictation dictionary entries configured.");
+            } else {
+                for (phrase, replacement) in &config.dictation_dictionary {
+                    println!("{phrase} -> {replacement}");
+                }
+            }
+            Ok(())
+        }
+        DictCommand::Add {
+            phrase,
+            replacement,
+        } => {
+            apply_dict_command(&mut config, &command)?;
+            config.save_to(&path).context("saving config.toml")?;
+            println!("Saved: {} -> {replacement}", phrase.trim());
+            Ok(())
+        }
+        DictCommand::Remove { phrase } => {
+            apply_dict_command(&mut config, &command)?;
+            config.save_to(&path).context("saving config.toml")?;
+            println!("Removed: {phrase}");
+            Ok(())
+        }
+    }
+}
+
+async fn handle_hook(command: HookCommand) -> anyhow::Result<()> {
+    match command {
+        HookCommand::SpeakReply {
+            agent,
+            mode,
+            max_sentences,
+            stdin,
+            no_autostart,
+            no_coalesce,
+            socket,
+            payload,
+        } => {
+            let raw = if let Some(p) = payload {
+                p
+            } else if stdin || !std::io::stdin().is_terminal() {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .take(MAX_HOOK_PAYLOAD_BYTES)
+                    .read_to_string(&mut buf)
+                    .context("reading hook payload from stdin")?;
+                buf
+            } else {
+                return Ok(());
+            };
+            let Some(extracted) = parse_hook_payload(&raw) else {
+                return Ok(());
+            };
+            let config = PexConfig::load_or_default().unwrap_or_default();
+            let params = prepare_hook_speak_params(
+                &extracted,
+                &config,
+                agent.as_deref(),
+                mode.as_deref(),
+                max_sentences,
+            )?;
+            if params.text.trim().is_empty() {
+                return Ok(());
+            }
+            let socket = socket.unwrap_or_else(PexConfig::socket_path);
+            if ensure_daemon(&socket, !no_autostart).await.is_err() {
+                // Never break a coding-agent turn when daemon is unavailable.
+                return Ok(());
+            }
+            let _ = send_request_with_timeout(
+                &socket,
+                DaemonRequest::Speak {
+                    text: params.text,
+                    model_id: params.model_id,
+                    voice: params.voice,
+                    speed: params.speed,
+                    app_id: agent.or_else(|| Some("agent".into())),
+                    coalesce: !no_coalesce,
+                    start_chunk: None,
+                },
+                Duration::from_secs(35),
+            )
+            .await;
+            Ok(())
+        }
+    }
+}
+
+fn merge_claude_settings_json(existing: &str, command: &str) -> anyhow::Result<(String, bool)> {
+    let mut root: serde_json::Value = if existing.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(existing).context("parsing existing Claude settings.json")?
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Claude settings.json must be a JSON object"))?;
+    let hooks = obj
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Claude settings.json 'hooks' must be a JSON object"))?;
+    let stop = hooks
+        .entry("Stop")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("Claude settings.json 'hooks.Stop' must be a JSON array"))?;
+    let already_present = stop.iter().any(|entry| {
+        entry
+            .get("hooks")
+            .and_then(|h| h.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    item.get("command")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|c| c.contains("pex hook speak-reply"))
+                })
+            })
+    });
+    if already_present {
+        return Ok((serde_json::to_string_pretty(&root)?, false));
+    }
+    stop.push(serde_json::json!({
+        "matcher": "",
+        "hooks": [{
+            "type": "command",
+            "command": command
+        }]
+    }));
+    Ok((format!("{}\n", serde_json::to_string_pretty(&root)?), true))
+}
+
+fn merge_codex_config_toml(
+    existing: &str,
+    command_array: &[&str],
+) -> (String, bool, Option<String>) {
+    let mut first_table_idx = None;
+    for (idx, line) in existing.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && first_table_idx.is_none() {
+            first_table_idx = Some(idx);
+        }
+        if first_table_idx.is_none() && trimmed.starts_with("notify") {
+            let after = trimmed.strip_prefix("notify").unwrap_or("").trim_start();
+            if after.starts_with('=') {
+                if after.contains("pex") && after.contains("speak-reply") {
+                    return (existing.to_string(), false, None);
+                }
+                return (
+                    existing.to_string(),
+                    false,
+                    Some("existing non-pex top-level `notify` setting left untouched".into()),
+                );
+            }
+        }
+    }
+    let notify_line = format!(
+        "notify = [{}]",
+        command_array
+            .iter()
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let mut out = String::new();
+    let mut inserted = false;
+    for (idx, line) in existing.lines().enumerate() {
+        if Some(idx) == first_table_idx && !inserted {
+            out.push_str(&notify_line);
+            out.push_str("\n\n");
+            inserted = true;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !inserted {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(&notify_line);
+        out.push('\n');
+    }
+    if let Err(err) = toml::from_str::<toml::Value>(&out) {
+        return (
+            existing.to_string(),
+            false,
+            Some(format!(
+                "merged Codex config failed TOML validation ({err}); file left untouched"
+            )),
+        );
+    }
+    (out, true, None)
+}
+
+fn backup_and_write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating directory {}", parent.display()))?;
+    }
+    let existing_perms = if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing to overwrite symlink {}", path.display());
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config");
+        let bak = path.with_file_name(format!("{file_name}.bak"));
+        std::fs::copy(path, &bak).with_context(|| format!("creating backup {}", bak.display()))?;
+        Some(meta.permissions())
+    } else {
+        None
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let (tmp, mut file) = (0..32)
+        .find_map(|_| {
+            let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                path.with_file_name(format!(".{file_name}.tmp-{}-{id}", std::process::id()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let mode = existing_perms
+                    .as_ref()
+                    .map(|p| p.mode() & 0o777)
+                    .unwrap_or(0o600);
+                opts.mode(mode);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => Some(Ok((candidate, f))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(err) => Some(Err(err)),
+            }
+        })
+        .ok_or_else(|| anyhow!("could not create unique temp file near {}", path.display()))??;
+    if let Err(err) = file
+        .write_all(contents.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing temp file {}", tmp.display()));
+    }
+    drop(file);
+    if let Some(perms) = existing_perms {
+        let _ = std::fs::set_permissions(&tmp, perms);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replacing {}", path.display()));
+    }
+    Ok(())
+}
+
+fn handle_integrations(command: IntegrationsCommand) -> anyhow::Result<()> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("cannot determine HOME directory"))?;
+    let claude_path = home.join(".claude").join("settings.json");
+    let codex_path = home.join(".codex").join("config.toml");
+
+    match command {
+        IntegrationsCommand::Status => {
+            println!("Coding-agent integrations:");
+            if let Ok(text) = std::fs::read_to_string(&claude_path) {
+                let installed = text.contains("pex hook speak-reply");
+                println!(
+                    "  claude:      {} ({})",
+                    claude_path.display(),
+                    if installed {
+                        "installed"
+                    } else {
+                        "not configured"
+                    }
+                );
+            } else {
+                println!("  claude:      {} (missing)", claude_path.display());
+            }
+            if let Ok(text) = std::fs::read_to_string(&codex_path) {
+                let installed = text.contains("pex") && text.contains("speak-reply");
+                println!(
+                    "  codex:       {} ({})",
+                    codex_path.display(),
+                    if installed {
+                        "installed"
+                    } else {
+                        "not configured"
+                    }
+                );
+            } else {
+                println!("  codex:       {} (missing)", codex_path.display());
+            }
+            println!(
+                "  antigravity: MCP snippet available (`pex integrations install antigravity`)"
+            );
+            println!("  t3code:      MCP snippet available (`pex integrations install t3code`)");
+            if let Ok(cfg) = PexConfig::load_or_default() {
+                println!(
+                    "\nDictation dictionary: {} entries",
+                    cfg.dictation_dictionary.len()
+                );
+                if cfg.agent_profiles.is_empty() {
+                    println!("Agent profiles: none configured");
+                } else {
+                    println!("Agent profiles ({}):", cfg.agent_profiles.len());
+                    for (id, p) in &cfg.agent_profiles {
+                        println!(
+                            "  {id}: voice={} speed={} model={} spoken_mode={}",
+                            p.voice.as_deref().unwrap_or("(default)"),
+                            p.speed
+                                .map(|s| format!("{s}x"))
+                                .unwrap_or_else(|| "(default)".into()),
+                            p.model.as_deref().unwrap_or("(default)"),
+                            p.spoken_mode.map(|m| m.as_str()).unwrap_or("(default)"),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        IntegrationsCommand::Install { target, dry_run } => {
+            let targets: Vec<&str> = match target.to_ascii_lowercase().as_str() {
+                "claude" => vec!["claude"],
+                "codex" => vec!["codex"],
+                "antigravity" => vec!["antigravity"],
+                "t3code" | "t3" => vec!["t3code"],
+                "all" => vec!["claude", "codex", "antigravity", "t3code"],
+                other => bail!(
+                    "unknown integration target '{other}' (expected claude, codex, antigravity, t3code, or all)"
+                ),
+            };
+            for t in targets {
+                match t {
+                    "claude" => {
+                        let existing = std::fs::read_to_string(&claude_path).unwrap_or_default();
+                        let (updated, changed) = merge_claude_settings_json(
+                            &existing,
+                            "pex hook speak-reply --agent claude --stdin",
+                        )?;
+                        if !changed {
+                            println!("claude: already configured in {}", claude_path.display());
+                        } else if dry_run {
+                            println!(
+                                "[dry-run] would update {}:\n{updated}",
+                                claude_path.display()
+                            );
+                        } else {
+                            backup_and_write_atomic(&claude_path, &updated)?;
+                            println!("claude: installed Stop hook in {}", claude_path.display());
+                        }
+                    }
+                    "codex" => {
+                        let existing = std::fs::read_to_string(&codex_path).unwrap_or_default();
+                        let (updated, changed, note) = merge_codex_config_toml(
+                            &existing,
+                            &["pex", "hook", "speak-reply", "--agent", "codex"],
+                        );
+                        if let Some(msg) = note {
+                            println!("codex: {msg}");
+                        } else if !changed {
+                            println!("codex: already configured in {}", codex_path.display());
+                        } else if dry_run {
+                            println!(
+                                "[dry-run] would update {}:\n{updated}",
+                                codex_path.display()
+                            );
+                        } else {
+                            backup_and_write_atomic(&codex_path, &updated)?;
+                            println!("codex: installed notify hook in {}", codex_path.display());
+                        }
+                    }
+                    "antigravity" => {
+                        println!(
+                            "antigravity: add this MCP server (no unknown schema files modified):"
+                        );
+                        println!(
+                            r#"  {{ "mcpServers": {{ "pex": {{ "command": "pex", "args": ["mcp"] }} }} }}"#
+                        );
+                        println!(
+                            "  Optional hook: pex hook speak-reply --agent antigravity --stdin"
+                        );
+                    }
+                    "t3code" => {
+                        println!("t3code: add this MCP server (no unknown schema files modified):");
+                        println!(
+                            r#"  {{ "mcpServers": {{ "pex": {{ "command": "pex", "args": ["mcp"] }} }} }}"#
+                        );
+                        println!("  Optional hook: pex hook speak-reply --agent t3code --stdin");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn decode_chunked_body(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            bail!("malformed chunked HTTP response");
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .context("invalid chunk size line")?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_line, 16)
+            .with_context(|| format!("invalid hex chunk size '{size_line}'"))?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| anyhow!("chunk size overflow"))?;
+        if end > raw.len() {
+            bail!("truncated chunked HTTP body");
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end.saturating_add(2);
+    }
+    Ok(out)
+}
+
+async fn transcribe_via_http(
+    target: &str,
+    content_type: &str,
+    body: &[u8],
+) -> anyhow::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let host_port = target
+        .strip_prefix("http://")
+        .unwrap_or(target)
+        .trim_end_matches('/');
+    if host_port.contains(['\r', '\n']) {
+        bail!("invalid HTTP target (contains CR/LF)");
+    }
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(host_port),
+    )
+    .await
+    .with_context(|| format!("connecting to {host_port} timed out"))?
+    .with_context(|| format!("connecting to HTTP transcription server at {host_port}"))?;
+    let header = format!(
+        "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .await
+        .context("sending HTTP request headers")?;
+    stream
+        .write_all(body)
+        .await
+        .context("sending HTTP audio body")?;
+    stream.flush().await.context("flushing HTTP request")?;
+
+    let mut resp = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(125),
+        (&mut stream)
+            .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut resp),
+    )
+    .await
+    .context("timed out waiting for HTTP transcription response")?
+    .context("reading HTTP transcription response")?;
+    if resp.len() > MAX_HTTP_RESPONSE_BYTES {
+        bail!("HTTP transcription response exceeded 1 MiB limit");
+    }
+    let Some(split) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        bail!("malformed HTTP response (missing header terminator)");
+    };
+    let head = std::str::from_utf8(&resp[..split]).context("invalid UTF-8 HTTP headers")?;
+    let mut lines = head.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| anyhow!("empty HTTP response status line"))?;
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow!("malformed HTTP status line: {status_line}"))?;
+    let is_chunked = lines.any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let raw_body = &resp[split + 4..];
+    let decoded_body = if is_chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    let body_text = String::from_utf8_lossy(&decoded_body);
+    if !(200..300).contains(&status_code) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body_text)
+            && let Some(msg) = json["error"]["message"].as_str()
+        {
+            bail!("HTTP {status_code}: {msg}");
+        }
+        bail!("HTTP {status_code}: {}", body_text.trim());
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&body_text).context("parsing transcription JSON response")?;
+    Ok(json["text"].as_str().unwrap_or_default().to_string())
 }
 
 /// Best-effort session tray icon; headless/no-D-Bus sessions simply skip it.
@@ -2940,10 +4126,270 @@ mod tests {
         assert!(!cfg.show_transcript_captions);
         assert!(cfg.streaming_partials);
 
-        let bench = run_latency_bench(&cfg);
+        let bench = run_latency_bench(&cfg, Some(1.25));
         assert_eq!(bench["echo_suppressed"], true);
         assert_eq!(bench["barge_in_triggered"], true);
         assert_eq!(bench["resampled_samples"], 16_000);
         assert!(bench["vad_frame_avg_us"].as_f64().unwrap() >= 0.0);
+        assert!(bench["format_agent_reply_us"].as_f64().unwrap() >= 0.0);
+        assert_eq!(bench["detect_active_app_ms"], 1.25);
+    }
+
+    #[test]
+    fn phase2_config_keys_validate_and_round_trip() {
+        let mut cfg = PexConfig::default();
+        apply_config_key(&mut cfg, "dictation_inject_mode", "clipboard_only").unwrap();
+        assert_eq!(
+            get_config_key(&cfg, "dictation_inject_mode").unwrap(),
+            "clipboard_only"
+        );
+        apply_config_key(&mut cfg, "dictation_auto_submit", "true").unwrap();
+        apply_config_key(&mut cfg, "dictation_trailing_space", "false").unwrap();
+        apply_config_key(&mut cfg, "dictation_restore_clipboard", "false").unwrap();
+        apply_config_key(&mut cfg, "earcons_enabled", "false").unwrap();
+        apply_config_key(&mut cfg, "spoken_mode", "concise").unwrap();
+        apply_config_key(&mut cfg, "agent_reply_max_sentences", "5").unwrap();
+        assert_eq!(get_config_key(&cfg, "spoken_mode").unwrap(), "concise");
+        assert_eq!(
+            get_config_key(&cfg, "agent_reply_max_sentences").unwrap(),
+            "5"
+        );
+        assert!(apply_config_key(&mut cfg, "dictation_inject_mode", "invalid").is_err());
+        assert!(apply_config_key(&mut cfg, "spoken_mode", "invalid").is_err());
+    }
+
+    #[test]
+    fn parse_hook_payload_covers_agents_plain_empty_and_jsonl() {
+        assert_eq!(parse_hook_payload("   "), None);
+        assert_eq!(
+            parse_hook_payload("plain text reply").as_deref(),
+            Some("plain text reply")
+        );
+        assert_eq!(
+            parse_hook_payload(r#"{"last_assistant_message":"Claude done."}"#).as_deref(),
+            Some("Claude done.")
+        );
+        assert_eq!(
+            parse_hook_payload(r#"{"last-assistant-message":"Codex done."}"#).as_deref(),
+            Some("Codex done.")
+        );
+        assert_eq!(
+            parse_hook_payload(r#"{"reply":"Antigravity done."}"#).as_deref(),
+            Some("Antigravity done.")
+        );
+        assert_eq!(
+            parse_hook_payload(r#"{"output":"T3 done."}"#).as_deref(),
+            Some("T3 done.")
+        );
+        assert_eq!(parse_hook_payload(r#"{"unrelated":123}"#), None);
+
+        let jsonl =
+            std::env::temp_dir().join(format!("pex-hook-jsonl-{}.jsonl", std::process::id()));
+        std::fs::write(
+            &jsonl,
+            concat!(
+                r#"{"role":"user","content":"hi"}"#,
+                "\n",
+                r#"{"role":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"First reply."}]}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Final reply."}]}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let payload = serde_json::json!({ "transcript_path": jsonl }).to_string();
+        let extracted = parse_hook_payload(&payload);
+        let _ = std::fs::remove_file(&jsonl);
+        assert_eq!(extracted.as_deref(), Some("Final reply."));
+    }
+
+    #[test]
+    fn integration_merges_are_idempotent_and_non_destructive() {
+        let cmd = "pex hook speak-reply --agent claude --stdin";
+        let (first, changed1) = merge_claude_settings_json(r#"{"theme":"dark"}"#, cmd).unwrap();
+        assert!(changed1);
+        let parsed: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        let (second, changed2) = merge_claude_settings_json(&first, cmd).unwrap();
+        assert!(!changed2);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&second).unwrap(),
+            parsed
+        );
+
+        let (toml1, c1, note1) = merge_codex_config_toml(
+            "model = \"o3\"\n\n[features]\nfoo = true\n",
+            &["pex", "hook", "speak-reply", "--agent", "codex"],
+        );
+        assert!(c1);
+        assert!(note1.is_none());
+        let notify_pos = toml1.find("notify =").unwrap();
+        let table_pos = toml1.find("[features]").unwrap();
+        assert!(notify_pos < table_pos, "{toml1}");
+        let (_toml2, c2, note2) =
+            merge_codex_config_toml(&toml1, &["pex", "hook", "speak-reply", "--agent", "codex"]);
+        assert!(!c2);
+        assert!(note2.is_none());
+
+        let (untouched, c3, note3) = merge_codex_config_toml(
+            "notify = [\"other-tool\"]\n",
+            &["pex", "hook", "speak-reply", "--agent", "codex"],
+        );
+        assert!(!c3);
+        assert!(note3.is_some());
+        assert_eq!(untouched, "notify = [\"other-tool\"]\n");
+    }
+
+    #[tokio::test]
+    async fn transcribe_via_http_handles_json_chunked_and_error_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let responses = [
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 21\r\n\r\n{\"text\":\"hello http\"}",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n13\r\n{\"text\":\"chunked!\"}\r\n0\r\n\r\n",
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"error\":{\"message\":\"empty audio body\"}}",
+            ];
+            for resp in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let r1 = transcribe_via_http(&addr.to_string(), "audio/wav", b"RIFF")
+            .await
+            .unwrap();
+        assert_eq!(r1, "hello http");
+        let r2 = transcribe_via_http(&format!("http://{addr}"), "audio/wav", b"RIFF")
+            .await
+            .unwrap();
+        assert_eq!(r2, "chunked!");
+        let err = transcribe_via_http(&addr.to_string(), "audio/wav", b"")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("400") && err.contains("empty audio body"),
+            "{err}"
+        );
+        srv.await.unwrap();
+    }
+
+    #[test]
+    fn codex_merge_rejects_invalid_existing_toml() {
+        let (_out, changed, note) = merge_codex_config_toml(
+            "model = [unterminated\n",
+            &["pex", "hook", "speak-reply", "--agent", "codex"],
+        );
+        assert!(!changed);
+        assert!(
+            note.as_deref()
+                .unwrap_or_default()
+                .contains("TOML validation"),
+            "{note:?}"
+        );
+    }
+
+    #[test]
+    fn wave2_config_keys_dict_and_hook_profile_prefix() {
+        let mut cfg = PexConfig::default();
+        apply_config_key(&mut cfg, "dictation_voice_commands", "false").unwrap();
+        apply_config_key(&mut cfg, "dictation_strip_fillers", "false").unwrap();
+        apply_config_key(&mut cfg, "agent_announce_prefix", "true").unwrap();
+        apply_config_key(&mut cfg, "inject_offer_settle_ms", "80").unwrap();
+        apply_config_key(&mut cfg, "inject_restore_settle_ms", "250").unwrap();
+        apply_config_key(&mut cfg, "inject_submit_settle_ms", "90").unwrap();
+        assert_eq!(
+            get_config_key(&cfg, "dictation_voice_commands").unwrap(),
+            "false"
+        );
+        assert_eq!(
+            get_config_key(&cfg, "dictation_strip_fillers").unwrap(),
+            "false"
+        );
+        assert_eq!(
+            get_config_key(&cfg, "agent_announce_prefix").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            get_config_key(&cfg, "inject_offer_settle_ms").unwrap(),
+            "80"
+        );
+        assert_eq!(
+            get_config_key(&cfg, "inject_restore_settle_ms").unwrap(),
+            "250"
+        );
+        assert_eq!(
+            get_config_key(&cfg, "inject_submit_settle_ms").unwrap(),
+            "90"
+        );
+        assert!(apply_config_key(&mut cfg.clone(), "inject_offer_settle_ms", "9999").is_err());
+
+        // Dict add/remove (case-insensitive) + empty rejection.
+        assert!(
+            apply_dict_command(
+                &mut cfg,
+                &DictCommand::Add {
+                    phrase: "   ".into(),
+                    replacement: "x".into(),
+                }
+            )
+            .is_err()
+        );
+        apply_dict_command(
+            &mut cfg,
+            &DictCommand::Add {
+                phrase: "Cube Control".into(),
+                replacement: "kubectl".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.dictation_dictionary
+                .get("Cube Control")
+                .map(String::as_str),
+            Some("kubectl")
+        );
+        apply_dict_command(
+            &mut cfg,
+            &DictCommand::Remove {
+                phrase: "cube control".into(),
+            },
+        )
+        .unwrap();
+        assert!(cfg.dictation_dictionary.is_empty());
+
+        // Hook profile + announce prefix resolution.
+        cfg.agent_profiles.insert(
+            "claude".into(),
+            AgentProfile {
+                voice: Some("bm_george".into()),
+                speed: Some(1.2),
+                model: Some("kokoro-82m-int8".into()),
+                spoken_mode: Some(SpokenMode::Summary),
+                announce_prefix: Some(true),
+            },
+        );
+        let params = prepare_hook_speak_params(
+            "Fixed the bug.\n```rust\nfn main() {}\n```",
+            &cfg,
+            Some("claude-code"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            params.text.starts_with("Claude finished:"),
+            "{}",
+            params.text
+        );
+        assert!(!params.text.contains("fn main"), "{}", params.text);
+        assert_eq!(params.model_id.as_deref(), Some("kokoro-82m-int8"));
+        assert_eq!(params.voice.as_deref(), Some("bm_george"));
+        assert_eq!(params.speed, Some(1.2));
     }
 }

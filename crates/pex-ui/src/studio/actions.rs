@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use pex_core::catalog::EngineKind;
-use pex_core::config::{CodeBlockMode, PexConfig};
+use pex_core::config::{CodeBlockMode, DictationInjectMode, PexConfig, SpokenMode};
 use pex_core::ipc::DaemonRequest;
 use pex_core::voices::{VoiceStore, build_cloned_profile};
 use pex_text::bookmarks::{Bookmark, BookmarkStore};
@@ -599,6 +599,86 @@ pub fn set_idle_offload(state: &mut StudioState, seconds: u64) {
     persist_config(state, "idle offload");
 }
 
+pub fn cycle_dictation_inject_mode(state: &mut StudioState, _: &mut rune::Tx) {
+    let next = match state.config.dictation_inject_mode {
+        DictationInjectMode::Auto => DictationInjectMode::Wtype,
+        DictationInjectMode::Wtype => DictationInjectMode::Clipboard,
+        DictationInjectMode::Clipboard => DictationInjectMode::Ydotool,
+        DictationInjectMode::Ydotool => DictationInjectMode::Xdotool,
+        DictationInjectMode::Xdotool => DictationInjectMode::ClipboardOnly,
+        DictationInjectMode::ClipboardOnly => DictationInjectMode::Auto,
+    };
+    state.config.dictation_inject_mode = next;
+    state.message = format!("Dictation inject mode set to {next}");
+    persist_config(state, "dictation inject mode");
+}
+
+pub fn toggle_dictation_auto_submit(state: &mut StudioState, _: &mut rune::Tx) {
+    state.config.dictation_auto_submit = !state.config.dictation_auto_submit;
+    let label = if state.config.dictation_auto_submit {
+        "ON"
+    } else {
+        "OFF"
+    };
+    state.message = format!("Dictation auto-submit {label}");
+    persist_config(state, "dictation auto-submit");
+}
+
+pub fn toggle_earcons_enabled(state: &mut StudioState, _: &mut rune::Tx) {
+    state.config.earcons_enabled = !state.config.earcons_enabled;
+    let label = if state.config.earcons_enabled {
+        "ON"
+    } else {
+        "OFF"
+    };
+    state.message = format!("Earcons {label}");
+    persist_config(state, "earcons");
+}
+
+pub fn cycle_spoken_mode(state: &mut StudioState, _: &mut rune::Tx) {
+    let next = match state.config.spoken_mode {
+        SpokenMode::Full => SpokenMode::Concise,
+        SpokenMode::Concise => SpokenMode::Summary,
+        SpokenMode::Summary => SpokenMode::Full,
+    };
+    state.config.spoken_mode = next;
+    state.message = format!("Agent reply mode set to {next}");
+    persist_config(state, "spoken mode");
+}
+
+pub fn toggle_dictation_voice_commands(state: &mut StudioState, _: &mut rune::Tx) {
+    state.config.dictation_voice_commands = !state.config.dictation_voice_commands;
+    let label = if state.config.dictation_voice_commands {
+        "ON"
+    } else {
+        "OFF"
+    };
+    state.message = format!("Dictation voice commands {label}");
+    persist_config(state, "dictation voice commands");
+}
+
+pub fn toggle_dictation_strip_fillers(state: &mut StudioState, _: &mut rune::Tx) {
+    state.config.dictation_strip_fillers = !state.config.dictation_strip_fillers;
+    let label = if state.config.dictation_strip_fillers {
+        "ON"
+    } else {
+        "OFF"
+    };
+    state.message = format!("Dictation filler stripping {label}");
+    persist_config(state, "dictation filler stripping");
+}
+
+pub fn toggle_agent_announce_prefix(state: &mut StudioState, _: &mut rune::Tx) {
+    state.config.agent_announce_prefix = !state.config.agent_announce_prefix;
+    let label = if state.config.agent_announce_prefix {
+        "ON"
+    } else {
+        "OFF"
+    };
+    state.message = format!("Agent announce prefix {label}");
+    persist_config(state, "agent announce prefix");
+}
+
 // fn-pointer adapters, since the value to set cannot be captured.
 pub fn speed_08(s: &mut StudioState, _: &mut rune::Tx) {
     set_speed(s, 0.8);
@@ -750,6 +830,11 @@ pub fn add_app_rule(state: &mut StudioState, _: &mut rune::Tx) {
         speed: None,
         code_block_mode: None,
         strip_markdown: None,
+        inject_mode: None,
+        paste_shortcut: None,
+        auto_submit: None,
+        trailing_space: None,
+        spoken_mode: None,
     });
     state.rule_app_id.text.clear();
     state.rule_model.text.clear();

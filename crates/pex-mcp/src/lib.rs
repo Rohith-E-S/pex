@@ -8,13 +8,14 @@ use std::{
 use anyhow::{Context, anyhow};
 use pex_core::{
     catalog::{curated_catalog, find_model},
-    config::PexConfig,
+    config::{AgentProfile, DictationInjectMode, PexConfig, SpokenMode, default_agent_label},
     hardware::HardwareProfile,
     ipc::{DaemonRequest, DaemonResponse, read_json_frame, write_json_frame},
     voices::VoiceStore,
 };
-use pex_daemon::PexDaemon;
+use pex_daemon::{PexDaemon, format_agent_reply_with_prefix};
 use serde_json::{Value, json};
+use std::str::FromStr;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -58,6 +59,7 @@ const TOOL_NAMES: &[&str] = &[
     "list_voices",
     "list_models",
     "listen",
+    "dictate",
     "converse",
     "synthesize_file",
 ];
@@ -330,7 +332,17 @@ impl McpServer {
         match name {
             "speak" | "speak_summary" => {
                 let allowed: &[&str] = if name == "speak" {
-                    &["text", "mode", "model_id", "voice", "speed", "wait_seconds"]
+                    &[
+                        "text",
+                        "mode",
+                        "model_id",
+                        "voice",
+                        "speed",
+                        "wait_seconds",
+                        "spoken_mode",
+                        "agent",
+                        "announce_prefix",
+                    ]
                 } else {
                     &[
                         "summary",
@@ -342,7 +354,86 @@ impl McpServer {
                     ]
                 };
                 reject_unknown_args(args, name, allowed)?;
-                let text = required_string(args, if name == "speak" { "text" } else { "summary" })?;
+                let raw_text =
+                    required_string(args, if name == "speak" { "text" } else { "summary" })?;
+                let agent_opt = if name == "speak" {
+                    optional_string(args, "agent")?
+                } else {
+                    None
+                };
+                let cfg_opt = if name == "speak" || name == "speak_summary" {
+                    if name == "speak_summary" {
+                        Some(
+                            PexConfig::load_or_default()
+                                .context("loading Pex config for speak_summary")?,
+                        )
+                    } else if agent_opt.is_some()
+                        || args.get("spoken_mode").is_some()
+                        || args.get("announce_prefix").is_some()
+                    {
+                        PexConfig::load_or_default().ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let profile = if name == "speak" {
+                    cfg_opt
+                        .as_ref()
+                        .and_then(|cfg| resolve_agent_profile(cfg, agent_opt))
+                } else {
+                    None
+                };
+                let explicit_spoken = if name == "speak" {
+                    optional_spoken_mode(args)?
+                } else {
+                    None
+                };
+                let explicit_prefix = if name == "speak" {
+                    optional_bool(args, "announce_prefix")?
+                } else {
+                    None
+                };
+                let spoken_mode = explicit_spoken.or_else(|| profile.and_then(|p| p.spoken_mode));
+                let announce = explicit_prefix
+                    .or_else(|| profile.and_then(|p| p.announce_prefix))
+                    .or_else(|| {
+                        if agent_opt.is_some() {
+                            cfg_opt.as_ref().map(|c| c.agent_announce_prefix)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(false);
+                let text = match spoken_mode {
+                    Some(sm) => {
+                        let max_sentences = cfg_opt
+                            .as_ref()
+                            .map(|c| c.agent_reply_max_sentences)
+                            .unwrap_or(3);
+                        let prefix = announce.then(|| {
+                            format!(
+                                "{} finished",
+                                default_agent_label(agent_opt.unwrap_or("agent"))
+                            )
+                        });
+                        format_agent_reply_with_prefix(
+                            raw_text,
+                            sm,
+                            max_sentences,
+                            prefix.as_deref(),
+                        )
+                    }
+                    None if announce => {
+                        let prefix = format!(
+                            "{} finished",
+                            default_agent_label(agent_opt.unwrap_or("agent"))
+                        );
+                        prepend_prefix_if_missing(raw_text, &prefix)
+                    }
+                    None => raw_text.to_owned(),
+                };
                 let mode = if name == "speak_summary" {
                     "coalesce"
                 } else {
@@ -351,9 +442,13 @@ impl McpServer {
                 if !matches!(mode, "enqueue" | "interrupt" | "coalesce") {
                     anyhow::bail!("mode must be enqueue, interrupt, or coalesce");
                 }
-                let model_id = optional_string(args, "model_id")?;
-                let voice = optional_string(args, "voice")?;
-                let speed = optional_speed(args)?;
+                let model_id = optional_string(args, "model_id")?
+                    .map(str::to_owned)
+                    .or_else(|| profile.and_then(|p| p.model.clone()));
+                let voice = optional_string(args, "voice")?
+                    .map(str::to_owned)
+                    .or_else(|| profile.and_then(|p| p.voice.clone()));
+                let speed = optional_speed(args)?.or_else(|| profile.and_then(|p| p.speed));
                 let wait_seconds = optional_wait_seconds(args)?;
                 if !matches!(mode, "enqueue" | "coalesce") && wait_seconds.is_some() {
                     anyhow::bail!(
@@ -364,7 +459,8 @@ impl McpServer {
                 // lazily there and surface corruption instead of silently
                 // substituting every default.
                 let summary_model = if name == "speak_summary" {
-                    let cfg = PexConfig::load_or_default()
+                    let cfg = cfg_opt
+                        .as_ref()
                         .context("loading Pex config for speak_summary")?;
                     Some(summary_model_id(&cfg.default_model))
                 } else {
@@ -373,12 +469,12 @@ impl McpServer {
                 let source = if name == "speak_summary" {
                     optional_string(args, "source")?.map(str::to_owned)
                 } else {
-                    None
+                    agent_opt.map(str::to_owned)
                 };
                 let request = DaemonRequest::Speak {
-                    text: text.to_owned(),
-                    model_id: model_id.map(str::to_owned).or(summary_model),
-                    voice: voice.map(str::to_owned),
+                    text,
+                    model_id: model_id.or(summary_model),
+                    voice,
                     speed,
                     app_id: source,
                     coalesce: mode == "coalesce",
@@ -519,12 +615,97 @@ impl McpServer {
                     .await?,
                 )
             }
+            "dictate" => {
+                reject_unknown_args(args, name, &["max_seconds", "submit", "inject_mode"])?;
+                let timeout_ms = optional_max_seconds_ms(args, 20_000)?;
+                let submit = optional_bool(args, "submit")?;
+                let inject_mode = optional_inject_mode(args)?;
+                let call_limit = Duration::from_millis(timeout_ms) + DAEMON_CALL_TIMEOUT;
+                daemon_response_json(
+                    self.daemon_call_with_timeout(
+                        DaemonRequest::Dictate {
+                            timeout_ms: Some(timeout_ms),
+                            language: None,
+                            submit,
+                            inject_mode,
+                            trailing_space: None,
+                            app_id: None,
+                        },
+                        call_limit,
+                    )
+                    .await?,
+                )
+            }
             "converse" => {
-                reject_unknown_args(args, name, &["text", "model_id", "voice", "speed"])?;
-                let text = required_string(args, "text")?;
-                let model_id = optional_string(args, "model_id")?.map(str::to_owned);
-                let voice = optional_string(args, "voice")?.map(str::to_owned);
-                let speed = optional_speed(args)?;
+                reject_unknown_args(
+                    args,
+                    name,
+                    &[
+                        "text",
+                        "model_id",
+                        "voice",
+                        "speed",
+                        "spoken_mode",
+                        "agent",
+                        "announce_prefix",
+                    ],
+                )?;
+                let raw_text = required_string(args, "text")?;
+                let agent_opt = optional_string(args, "agent")?;
+                let cfg_opt = PexConfig::load_or_default().ok();
+                let profile = cfg_opt
+                    .as_ref()
+                    .and_then(|cfg| resolve_agent_profile(cfg, agent_opt));
+                let spoken_mode =
+                    optional_spoken_mode(args)?.or_else(|| profile.and_then(|p| p.spoken_mode));
+                let announce = optional_bool(args, "announce_prefix")?
+                    .or_else(|| profile.and_then(|p| p.announce_prefix))
+                    .or_else(|| {
+                        if agent_opt.is_some() {
+                            cfg_opt.as_ref().map(|c| c.agent_announce_prefix)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(false);
+                let text = match spoken_mode {
+                    Some(sm) => {
+                        let max_sentences = cfg_opt
+                            .as_ref()
+                            .map(|c| c.agent_reply_max_sentences)
+                            .unwrap_or(3);
+                        let prefix = announce.then(|| {
+                            format!(
+                                "{} finished",
+                                default_agent_label(agent_opt.unwrap_or("agent"))
+                            )
+                        });
+                        format_agent_reply_with_prefix(
+                            raw_text,
+                            sm,
+                            max_sentences,
+                            prefix.as_deref(),
+                        )
+                    }
+                    None if announce => {
+                        let prefix = format!(
+                            "{} finished",
+                            default_agent_label(agent_opt.unwrap_or("agent"))
+                        );
+                        prepend_prefix_if_missing(raw_text, &prefix)
+                    }
+                    None => raw_text.to_owned(),
+                };
+                let model_id = optional_string(args, "model_id")?
+                    .map(str::to_owned)
+                    .or_else(|| profile.and_then(|p| p.model.clone()));
+                let voice = optional_string(args, "voice")?
+                    .map(str::to_owned)
+                    .or_else(|| profile.and_then(|p| p.voice.clone()));
+                let speed = optional_speed(args)?.or_else(|| profile.and_then(|p| p.speed));
+                let agent = agent_opt
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "pex-mcp".into());
                 let _ = self
                     .daemon_call(DaemonRequest::SetVoiceState {
                         state: pex_core::ipc::VoiceSessionState::Speaking,
@@ -533,11 +714,11 @@ impl McpServer {
                     .await;
                 let spoken = match self
                     .daemon_call(DaemonRequest::Speak {
-                        text: text.to_owned(),
+                        text,
                         model_id,
                         voice,
                         speed,
-                        app_id: Some("pex-mcp".into()),
+                        app_id: Some(agent),
                         coalesce: false,
                         start_chunk: None,
                     })
@@ -937,6 +1118,86 @@ fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+fn prepend_prefix_if_missing(text: &str, prefix: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return trimmed.to_owned();
+    }
+    let lower_text = trimmed.to_lowercase();
+    let lower_prefix = prefix.to_lowercase();
+    if let Some(rest) = lower_text.strip_prefix(&lower_prefix)
+        && rest
+            .chars()
+            .next()
+            .is_none_or(|c| matches!(c, ':' | '-' | '—' | ',' | '.' | ' ') || c.is_whitespace())
+    {
+        return trimmed.to_owned();
+    }
+    format!("{prefix}: {trimmed}")
+}
+
+fn resolve_agent_profile<'a>(
+    config: &'a PexConfig,
+    agent_id: Option<&str>,
+) -> Option<&'a AgentProfile> {
+    let raw = agent_id?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let label = default_agent_label(raw).to_ascii_lowercase();
+    config
+        .agent_profiles
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(raw))
+        .or_else(|| {
+            config.agent_profiles.iter().find(|(key, _)| {
+                let key_label = default_agent_label(key).to_ascii_lowercase();
+                key.to_ascii_lowercase() == lower || key_label == label
+            })
+        })
+        .map(|(_, profile)| profile)
+}
+
+fn optional_spoken_mode(args: &Value) -> anyhow::Result<Option<SpokenMode>> {
+    match optional_string(args, "spoken_mode")? {
+        None => Ok(None),
+        Some(value) => SpokenMode::from_str(value)
+            .map(Some)
+            .map_err(|_| anyhow!("spoken_mode must be full, concise, or summary")),
+    }
+}
+
+fn optional_inject_mode(args: &Value) -> anyhow::Result<Option<DictationInjectMode>> {
+    match optional_string(args, "inject_mode")? {
+        None => Ok(None),
+        Some(value) => DictationInjectMode::from_str(value).map(Some).map_err(|_| {
+            anyhow!(
+                "inject_mode must be auto, wtype, clipboard, ydotool, xdotool, or clipboard_only"
+            )
+        }),
+    }
+}
+
+fn optional_max_seconds_ms(args: &Value, default_ms: u64) -> anyhow::Result<u64> {
+    match args.get("max_seconds") {
+        None | Some(Value::Null) => Ok(default_ms),
+        Some(v) => {
+            let secs = v
+                .as_f64()
+                .ok_or_else(|| anyhow!("max_seconds must be a number"))?;
+            if !secs.is_finite() || !(1.0..=120.0).contains(&secs) {
+                anyhow::bail!("max_seconds must be between 1 and 120");
+            }
+            Ok((secs * 1000.0).round() as u64)
+        }
+    }
+}
+
 fn daemon_response_json(response: DaemonResponse) -> anyhow::Result<Value> {
     match response {
         DaemonResponse::Status(status) => Ok(serde_json::to_value(status)?),
@@ -946,6 +1207,21 @@ fn daemon_response_json(response: DaemonResponse) -> anyhow::Result<Value> {
             language,
             duration_ms,
         } => Ok(json!({"text": text, "language": language, "duration_ms": duration_ms})),
+        DaemonResponse::DictationResult {
+            text,
+            target_app,
+            method,
+            submitted,
+            fallback_clipboard_only,
+            duration_ms,
+        } => Ok(json!({
+            "text": text,
+            "target_app": target_app,
+            "method": method,
+            "submitted": submitted,
+            "fallback_clipboard_only": fallback_clipboard_only,
+            "duration_ms": duration_ms,
+        })),
         DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
     }
 }
@@ -983,6 +1259,20 @@ fn tools_list() -> Value {
         "default": "interrupt",
         "description": "interrupt stops current speech and speaks now; enqueue and coalesce wait for current speech to finish (up to wait_seconds) and then speak"
     });
+    let spoken_mode_schema = json!({
+        "type": "string",
+        "enum": ["full", "concise", "summary"],
+        "description": "Optional agent-reply speech cleaner mode"
+    });
+    let agent_schema = json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "Optional caller/agent name (e.g. claude, codex, antigravity, t3code)"
+    });
+    let announce_prefix_schema = json!({
+        "type": "boolean",
+        "description": "Optional flag to prepend '<Agent> finished: ' (defaults from agent profile or config)"
+    });
     let speak_schema = json!({
         "type": "object",
         "properties": {
@@ -991,7 +1281,10 @@ fn tools_list() -> Value {
             "model_id": model_id,
             "voice": voice,
             "speed": speed,
-            "wait_seconds": wait_seconds
+            "wait_seconds": wait_seconds,
+            "spoken_mode": spoken_mode_schema,
+            "agent": agent_schema,
+            "announce_prefix": announce_prefix_schema
         },
         "required": ["text"],
         "additionalProperties": false
@@ -1139,6 +1432,27 @@ fn tools_list() -> Value {
             false,
         ),
         tool(
+            "dictate",
+            "Dictate into focused window",
+            "Capture a voice turn via local STT/VAD and insert the transcript into the currently focused window.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "max_seconds": {"type": "number", "minimum": 1, "maximum": 120},
+                    "submit": {"type": "boolean", "description": "Press Enter after inserting text"},
+                    "inject_mode": {
+                        "type": "string",
+                        "enum": ["auto", "wtype", "clipboard", "ydotool", "xdotool", "clipboard_only"],
+                        "description": "Override text injection strategy"
+                    }
+                },
+                "additionalProperties": false
+            }),
+            false,
+            false,
+            false,
+        ),
+        tool(
             "converse",
             "Speak and listen",
             "Speak an agent reply aloud and transition the daemon's voice session state to listening for the next user turn.",
@@ -1148,7 +1462,10 @@ fn tools_list() -> Value {
                     "text": text,
                     "model_id": model_id,
                     "voice": voice,
-                    "speed": speed
+                    "speed": speed,
+                    "spoken_mode": spoken_mode_schema,
+                    "agent": agent_schema,
+                    "announce_prefix": announce_prefix_schema
                 },
                 "required": ["text"],
                 "additionalProperties": false
@@ -1747,6 +2064,178 @@ mod tests {
         assert!(
             result["error"].as_str().unwrap().contains("already exists"),
             "{result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dictate_validates_args_and_forwards_dictation_result() {
+        let server = McpServer::new(PathBuf::from("/tmp/not-used"), false);
+        let bad_mode = call(&server, "dictate", json!({"inject_mode": "telepathy"})).await;
+        assert!(bad_mode["error"].as_str().unwrap().contains("inject_mode"));
+        let bad_sec = call(&server, "dictate", json!({"max_seconds": 0})).await;
+        assert!(bad_sec["error"].as_str().unwrap().contains("max_seconds"));
+        let bad_submit = call(&server, "dictate", json!({"submit": "yes"})).await;
+        assert!(bad_submit["error"].as_str().unwrap().contains("submit"));
+
+        let (path, task) = mock_daemon(vec![DaemonResponse::DictationResult {
+            text: "ship it".into(),
+            target_app: Some("kitty".into()),
+            method: "wtype".into(),
+            submitted: true,
+            fallback_clipboard_only: false,
+            duration_ms: 420,
+        }])
+        .await;
+        let server = McpServer::new(path.clone(), false);
+        let res = call(
+            &server,
+            "dictate",
+            json!({"max_seconds": 5, "submit": true, "inject_mode": "wtype"}),
+        )
+        .await;
+        task.await.unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(res["text"], "ship it");
+        assert_eq!(res["target_app"], "kitty");
+        assert_eq!(res["method"], "wtype");
+        assert_eq!(res["submitted"], true);
+    }
+
+    #[tokio::test]
+    async fn speak_cleans_spoken_mode_and_passes_agent() {
+        let server = McpServer::new(PathBuf::from("/tmp/not-used"), false);
+        let bad = call(
+            &server,
+            "speak",
+            json!({"text": "hi", "spoken_mode": "ramble"}),
+        )
+        .await;
+        assert!(bad["error"].as_str().unwrap().contains("spoken_mode"));
+
+        let path = std::env::temp_dir().join(format!(
+            "pex-mcp-spoken-{}-{}.sock",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_srv = std::sync::Arc::clone(&captured);
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req: DaemonRequest = read_json_frame(&mut stream).await.unwrap().unwrap();
+            if let DaemonRequest::Speak { text, app_id, .. } = req {
+                *captured_srv.lock().unwrap() = Some((text, app_id));
+            }
+            write_json_frame(
+                &mut stream,
+                &DaemonResponse::Ok {
+                    message: "speech queued".into(),
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let server = McpServer::new(path.clone(), false);
+        let res = call(
+            &server,
+            "speak",
+            json!({
+                "text": "Done.\n```rust\nfn main() {}\n```\n",
+                "spoken_mode": "summary",
+                "agent": "claude"
+            }),
+        )
+        .await;
+        task.await.unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(res["message"], "speech queued");
+        let (sent_text, sent_agent) = captured.lock().unwrap().clone().unwrap();
+        assert!(!sent_text.contains("fn main"), "{sent_text}");
+        assert_eq!(sent_agent.as_deref(), Some("claude"));
+    }
+
+    #[tokio::test]
+    async fn speak_supports_announce_prefix_and_validates_type() {
+        let server = McpServer::new(PathBuf::from("/tmp/not-used"), false);
+        let bad = call(
+            &server,
+            "speak",
+            json!({"text": "hi", "announce_prefix": "yes"}),
+        )
+        .await;
+        assert!(bad["error"].as_str().unwrap().contains("announce_prefix"));
+
+        let path = std::env::temp_dir().join(format!(
+            "pex-mcp-prefix-{}-{}.sock",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_srv = std::sync::Arc::clone(&captured);
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req: DaemonRequest = read_json_frame(&mut stream).await.unwrap().unwrap();
+            if let DaemonRequest::Speak { text, app_id, .. } = req {
+                *captured_srv.lock().unwrap() = Some((text, app_id));
+            }
+            write_json_frame(
+                &mut stream,
+                &DaemonResponse::Ok {
+                    message: "speech queued".into(),
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let server = McpServer::new(path.clone(), false);
+        let res = call(
+            &server,
+            "speak",
+            json!({
+                "text": "Tests passed.",
+                "spoken_mode": "concise",
+                "agent": "codex",
+                "announce_prefix": true
+            }),
+        )
+        .await;
+        task.await.unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(res["message"], "speech queued");
+        let (sent_text, sent_agent) = captured.lock().unwrap().clone().unwrap();
+        assert!(sent_text.starts_with("Codex finished:"), "{sent_text}");
+        assert_eq!(sent_agent.as_deref(), Some("codex"));
+
+        // Verify resolve_agent_profile matches by id and normalized label.
+        let mut cfg = PexConfig::default();
+        cfg.agent_profiles.insert(
+            "t3code".into(),
+            AgentProfile {
+                voice: Some("bf_emma".into()),
+                speed: Some(1.1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve_agent_profile(&cfg, Some("t3-code")).and_then(|p| p.voice.as_deref()),
+            Some("bf_emma")
+        );
+        assert_eq!(
+            prepend_prefix_if_missing("Codex finished: Tests passed.", "Codex finished"),
+            "Codex finished: Tests passed."
+        );
+        assert_eq!(
+            prepend_prefix_if_missing("codex finished - done", "Codex finished"),
+            "codex finished - done"
+        );
+        assert_eq!(
+            prepend_prefix_if_missing("Tests passed.", "Codex finished"),
+            "Codex finished: Tests passed."
+        );
+        assert_eq!(
+            prepend_prefix_if_missing("Codex finishedx", "Codex finished"),
+            "Codex finished: Codex finishedx"
         );
     }
 }
