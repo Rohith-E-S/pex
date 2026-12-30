@@ -41,14 +41,6 @@ pub struct Document {
     pub chapters: Vec<Chapter>,
 }
 
-fn noise_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?is)<(?:script|style|nav|footer|noscript|iframe|svg|form|title)\b[^>]*>.*?</(?:script|style|nav|footer|noscript|iframe|svg|form|title)\s*>")
-            .expect("static noise regex is valid")
-    })
-}
-
 fn comment_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").expect("static comment regex is valid"))
@@ -77,7 +69,7 @@ fn any_tag_regex() -> &'static Regex {
 fn noise_open_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)<(script|style|nav|footer|noscript|iframe|svg|form)\b[^>]*>")
+        Regex::new(r"(?i)<(script|style|nav|footer|noscript|iframe|svg|form|title)\b[^>]*>")
             .expect("static noise-open regex is valid")
     })
 }
@@ -90,9 +82,8 @@ pub fn extract_html_text(html: &str) -> (Option<String>, String) {
         .map(|s| collapse_whitespace(&s))
         .filter(|s| !s.is_empty());
     let without_comments = comment_regex().replace_all(html, " ");
-    let without_closed_noise = noise_regex().replace_all(&without_comments, " ");
-    let without_noise = drop_unclosed_noise(&without_closed_noise);
-    let blocks = block_regex().replace_all(without_noise, "\n");
+    let without_noise = strip_noise_elements(&without_comments);
+    let blocks = block_regex().replace_all(&without_noise, "\n");
     let no_tags = any_tag_regex().replace_all(&blocks, " ");
     let decoded = decode_entities(&no_tags);
     let text = decoded
@@ -104,28 +95,61 @@ pub fn extract_html_text(html: &str) -> (Option<String>, String) {
     (title, text)
 }
 
-/// Truncate at the first noise element (`<script>`, `<nav>`, ...) that is
-/// never closed: per HTML parsing, everything after it is inside that
-/// element, so keeping it would leak script/markup boilerplate as speech.
-fn drop_unclosed_noise(html: &str) -> &str {
+/// Remove noise elements (`<script>`, `<style>`, `<nav>`, `<footer>`,
+/// `<noscript>`, `<iframe>`, `<svg>`, `<form>`, `<title>`) by matching each
+/// opening tag to its own closing tag name, skipping self-closing `<tag .../>`,
+/// and truncating at any unclosed non-self-closing noise tag.
+fn strip_noise_elements(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
-    for caps in noise_open_regex().captures_iter(html) {
+    let mut out = String::with_capacity(html.len());
+    let mut pos = 0usize;
+
+    while let Some(caps) = noise_open_regex().captures(&html[pos..]) {
         let m = caps.get(0).expect("full match");
+        let open_start = pos + m.start();
+        let open_end = pos + m.end();
+        out.push_str(&html[pos..open_start]);
+
         // Self-closing XHTML/SVG tags (`<svg .../>`, `<script .../>`) have no
-        // closing tag and must not truncate the rest of the document.
+        // closing tag and must not consume subsequent content.
         if m.as_str()
             .strip_suffix('>')
             .is_some_and(|s| s.trim_end().ends_with('/'))
         {
+            out.push(' ');
+            pos = open_end;
             continue;
         }
+
         let tag = caps[1].to_ascii_lowercase();
-        let close = format!("</{tag}");
-        if !lower[m.end()..].contains(&close) {
-            return &html[..m.start()];
+        let close_prefix = format!("</{tag}");
+        let mut search = open_end;
+        let mut closed_end = None;
+        while let Some(rel) = lower[search..].find(&close_prefix) {
+            let after_name = search + rel + close_prefix.len();
+            let rest = &lower[after_name..];
+            if let Some(gt_rel) = rest.find('>') {
+                let between = &rest[..gt_rel];
+                if between.chars().all(char::is_whitespace) {
+                    closed_end = Some(after_name + gt_rel + 1);
+                    break;
+                }
+            }
+            search = after_name;
+        }
+        match closed_end {
+            Some(end) => {
+                out.push(' ');
+                pos = end;
+            }
+            None => {
+                // Unclosed noise element: everything after it belongs inside it.
+                return out;
+            }
         }
     }
-    html
+    out.push_str(&html[pos..]);
+    out
 }
 
 fn collapse_whitespace(s: &str) -> String {
@@ -228,23 +252,34 @@ pub fn ingest_markdown(title: &str, source: &str, markdown: &str) -> Document {
         title.clear();
         lines.clear();
     };
-    let mut fence: Option<char> = None;
+    let mut fence: Option<(char, usize)> = None;
     for line in markdown.lines() {
         let trimmed = line.trim_start();
-        let marker = if trimmed.starts_with("```") {
-            Some('`')
-        } else if trimmed.starts_with("~~~") {
-            Some('~')
-        } else {
-            None
-        };
-        if let Some(marker) = marker {
-            // Fence lines are content; only a fence of the same character
-            // closes an open block, so `#` lines inside code never split.
+        let parsed_fence = trimmed.chars().next().and_then(|marker| {
+            if marker != '`' && marker != '~' {
+                return None;
+            }
+            let len = trimmed.chars().take_while(|&c| c == marker).count();
+            if len < 3 {
+                return None;
+            }
+            let rest = &trimmed[len * marker.len_utf8()..];
+            if marker == '`' && rest.contains('`') {
+                return None;
+            }
+            Some((marker, len, rest))
+        });
+        if let Some((marker, len, rest)) = parsed_fence {
+            // Fence lines are content; only a closing fence of the same
+            // character and at least the opening length closes an open block.
             current.push(line.to_string());
             match fence {
-                None => fence = Some(marker),
-                Some(open) if open == marker => fence = None,
+                None => fence = Some((marker, len)),
+                Some((open_char, open_len))
+                    if marker == open_char && len >= open_len && rest.trim().is_empty() =>
+                {
+                    fence = None;
+                }
                 Some(_) => {}
             }
             continue;
@@ -761,6 +796,22 @@ mod tests {
         let (_, text) =
             extract_html_text(r#"<script>const x = "<nav>menu";</script><p>Real article</p>"#);
         assert_eq!(text, "Real article");
+
+        let (_, text) = extract_html_text(
+            r#"<svg class="icon" /><p>Middle content</p><script>x()</script><p>After</p>"#,
+        );
+        assert_eq!(text, "Middle content\n\nAfter");
+    }
+
+    #[test]
+    fn markdown_inline_backticks_and_nested_fences_preserve_headings() {
+        let doc = ingest_markdown(
+            "book",
+            "x.md",
+            "# One\nUse ```inline``` here.\n# Two\n````md\n```sh\n# comment\n```\n````\n# Three\nend",
+        );
+        let titles: Vec<&str> = doc.chapters.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["One", "Two", "Three"]);
     }
 
     #[test]

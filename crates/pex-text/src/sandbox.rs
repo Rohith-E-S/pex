@@ -227,6 +227,13 @@ fn outcome_from_value(value: serde_json::Value, original: &str) -> pex_core::Res
         value @ serde_json::Value::Object(_) => {
             let result: HookObject = serde_json::from_value(value)
                 .map_err(|e| PexError::Config(format!("invalid hook object: {e}")))?;
+            if let Some(speed) = result.speed
+                && (!speed.is_finite() || speed <= 0.0 || speed > 4.0)
+            {
+                return Err(PexError::Config(format!(
+                    "invalid hook speed: {speed} (must be in (0.0, 4.0])"
+                )));
+            }
             Ok(HookOutcome {
                 text: result.text.unwrap_or_else(|| original.to_owned()),
                 voice: result.voice,
@@ -330,5 +337,16 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn rejects_out_of_range_hook_speed() {
+        for bad in ["-1.0", "0.0", "5.0"] {
+            let script =
+                format!("export default {{ onBeforeSpeak() {{ return {{ speed: {bad} }}; }} }};");
+            let err = run_before_speak_hook(&script, "hello", &test_context())
+                .expect_err("out-of-range speed must be rejected");
+            assert!(err.to_string().contains("invalid hook speed"), "{err}");
+        }
     }
 }

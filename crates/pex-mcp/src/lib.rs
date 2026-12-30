@@ -1,6 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
+    sync::Arc,
     time::Duration,
 };
 
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
+    sync::Semaphore,
     time::{Instant, sleep, timeout},
 };
 
@@ -31,6 +33,8 @@ const DAEMON_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
 /// Cap on how long enqueue/coalesce may wait for current speech to finish.
 const MAX_WAIT_SECS: u64 = 600;
+/// Cap on concurrent offline `synthesize_file` worker processes.
+const MAX_CONCURRENT_FILE_SYNTH: usize = 4;
 /// How long to wait for a freshly auto-started daemon to bind its socket.
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -89,6 +93,9 @@ pub struct McpServer {
     /// Executable to spawn as `daemon` when the socket is not answering.
     /// `None` keeps the server a pure client (useful for tests and embedding).
     autostart_exe: Option<PathBuf>,
+    /// Limits concurrent offline `synthesize_file` calls so clients cannot
+    /// spawn unbounded worker processes while keeping control tools responsive.
+    synth_limit: Arc<Semaphore>,
 }
 
 impl McpServer {
@@ -97,6 +104,7 @@ impl McpServer {
             socket_path,
             test_synth,
             autostart_exe: None,
+            synth_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_SYNTH)),
         }
     }
 
@@ -306,6 +314,7 @@ impl McpServer {
                 socket_path: self.socket_path.clone(),
                 test_synth: self.test_synth,
                 autostart_exe: self.autostart_exe.clone(),
+                synth_limit: Arc::clone(&self.synth_limit),
             };
             let tx_clone = tx.clone();
             tasks.spawn(async move {
@@ -457,13 +466,25 @@ impl McpServer {
             }
             "listen" => {
                 reject_unknown_args(args, name, &["max_seconds"])?;
-                let _ = self
-                    .daemon_call(DaemonRequest::SetVoiceState {
-                        state: pex_core::ipc::VoiceSessionState::Listening,
-                        mic_rms: None,
-                    })
-                    .await;
+                let timeout_ms = match args.get("max_seconds") {
+                    None | Some(Value::Null) => 20_000u64,
+                    Some(v) => {
+                        let secs = v
+                            .as_f64()
+                            .ok_or_else(|| anyhow!("max_seconds must be a number"))?;
+                        if !secs.is_finite() || !(1.0..=120.0).contains(&secs) {
+                            anyhow::bail!("max_seconds must be between 1 and 120");
+                        }
+                        (secs * 1000.0).round() as u64
+                    }
+                };
                 if self.test_synth {
+                    let _ = self
+                        .daemon_call(DaemonRequest::SetVoiceState {
+                            state: pex_core::ipc::VoiceSessionState::Listening,
+                            mic_rms: None,
+                        })
+                        .await;
                     let _ = self
                         .daemon_call(DaemonRequest::SetVoiceState {
                             state: pex_core::ipc::VoiceSessionState::Idle,
@@ -482,25 +503,20 @@ impl McpServer {
                     pex_core::catalog::ModelKind::Stt,
                 );
                 if stt.is_empty() {
-                    let _ = self
-                        .daemon_call(DaemonRequest::SetVoiceState {
-                            state: pex_core::ipc::VoiceSessionState::Idle,
-                            mic_rms: Some(0.0),
-                        })
-                        .await;
                     anyhow::bail!(
-                        "no local STT model installed; run `pex models install moonshine-tiny-onnx` or use `pex listen --test-synth` for synthetic loop tests"
+                        "no local STT model installed; run `pex models pull moonshine-tiny-onnx` or use `pex mcp --test-synth` for synthetic loop tests"
                     );
                 }
-                let _ = self
-                    .daemon_call(DaemonRequest::SetVoiceState {
-                        state: pex_core::ipc::VoiceSessionState::Idle,
-                        mic_rms: Some(0.0),
-                    })
-                    .await;
-                anyhow::bail!(
-                    "local STT model '{}' is installed, but live mic ONNX mel/decoder execution is not yet enabled",
-                    stt[0].id
+                let call_limit = Duration::from_millis(timeout_ms) + DAEMON_CALL_TIMEOUT;
+                daemon_response_json(
+                    self.daemon_call_with_timeout(
+                        DaemonRequest::Listen {
+                            timeout_ms: Some(timeout_ms),
+                            language: None,
+                        },
+                        call_limit,
+                    )
+                    .await?,
                 )
             }
             "converse" => {
@@ -515,7 +531,7 @@ impl McpServer {
                         mic_rms: None,
                     })
                     .await;
-                let spoken = self
+                let spoken = match self
                     .daemon_call(DaemonRequest::Speak {
                         text: text.to_owned(),
                         model_id,
@@ -525,8 +541,20 @@ impl McpServer {
                         coalesce: false,
                         start_chunk: None,
                     })
-                    .await?;
-                let reply = daemon_response_json(spoken)?;
+                    .await
+                    .and_then(daemon_response_json)
+                {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        let _ = self
+                            .daemon_call(DaemonRequest::SetVoiceState {
+                                state: pex_core::ipc::VoiceSessionState::Idle,
+                                mic_rms: Some(0.0),
+                            })
+                            .await;
+                        return Err(err);
+                    }
+                };
                 let _ = self
                     .daemon_call(DaemonRequest::SetVoiceState {
                         state: pex_core::ipc::VoiceSessionState::Listening,
@@ -534,7 +562,7 @@ impl McpServer {
                     })
                     .await;
                 Ok(json!({
-                    "spoken": reply,
+                    "spoken": spoken,
                     "voice_state": "listening",
                 }))
             }
@@ -622,7 +650,8 @@ impl McpServer {
                 output_path.display()
             );
         }
-        if output_path.exists() && !overwrite {
+        // Use symlink_metadata so a dangling symlink cannot bypass !overwrite.
+        if std::fs::symlink_metadata(&output_path).is_ok() && !overwrite {
             anyhow::bail!(
                 "output_path {} already exists; pass overwrite=true to replace it",
                 output_path.display()
@@ -637,6 +666,9 @@ impl McpServer {
                 parent.display()
             );
         }
+        let Ok(_permit) = self.synth_limit.clone().try_acquire_owned() else {
+            anyhow::bail!("too many concurrent synthesize_file requests; try again shortly");
+        };
         // Test-synth mode is a server-side setting only: a tool caller must
         // not be able to bypass real synthesis by passing test_synth=true.
         let daemon = PexDaemon::new(
@@ -765,12 +797,20 @@ fn daemon_unavailable(error: &std::io::Error) -> bool {
 fn open_log_file(path: &Path) -> Option<std::fs::File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .ok()
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).ok()
 }
 
 fn busy_message(wait: Duration) -> String {
@@ -1622,6 +1662,90 @@ mod tests {
         let result = call(&server, "speak", json!({"text":"   "})).await;
         assert!(
             result["error"].as_str().unwrap().contains("text"),
+            "{result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn listen_validates_max_seconds() {
+        let server = McpServer::new(PathBuf::from("/tmp/not-used"), true);
+        for bad in [json!(0), json!(121), json!("ten")] {
+            let result = call(&server, "listen", json!({"max_seconds": bad})).await;
+            assert!(
+                result["error"].as_str().unwrap().contains("max_seconds"),
+                "{bad} -> {result}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn converse_resets_voice_state_to_idle_on_speak_error() {
+        let path = std::env::temp_dir().join(format!(
+            "pex-mcp-converse-{}-{}.sock",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let states = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let states_srv = std::sync::Arc::clone(&states);
+        let task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let req: DaemonRequest = read_json_frame(&mut stream).await.unwrap().unwrap();
+                let resp = match req {
+                    DaemonRequest::SetVoiceState { state, .. } => {
+                        states_srv.lock().unwrap().push(state);
+                        DaemonResponse::Ok {
+                            message: state.to_string(),
+                        }
+                    }
+                    DaemonRequest::Speak { .. } => DaemonResponse::Error {
+                        message: "boom".into(),
+                    },
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                write_json_frame(&mut stream, &resp).await.unwrap();
+            }
+        });
+        let server = McpServer::new(path.clone(), false);
+        let result = call(&server, "converse", json!({"text": "hello"})).await;
+        assert!(result["error"].as_str().unwrap().contains("boom"));
+        task.await.unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(
+            *states.lock().unwrap(),
+            vec![
+                pex_core::ipc::VoiceSessionState::Speaking,
+                pex_core::ipc::VoiceSessionState::Idle,
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn synthesize_file_refuses_dangling_symlink_without_overwrite() {
+        let server = McpServer::new(PathBuf::from("/tmp/not-used"), false);
+        let link = std::env::temp_dir().join(format!(
+            "pex-mcp-dangling-{}-{}.wav",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let target = std::env::temp_dir().join(format!(
+            "pex-mcp-missing-target-{}-{}.wav",
+            std::process::id(),
+            rand_suffix()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let result = call(
+            &server,
+            "synthesize_file",
+            json!({"text": "hi", "output_path": link}),
+        )
+        .await;
+        let _ = std::fs::remove_file(&link);
+        assert!(
+            result["error"].as_str().unwrap().contains("already exists"),
             "{result}"
         );
     }

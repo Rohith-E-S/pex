@@ -13,6 +13,9 @@ import espeakng_loader, phonemizer
 from phonemizer.backend.espeak.wrapper import EspeakWrapper
 from misaki import en, espeak
 
+sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+sys.stdout.reconfigure(encoding="utf-8", errors="strict")
+
 EspeakWrapper.set_library(espeakng_loader.get_library_path())
 EspeakWrapper.set_data_path(espeakng_loader.get_data_path())
 
@@ -156,7 +159,11 @@ impl G2pBridge {
                 respawn_failures: 1,
             };
         };
-        if !ready_line.contains("\"ready\"") {
+        let is_ready = serde_json::from_str::<serde_json::Value>(&ready_line)
+            .ok()
+            .and_then(|v| v.get("ready").and_then(serde_json::Value::as_bool))
+            == Some(true);
+        if !is_ready {
             tracing::warn!(
                 "G2P helper sent unexpected ready line: {}",
                 ready_line.trim()
@@ -214,12 +221,15 @@ impl G2pBridge {
             if self.respawn_failures >= 2 {
                 return None;
             }
+            let prev_failures = self.respawn_failures;
             let pending = Self::start_spawning()?;
             let mut next = Self::finish_spawning(Some(pending));
+            // Keep prior failure count until a query actually succeeds so a helper
+            // that prints "ready" and then crashes on every query cannot loop forever.
             next.respawn_failures = if next.process.is_some() {
-                0
+                prev_failures
             } else {
-                self.respawn_failures.saturating_add(1)
+                prev_failures.saturating_add(1)
             };
             *self = next;
         }
@@ -232,12 +242,14 @@ impl G2pBridge {
             "text": text,
         });
         if writeln!(proc.stdin, "{req}").is_err() || proc.stdin.flush().is_err() {
+            self.respawn_failures = self.respawn_failures.saturating_add(1);
             drop(proc);
             return None;
         }
         let stdout = proc.stdout.take()?;
         let Some((stdout, line)) = read_line_with_timeout(stdout, G2P_QUERY_TIMEOUT) else {
             tracing::warn!("G2P helper timed out or died during phonemize");
+            self.respawn_failures = self.respawn_failures.saturating_add(1);
             drop(proc);
             return None;
         };
@@ -248,10 +260,12 @@ impl G2pBridge {
             tracing::warn!("G2P helper error: {err}");
             return None;
         }
-        parsed
+        let ipa = parsed
             .get("ipa")
             .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned)
+            .map(ToOwned::to_owned)?;
+        self.respawn_failures = 0;
+        Some(ipa)
     }
 }
 
@@ -293,6 +307,9 @@ fn query_system_espeak(
     } else {
         "en-us"
     };
+    if lang.is_empty() || lang.starts_with('-') || lang.contains('\0') {
+        return None;
+    }
     let mut child = Command::new("espeak-ng")
         .args(["-q", "-v", lang, "--ipa"])
         .stdin(Stdio::piped())

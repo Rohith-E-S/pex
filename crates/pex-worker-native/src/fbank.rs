@@ -130,7 +130,11 @@ pub fn compute_fbank_80(samples: &[f32]) -> (Vec<f32>, usize) {
 
     let n_frames = (clean.len() - KALDI_WIN_LEN) / KALDI_HOP + 1;
     let window: Vec<f32> = (0..KALDI_WIN_LEN)
-        .map(|i| (0.5 - 0.5 * (2.0 * PI * i as f32 / (KALDI_WIN_LEN - 1) as f32).cos()).powf(0.85))
+        .map(|i| {
+            (0.5 - 0.5 * (2.0 * PI * i as f32 / (KALDI_WIN_LEN - 1) as f32).cos())
+                .max(0.0)
+                .powf(0.85)
+        })
         .collect();
     let bank = build_mel_filterbank(N_MELS, KALDI_FFT_SIZE, SAMPLE_RATE, 20.0, 7600.0);
     let n_bins = KALDI_FFT_SIZE / 2 + 1;
@@ -193,7 +197,7 @@ pub fn apply_lfr(
     if n_frames == 0 || m == 0 || n == 0 {
         return (Vec::new(), 0);
     }
-    let out_frames = (n_frames as f32 / n as f32).ceil() as usize;
+    let out_frames = n_frames.div_ceil(n);
     let out_dim = m * n_mels;
     let left_pad = (m - 1) / 2;
     let mut out = Vec::with_capacity(out_frames * out_dim);
@@ -274,6 +278,7 @@ pub fn compute_whisper_mel_80(samples: &[f32]) -> Vec<f32> {
 
 /// Parse sherpa-onnx `tokens.txt` (`<token> <id>` per line) into a dense vec.
 pub fn load_tokens_txt(path: &Path) -> Result<Vec<String>, String> {
+    const MAX_TOKEN_ID: usize = 2_000_000;
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read tokens file {}: {e}", path.display()))?;
     let mut pairs: Vec<(usize, String)> = Vec::new();
@@ -289,13 +294,22 @@ pub fn load_tokens_txt(path: &Path) -> Result<Vec<String>, String> {
         let Ok(id) = id_str.trim().parse::<usize>() else {
             continue;
         };
+        if id > MAX_TOKEN_ID {
+            return Err(format!(
+                "Token id {id} exceeds limit ({MAX_TOKEN_ID}) in {}",
+                path.display()
+            ));
+        }
         max_id = max_id.max(id);
         pairs.push((id, tok.to_string()));
     }
     if pairs.is_empty() {
         return Err(format!("No tokens parsed from {}", path.display()));
     }
-    let mut tokens = vec![String::new(); max_id + 1];
+    let len = max_id
+        .checked_add(1)
+        .ok_or_else(|| format!("Token table size overflow in {}", path.display()))?;
+    let mut tokens = vec![String::new(); len];
     for (id, tok) in pairs {
         tokens[id] = tok;
     }
@@ -311,21 +325,28 @@ pub fn ctc_greedy_decode(
     tokens: &[String],
     blank_id: usize,
 ) -> String {
-    if n_frames == 0 || vocab_size == 0 || logits.len() < n_frames * vocab_size {
+    let Some(expected) = n_frames.checked_mul(vocab_size) else {
+        return String::new();
+    };
+    if n_frames == 0 || vocab_size == 0 || logits.len() < expected {
         return String::new();
     }
     let mut out = String::new();
     let mut prev: Option<usize> = None;
     for f in 0..n_frames {
         let row = &logits[f * vocab_size..(f + 1) * vocab_size];
-        let mut best_id = 0usize;
+        let mut best_id: Option<usize> = None;
         let mut best_val = f32::NEG_INFINITY;
         for (idx, &v) in row.iter().enumerate() {
-            if v.is_finite() && v > best_val {
+            if v.is_finite() && (best_id.is_none() || v > best_val) {
                 best_val = v;
-                best_id = idx;
+                best_id = Some(idx);
             }
         }
+        let Some(best_id) = best_id else {
+            prev = None;
+            continue;
+        };
         if prev != Some(best_id)
             && best_id != blank_id
             && let Some(tok) = tokens.get(best_id)
@@ -395,5 +416,30 @@ mod tests {
         let tokens = load_tokens_txt(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(tokens, vec!["<blk>", "▁you", "▁hi"]);
+    }
+
+    #[test]
+    fn load_tokens_txt_rejects_huge_token_ids() {
+        let path =
+            std::env::temp_dir().join(format!("pex-tokens-huge-test-{}.txt", std::process::id()));
+        std::fs::write(&path, "oops 18446744073709551615\n").unwrap();
+        let res = load_tokens_txt(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn ctc_greedy_decode_handles_all_nan_frame_and_non_zero_blank() {
+        let tokens = vec!["▁word".into(), "<blk>".into(), "▁ok".into()];
+        let logits = vec![
+            f32::NAN,
+            f32::NAN,
+            f32::NAN, // all-NaN frame must not emit token 0
+            0.0,
+            0.0,
+            5.0, // ▁ok
+        ];
+        assert_eq!(ctc_greedy_decode(&logits, 2, 3, &tokens, 1), "ok");
+        assert_eq!(ctc_greedy_decode(&logits, usize::MAX, 3, &tokens, 1), "");
     }
 }

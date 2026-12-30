@@ -112,7 +112,11 @@ impl EnergyVad {
     }
 
     pub fn set_energy_threshold(&mut self, threshold: f32) {
-        self.config.energy_threshold = threshold.max(0.001);
+        self.config.energy_threshold = if threshold.is_finite() {
+            threshold.max(0.001)
+        } else {
+            0.001
+        };
     }
 
     fn frame_is_speech(&self, frame: &[f32], playback_rms: f32) -> bool {
@@ -361,8 +365,16 @@ pub struct AdaptiveEchoGuard {
 impl AdaptiveEchoGuard {
     pub fn new(base_threshold: f32, echo_ratio: f32) -> Self {
         Self {
-            base_threshold: base_threshold.max(0.001),
-            echo_ratio: echo_ratio.max(1.0),
+            base_threshold: if base_threshold.is_finite() {
+                base_threshold.max(0.001)
+            } else {
+                0.001
+            },
+            echo_ratio: if echo_ratio.is_finite() {
+                echo_ratio.max(1.0)
+            } else {
+                1.0
+            },
             noise_floor_rms: 0.0,
             echo_false_triggers: 0,
             max_false_triggers_before_hint: 3,
@@ -380,7 +392,11 @@ impl AdaptiveEchoGuard {
 
     /// Update the noise floor estimate from a quiet non-playback frame.
     pub fn observe_ambient(&mut self, mic_rms: f32, playback_rms: f32) {
-        if !mic_rms.is_finite() || playback_rms > 0.002 {
+        if !mic_rms.is_finite()
+            || mic_rms < 0.0
+            || !playback_rms.is_finite()
+            || playback_rms > 0.002
+        {
             return;
         }
         // Only adapt on relatively calm frames so loud speech doesn't skew the floor.
@@ -536,5 +552,16 @@ mod tests {
         assert!(guard.effective_threshold(0.1) > initial_playback_gate);
         guard.reset();
         assert_eq!(guard.echo_false_triggers(), 0);
+    }
+
+    #[test]
+    fn adaptive_echo_guard_ignores_nan_and_negative_inputs() {
+        let mut guard = AdaptiveEchoGuard::new(f32::INFINITY, f32::INFINITY);
+        assert_eq!(guard.effective_threshold(0.0), 0.001);
+        assert_eq!(guard.effective_threshold(0.1), 0.1);
+        guard.observe_ambient(0.01, f32::NAN);
+        guard.observe_ambient(-0.5, 0.0);
+        guard.observe_ambient(f32::NAN, 0.0);
+        assert_eq!(guard.noise_floor_rms(), 0.0);
     }
 }

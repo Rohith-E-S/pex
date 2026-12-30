@@ -143,7 +143,7 @@ pub fn percent_done(done: u64, total: Option<u64>) -> f32 {
 /// Seconds still needed at the current speed; `None` while either is unknown.
 pub fn eta_secs(done: u64, total: Option<u64>, speed_mb_s: Option<f64>) -> Option<u64> {
     let (total, speed) = (total?, speed_mb_s?);
-    if speed <= 0.001 {
+    if !speed.is_finite() || speed <= 0.001 {
         return None;
     }
     let remaining_mb = total.saturating_sub(done) as f64 / 1_000_000.0;
@@ -209,7 +209,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 static LOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn next_load_seq() -> u64 {
+pub(super) fn next_load_seq() -> u64 {
     LOAD_SEQ.fetch_add(1, Ordering::SeqCst) + 1
 }
 
@@ -387,7 +387,10 @@ fn run_capture_selection(seq: u64, handle: AppHandle<StudioState>) {
 
 fn run_install(id: &str, handle: &AppHandle<StudioState>) {
     let started = id.to_string();
-    handle.update(move |s, _| s.message = format!("Installing {started}..."));
+    handle.update(move |s, tx| {
+        s.message = format!("Installing {started}...");
+        tx.animated();
+    });
 
     let job_id = format!("pull-{id}");
     let (guard, token) = JobGuard::begin(&job_id);
@@ -482,7 +485,10 @@ fn download_with_progress(
 
 fn run_uninstall(id: &str, handle: &AppHandle<StudioState>) {
     let started = id.to_string();
-    handle.update(move |s, _| s.message = format!("Removing {started}..."));
+    handle.update(move |s, tx| {
+        s.message = format!("Removing {started}...");
+        tx.animated();
+    });
     let remove_id = id.to_string();
     let id = remove_id.clone();
     // Spawn+join here is a panic firewall for the single job-worker loop
@@ -550,12 +556,18 @@ fn run_export(
     handle: &AppHandle<StudioState>,
 ) {
     let started = title.to_string();
-    handle.update(move |s, _| s.message = format!("Exporting {started}..."));
+    handle.update(move |s, tx| {
+        s.message = format!("Exporting {started}...");
+        tx.animated();
+    });
 
     let mut job = match ExportJob::start(title, text, format, output) {
         Ok(job) => job,
         Err(error) => {
-            handle.update(move |s, _| s.message = format!("Export failed: {error}"));
+            handle.update(move |s, tx| {
+                s.message = format!("Export failed: {error}");
+                tx.animated();
+            });
             return;
         }
     };
@@ -680,8 +692,11 @@ fn spawn_size_probe(
 }
 
 fn content_length(url: &str) -> Option<u64> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return None;
+    }
     let output = std::process::Command::new("curl")
-        .args(["-sIL", "--max-time", "20", url])
+        .args(["-sIL", "--max-time", "20", "--", url])
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -762,6 +777,7 @@ mod tests {
         assert_eq!(eta_secs(40_000_000, None, Some(2.0)), None);
         assert_eq!(eta_secs(40_000_000, Some(50_000_000), None), None);
         assert_eq!(eta_secs(40_000_000, Some(50_000_000), Some(0.0)), None);
+        assert_eq!(eta_secs(40_000_000, Some(50_000_000), Some(f64::NAN)), None);
         // Already past the estimate: nothing left.
         assert_eq!(eta_secs(60_000_000, Some(50_000_000), Some(2.0)), Some(0));
     }

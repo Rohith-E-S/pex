@@ -77,6 +77,8 @@ impl RulesConfig {
             }
             match RegexBuilder::new(&rule.pattern)
                 .case_insensitive(!rule.case_sensitive)
+                .size_limit(MAX_REGEX_BYTES)
+                .dfa_size_limit(MAX_REGEX_BYTES)
                 .build()
             {
                 Err(err) => {
@@ -298,11 +300,13 @@ pub fn prepare_speech(
         }
     }
     let mut cleaned_text = apply_default_hygiene(raw, &hygiene);
-    // Guard against cascading exponential expansion across sequential rules.
-    let max_output_bytes = cleaned_text
-        .len()
-        .saturating_mul(16)
-        .clamp(64 * 1024, 16 * 1024 * 1024);
+    // Guard against cascading exponential expansion across sequential rules
+    // without clamping below the input's own size (which would skip all rules
+    // on documents larger than 16 MiB).
+    let base_len = cleaned_text.len();
+    let max_output_bytes = base_len
+        .saturating_add(base_len.saturating_mul(15).min(16 * 1024 * 1024))
+        .max(64 * 1024);
     for rule in &rules.pronunciations {
         if rule.pattern.trim().is_empty() {
             continue;
@@ -491,5 +495,22 @@ mod tests {
             warnings.iter().any(|w| w.contains("matches empty")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn pronunciation_rules_still_apply_above_16mb() {
+        let mut big = "hello ".repeat((17 * 1024 * 1024) / 6);
+        big.push_str("k8s");
+        let rules = RulesConfig {
+            pronunciations: vec![PronunciationRule {
+                pattern: "k8s".into(),
+                replacement: "Kubernetes".into(),
+                is_regex: false,
+                case_sensitive: false,
+            }],
+            app_rules: vec![],
+        };
+        let result = prepare_speech(&big, None, &HygieneConfig::default(), &rules);
+        assert!(result.cleaned_text.ends_with("Kubernetes"));
     }
 }

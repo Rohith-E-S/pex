@@ -238,6 +238,8 @@ fn studio_view(s: &StudioState, cx: &mut Cx<StudioState>) -> El {
             s.drop_hover = over;
             if over {
                 s.message = "Drop a document to load it".into();
+            } else if s.message == "Drop a document to load it" {
+                s.message = "Ready".into();
             }
         })
         .accepts_extensions(&["md", "markdown", "txt", "epub", "pdf", "html", "htm"])
@@ -365,6 +367,7 @@ mod tests {
         let mut rt = Runtime::new(
             StudioState {
                 tab: StudioTab::Voices,
+                voices_show_all: true,
                 cloned_voices: vec![profile],
                 ..Default::default()
             },
@@ -442,7 +445,15 @@ mod tests {
             system_dark: true,
             scale: 1.0,
         };
-        let mut rt = Runtime::new(StudioState::default(), studio_view, (860.0, 560.0), env);
+        let mut rt = Runtime::new(
+            StudioState {
+                voices_show_all: true,
+                ..Default::default()
+            },
+            studio_view,
+            (860.0, 560.0),
+            env,
+        );
         rt.frame(0.0);
         click(&mut rt, "tab-voices");
         let tab = Cell::new(StudioTab::Reader);
@@ -491,6 +502,7 @@ mod tests {
             let mut rt = Runtime::new(
                 StudioState {
                     tab: StudioTab::Voices,
+                    voices_show_all: true,
                     ..Default::default()
                 },
                 studio_view,
@@ -626,6 +638,7 @@ mod tests {
         let mut rt = Runtime::new(
             StudioState {
                 tab: StudioTab::Voices,
+                voices_show_all: true,
                 ..Default::default()
             },
             studio_view,
@@ -725,6 +738,7 @@ mod tests {
         let mut rt = Runtime::new(
             StudioState {
                 tab: StudioTab::Voices,
+                voices_show_all: true,
                 ..Default::default()
             },
             studio_view,

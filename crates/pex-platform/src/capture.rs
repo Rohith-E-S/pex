@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::process::Stdio;
 
 use pex_core::Result;
@@ -136,7 +136,7 @@ fn pick_preferred_mime(listing: &str) -> Option<String> {
     let types: Vec<&str> = listing
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .filter(|line| !line.is_empty() && !line.starts_with('-'))
         .collect();
     if types.is_empty() {
         return None;
@@ -343,11 +343,12 @@ async fn atspi_selected_text() -> Option<String> {
         .build()
         .await
         .ok()?;
-    let mut queue = VecDeque::from([(
+    let root = (
         "org.a11y.atspi.Registry".to_owned(),
         "/org/a11y/atspi/accessible/root".to_owned(),
-        0usize,
-    )]);
+    );
+    let mut seen = HashSet::from([root.clone()]);
+    let mut queue = VecDeque::from([(root.0, root.1, 0usize)]);
     let mut visited = 0usize;
     while let Some((bus, path, depth)) = queue.pop_front() {
         visited += 1;
@@ -385,6 +386,7 @@ async fn atspi_selected_text() -> Option<String> {
             && let Ok(count) = text.call::<_, _, i32>("GetNSelections", &()).await
             && count > 0
             && let Ok((start, end)) = text.call::<_, _, (i32, i32)>("GetSelection", &0i32).await
+            && start >= 0
             && end > start
             && let Ok(selected) = text.call::<_, _, String>("GetText", &(start, end)).await
             && !selected.trim().is_empty()
@@ -400,14 +402,18 @@ async fn atspi_selected_text() -> Option<String> {
             let active_parent = depth == 2 && has_atspi_state(&states, ATSPI_STATE_ACTIVE_BIT);
             if active_parent {
                 for (child_bus, child) in children.into_iter().rev() {
-                    queue.push_front((child_bus, child.to_string(), depth + 1));
+                    let key = (child_bus, child.to_string());
+                    if seen.insert(key.clone()) {
+                        queue.push_front((key.0, key.1, depth + 1));
+                    }
                 }
             } else {
-                queue.extend(
-                    children
-                        .into_iter()
-                        .map(|(child_bus, child)| (child_bus, child.to_string(), depth + 1)),
-                );
+                for (child_bus, child) in children {
+                    let key = (child_bus, child.to_string());
+                    if seen.insert(key.clone()) {
+                        queue.push_back((key.0, key.1, depth + 1));
+                    }
+                }
             }
         }
     }
@@ -545,6 +551,11 @@ mod tests {
             Some("image/png".to_owned())
         );
         assert_eq!(pick_preferred_mime("  \n"), None);
+        assert_eq!(pick_preferred_mime("--clear\n"), None);
+        assert_eq!(
+            pick_preferred_mime("--type\ntext/plain\n"),
+            Some("text/plain".to_owned())
+        );
     }
 
     #[tokio::test]

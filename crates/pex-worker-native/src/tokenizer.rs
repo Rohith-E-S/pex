@@ -425,10 +425,7 @@ pub fn piper_id_batches(ipa: &str, config: Option<&Value>, max_ids: usize) -> Ve
     };
     // (starts a new word, token ids)
     let mut segments: Vec<(bool, Vec<i64>)> = Vec::new();
-    for word in ipa.split(' ') {
-        if word.is_empty() {
-            continue;
-        }
+    for word in ipa.split_whitespace() {
         let ids = expand(word);
         for (index, piece) in ids.chunks(budget).enumerate() {
             segments.push((index == 0, piece.to_vec()));
@@ -492,16 +489,16 @@ fn g2p_word(word: &str) -> String {
     let mut i = 0;
 
     while i < len {
-        // Common suffixes
-        if i + 4 == len && matches!(&word[i..], "tion") {
+        // Common suffixes (index by chars so non-ASCII input can never panic).
+        if i + 4 == len && chars[i..] == ['t', 'i', 'o', 'n'] {
             out.push_str("ʃən");
             break;
         }
-        if i + 4 == len && matches!(&word[i..], "sion") {
+        if i + 4 == len && chars[i..] == ['s', 'i', 'o', 'n'] {
             out.push_str("ʒən");
             break;
         }
-        if i + 3 == len && &word[i..] == "ing" {
+        if i + 3 == len && chars[i..] == ['i', 'n', 'g'] {
             out.push_str("ɪŋ");
             break;
         }

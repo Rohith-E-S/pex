@@ -155,7 +155,7 @@ const KOKORO_VOICES: &[(&str, &str)] = &[
     ),
     (
         "af_bella",
-        "e219f941ba4ee32d1882fa2a4470104a35fd78f3f1fd60ae6862263a20b37904",
+        "f69d836209b78eb8c66e75e3cda491e26ea838a3674257e9d4e5703cbaf55c8b",
     ),
     (
         "af_nova",
@@ -167,7 +167,7 @@ const KOKORO_VOICES: &[(&str, &str)] = &[
     ),
     (
         "am_michael",
-        "c3cb357f5b6721e8510a736083912120e5fd4ab3d7a6fccb37453beff9e7d51e",
+        "1d1f21dd8da39c30705cd4c75d039d265e9bc4a2a93ed09bc9e1b1225eb95ba1",
     ),
     (
         "am_adam",
@@ -179,7 +179,7 @@ const KOKORO_VOICES: &[(&str, &str)] = &[
     ),
     (
         "bm_george",
-        "b52ea778aac084afde71fd74f70219348c0008bbdeff727223af42d061454bc5",
+        "c4b235a4c1f2cd3b939fed08b899ce9385638b763f7b73a59616c4fc9bd6c9bc",
     ),
 ];
 

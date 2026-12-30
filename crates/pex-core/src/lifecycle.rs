@@ -58,6 +58,31 @@ fn duration_to_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+struct LoadGuard<'a, B: ModelBackendLifecycle> {
+    manager: &'a ModelLifecycleManager<B>,
+    generation: u64,
+    armed: bool,
+}
+
+impl<B: ModelBackendLifecycle> Drop for LoadGuard<'_, B> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut g = self.manager.lock_inner();
+        if g.generation == self.generation && matches!(g.state, ModelState::Loading) {
+            g.generation = g.generation.wrapping_add(1);
+            g.loaded_model = None;
+            g.worker_pid = None;
+            g.leases = 0;
+            g.pins = 0;
+            g.state = ModelState::Unloaded;
+            g.idle_deadline = None;
+            self.manager.notify.notify_waiters();
+        }
+    }
+}
+
 struct InnerState {
     loaded_model: Option<String>,
     state: ModelState,
@@ -286,6 +311,19 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
                         // Different model currently active; wait for its synthesis burst to release.
                         Action::Wait
                     }
+                    (ModelState::IdleCountdown, None) => {
+                        g.generation = g.generation.wrapping_add(1);
+                        g.loaded_model = None;
+                        g.worker_pid = None;
+                        g.leases = 0;
+                        g.pins = 0;
+                        g.state = ModelState::Loading;
+                        g.idle_deadline = None;
+                        Action::NeedLoad {
+                            unload_first: true,
+                            generation: g.generation,
+                        }
+                    }
                     (ModelState::IdleCountdown, Some(_)) => {
                         g.generation = g.generation.wrapping_add(1);
                         g.loaded_model = None;
@@ -326,6 +364,11 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
                     unload_first,
                     generation,
                 } => {
+                    let mut load_guard = LoadGuard {
+                        manager: self,
+                        generation,
+                        armed: true,
+                    };
                     // Hold backend_lock across any unload + load + superseded
                     // cleanup so an intervening unload_now() cannot race a
                     // stale load against a newer worker generation.
@@ -335,6 +378,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
                         g.generation == generation && matches!(g.state, ModelState::Loading)
                     };
                     if !still_valid {
+                        load_guard.armed = false;
                         return Err(crate::PexError::Worker(format!(
                             "load of '{model_id}' was cancelled by unload"
                         )));
@@ -364,6 +408,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
                                     LoadOutcome::Loaded(g.generation)
                                 }
                             };
+                            load_guard.armed = false;
                             match outcome {
                                 LoadOutcome::Superseded => {
                                     // Safe: we still hold backend_lock, so no
@@ -385,6 +430,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
                             }
                         }
                         Err(e) => {
+                            load_guard.armed = false;
                             let mut g = self.lock_inner();
                             if g.generation == generation {
                                 g.generation = g.generation.wrapping_add(1);
@@ -430,7 +476,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
     }
 
     async fn unload_if_idle(&self) -> Result<()> {
-        let should_unload = {
+        let unload_gen = {
             let mut g = self.lock_inner();
             if matches!(g.state, ModelState::IdleCountdown)
                 && g.leases == 0
@@ -441,29 +487,39 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
             {
                 g.generation = g.generation.wrapping_add(1);
                 g.state = ModelState::Unloading;
-                true
+                Some(g.generation)
             } else {
-                false
+                None
             }
         };
-        if !should_unload {
+        let Some(unload_gen) = unload_gen else {
             return Ok(());
-        }
+        };
         let _backend = self.backend_lock.lock().await;
+        // Another unload/load may have superseded this transition while we waited
+        // for `backend_lock`; never tear down a newer generation's worker.
+        {
+            let g = self.lock_inner();
+            if g.generation != unload_gen || !matches!(g.state, ModelState::Unloading) {
+                return Ok(());
+            }
+        }
         let res = self.backend.unload_model().await;
         let _ = tokio::task::spawn_blocking(trim_linux_heap).await;
         let mut g = self.lock_inner();
-        if res.is_ok() {
-            g.loaded_model = None;
-            g.worker_pid = None;
-            g.idle_deadline = None;
-            g.state = ModelState::Unloaded;
-        } else {
-            // Keep metadata so we don't lose track of a live worker; retry shortly.
-            g.state = ModelState::IdleCountdown;
-            g.idle_deadline = Some(Instant::now() + Duration::from_secs(5));
+        if g.generation == unload_gen && matches!(g.state, ModelState::Unloading) {
+            if res.is_ok() {
+                g.loaded_model = None;
+                g.worker_pid = None;
+                g.idle_deadline = None;
+                g.state = ModelState::Unloaded;
+            } else {
+                // Keep metadata so we don't lose track of a live worker; retry shortly.
+                g.state = ModelState::IdleCountdown;
+                g.idle_deadline = Some(Instant::now() + Duration::from_secs(5));
+            }
+            self.notify.notify_waiters();
         }
-        self.notify.notify_waiters();
         res
     }
 
@@ -491,7 +547,7 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
     }
 
     async fn unload_immediately(&self) -> Result<()> {
-        let should_unload = {
+        let unload_gen = {
             let mut g = self.lock_inner();
             if matches!(g.state, ModelState::Unloaded) {
                 return Ok(());
@@ -502,24 +558,31 @@ impl<B: ModelBackendLifecycle> ModelLifecycleManager<B> {
             g.pins = 0;
             g.state = ModelState::Unloading;
             g.idle_deadline = None;
-            true
+            g.generation
         };
-        if !should_unload {
-            return Ok(());
-        }
         let _backend = self.backend_lock.lock().await;
+        // Another unload/load may have superseded this transition while we waited
+        // for `backend_lock`; never tear down a newer generation's worker.
+        {
+            let g = self.lock_inner();
+            if g.generation != unload_gen || !matches!(g.state, ModelState::Unloading) {
+                return Ok(());
+            }
+        }
         let res = self.backend.unload_model().await;
         let _ = tokio::task::spawn_blocking(trim_linux_heap).await;
         let mut g = self.lock_inner();
-        if res.is_ok() {
-            g.loaded_model = None;
-            g.worker_pid = None;
-            g.state = ModelState::Unloaded;
-        } else {
-            g.state = ModelState::IdleCountdown;
-            g.idle_deadline = Some(Instant::now() + Duration::from_secs(5));
+        if g.generation == unload_gen && matches!(g.state, ModelState::Unloading) {
+            if res.is_ok() {
+                g.loaded_model = None;
+                g.worker_pid = None;
+                g.state = ModelState::Unloaded;
+            } else {
+                g.state = ModelState::IdleCountdown;
+                g.idle_deadline = Some(Instant::now() + Duration::from_secs(5));
+            }
+            self.notify.notify_waiters();
         }
-        self.notify.notify_waiters();
         res
     }
 
@@ -611,6 +674,45 @@ pub struct VoiceSessionPins<B: ModelBackendLifecycle> {
     pub vad: Option<SessionPin<B>>,
 }
 
+#[derive(Debug, Default)]
+struct SlotReservation {
+    committed_ram_mb: u64,
+    pending: Vec<(u64, u64)>,
+    next_id: u64,
+}
+
+impl SlotReservation {
+    fn pending_max(&self) -> u64 {
+        self.pending.iter().map(|(_, mb)| *mb).max().unwrap_or(0)
+    }
+
+    fn remove_pending(&mut self, id: u64) {
+        self.pending.retain(|(entry_id, _)| *entry_id != id);
+    }
+}
+
+struct SlotReservationGuard<'a, B: ModelBackendLifecycle> {
+    manager: &'a VoiceModelManager<B>,
+    idx: usize,
+    id: u64,
+    estimated_ram_mb: u64,
+    armed: bool,
+}
+
+impl<B: ModelBackendLifecycle> Drop for SlotReservationGuard<'_, B> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut g = self
+            .manager
+            .slot_ram_mb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g[self.idx].remove_pending(self.id);
+    }
+}
+
 /// Coordinates independent TTS, STT, and VAD [`ModelLifecycleManager`] slots
 /// under a single RAM budget so voice mode can keep TTS + STT + VAD warm
 /// concurrently without exceeding system memory.
@@ -619,7 +721,7 @@ pub struct VoiceModelManager<B: ModelBackendLifecycle> {
     pub stt: Arc<ModelLifecycleManager<B>>,
     pub vad: Arc<ModelLifecycleManager<B>>,
     ram_budget_mb: AtomicU64,
-    slot_ram_mb: Mutex<[u64; 3]>,
+    slot_ram_mb: Mutex<[SlotReservation; 3]>,
 }
 
 impl<B: ModelBackendLifecycle> VoiceModelManager<B> {
@@ -635,7 +737,7 @@ impl<B: ModelBackendLifecycle> VoiceModelManager<B> {
             stt: ModelLifecycleManager::new(stt_backend, idle_timeout),
             vad: ModelLifecycleManager::new(vad_backend, idle_timeout),
             ram_budget_mb: AtomicU64::new(ram_budget_mb),
-            slot_ram_mb: Mutex::new([0; 3]),
+            slot_ram_mb: Mutex::new(std::array::from_fn(|_| SlotReservation::default())),
         }
     }
 
@@ -644,6 +746,29 @@ impl<B: ModelBackendLifecycle> VoiceModelManager<B> {
             VoiceSlot::Tts => 0,
             VoiceSlot::Stt => 1,
             VoiceSlot::Vad => 2,
+        }
+    }
+
+    fn slot_from_index(idx: usize) -> VoiceSlot {
+        match idx {
+            0 => VoiceSlot::Tts,
+            1 => VoiceSlot::Stt,
+            _ => VoiceSlot::Vad,
+        }
+    }
+
+    fn effective_slot_ram_mb(&self, idx: usize, entry: &SlotReservation) -> u64 {
+        let unloaded = matches!(
+            self.slot_manager(Self::slot_from_index(idx))
+                .lock_inner()
+                .state,
+            ModelState::Unloaded
+        );
+        let pending_max = entry.pending_max();
+        if unloaded {
+            pending_max
+        } else {
+            entry.committed_ram_mb.max(pending_max)
         }
     }
 
@@ -668,7 +793,10 @@ impl<B: ModelBackendLifecycle> VoiceModelManager<B> {
             .slot_ram_mb
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.iter().copied().fold(0u64, u64::saturating_add)
+        g.iter()
+            .enumerate()
+            .map(|(i, entry)| self.effective_slot_ram_mb(i, entry))
+            .fold(0u64, u64::saturating_add)
     }
 
     fn reserved_ram_mb_excluding(&self, slot: VoiceSlot) -> u64 {
@@ -680,7 +808,7 @@ impl<B: ModelBackendLifecycle> VoiceModelManager<B> {
         g.iter()
             .enumerate()
             .filter(|(i, _)| *i != idx)
-            .map(|(_, &v)| v)
+            .map(|(i, entry)| self.effective_slot_ram_mb(i, entry))
             .fold(0u64, u64::saturating_add)
     }
 
@@ -698,17 +826,17 @@ impl<B: ModelBackendLifecycle> VoiceModelManager<B> {
         model_id: &str,
         estimated_ram_mb: u64,
     ) -> Result<SynthesisLease<B>> {
-        let prev_mb = {
+        let idx = Self::slot_index(slot);
+        let id = {
             let mut g = self
                 .slot_ram_mb
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let idx = Self::slot_index(slot);
             let others_mb = g
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| *i != idx)
-                .map(|(_, &v)| v)
+                .map(|(i, entry)| self.effective_slot_ram_mb(i, entry))
                 .fold(0u64, u64::saturating_add);
             let needed_mb = others_mb.saturating_add(estimated_ram_mb);
             let available_mb = self.ram_budget_mb();
@@ -718,21 +846,28 @@ impl<B: ModelBackendLifecycle> VoiceModelManager<B> {
                     available_mb,
                 });
             }
-            let prev = g[idx];
-            g[idx] = estimated_ram_mb;
-            prev
+            let entry = &mut g[idx];
+            entry.next_id = entry.next_id.wrapping_add(1);
+            let id = entry.next_id;
+            entry.pending.push((id, estimated_ram_mb));
+            id
         };
-        match self.slot_manager(slot).acquire_lease(model_id).await {
-            Ok(lease) => Ok(lease),
-            Err(err) => {
-                let mut g = self
-                    .slot_ram_mb
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                g[Self::slot_index(slot)] = prev_mb;
-                Err(err)
-            }
-        }
+        let mut guard = SlotReservationGuard {
+            manager: self,
+            idx,
+            id,
+            estimated_ram_mb,
+            armed: true,
+        };
+        let lease = self.slot_manager(slot).acquire_lease(model_id).await?;
+        let mut g = self
+            .slot_ram_mb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g[guard.idx].remove_pending(guard.id);
+        g[guard.idx].committed_ram_mb = guard.estimated_ram_mb;
+        guard.armed = false;
+        Ok(lease)
     }
 
     pub fn pin_voice_session(&self) -> VoiceSessionPins<B> {
@@ -750,7 +885,7 @@ impl<B: ModelBackendLifecycle> VoiceModelManager<B> {
                 .slot_ram_mb
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            g[Self::slot_index(slot)] = 0;
+            g[Self::slot_index(slot)].committed_ram_mb = 0;
         }
         res
     }
@@ -1089,5 +1224,183 @@ mod tests {
         vm.unload_slot(VoiceSlot::Stt).await.unwrap();
         assert_eq!(vm.reserved_ram_mb(), 400);
         vm.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cancelled_acquire_lease_does_not_stick_in_loading() {
+        struct HangingBackend {
+            started: Notify,
+        }
+        impl ModelBackendLifecycle for HangingBackend {
+            fn load_model<'a>(
+                &'a self,
+                model_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+                let hang = model_id == "hang";
+                Box::pin(async move {
+                    if hang {
+                        self.started.notify_waiters();
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(Some(99))
+                })
+            }
+            fn unload_model<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let backend = Arc::new(HangingBackend {
+            started: Notify::new(),
+        });
+        let mgr = ModelLifecycleManager::new(Arc::clone(&backend), Duration::from_secs(60));
+        let mgr1 = Arc::clone(&mgr);
+        let task = tokio::spawn(async move { mgr1.acquire_lease("hang").await });
+        backend.started.notified().await;
+        task.abort();
+        let _ = task.await;
+
+        assert_eq!(mgr.snapshot().await.state, ModelState::Unloaded);
+        let lease = tokio::time::timeout(Duration::from_secs(1), mgr.acquire_lease("ok"))
+            .await
+            .expect("must not deadlock after cancelled load")
+            .unwrap();
+        assert_eq!(mgr.snapshot().await.loaded_model.as_deref(), Some("ok"));
+        drop(lease);
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn idle_unloaded_slot_frees_voice_ram_budget() {
+        let vm = VoiceModelManager::new(
+            fake_backend(),
+            fake_backend(),
+            fake_backend(),
+            Duration::from_millis(50),
+            500,
+        );
+        let stt = vm
+            .acquire_slot(VoiceSlot::Stt, "moonshine-tiny-onnx", 300)
+            .await
+            .unwrap();
+        assert_eq!(vm.reserved_ram_mb(), 300);
+        drop(stt);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(vm.stt.snapshot().await.state, ModelState::Unloaded);
+        assert_eq!(vm.reserved_ram_mb(), 0);
+        assert!(vm.fits_budget(VoiceSlot::Tts, 400));
+        vm.shutdown();
+    }
+
+    #[tokio::test]
+    async fn overlapping_slot_cancel_does_not_clobber_newer_reservation() {
+        struct GatedBackend {
+            release: Notify,
+        }
+        impl ModelBackendLifecycle for GatedBackend {
+            fn load_model<'a>(
+                &'a self,
+                _model_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+                Box::pin(async move {
+                    self.release.notified().await;
+                    Ok(Some(1))
+                })
+            }
+            fn unload_model<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let gated = || {
+            Arc::new(GatedBackend {
+                release: Notify::new(),
+            })
+        };
+        let vm = Arc::new(VoiceModelManager::new(
+            gated(),
+            gated(),
+            gated(),
+            Duration::from_secs(60),
+            1000,
+        ));
+        let vm_a = Arc::clone(&vm);
+        let a = tokio::spawn(async move { vm_a.acquire_slot(VoiceSlot::Stt, "m-a", 300).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let vm_b = Arc::clone(&vm);
+        let b = tokio::spawn(async move { vm_b.acquire_slot(VoiceSlot::Stt, "m-b", 500).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(vm.reserved_ram_mb(), 500);
+
+        // Cancel A while B is still pending; B's 500 MB reservation must remain intact.
+        a.abort();
+        let _ = a.await;
+        assert_eq!(vm.reserved_ram_mb(), 500);
+
+        // Complete cleanup.
+        b.abort();
+        let _ = b.await;
+        assert_eq!(vm.reserved_ram_mb(), 0);
+        vm.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stale_unload_waiting_on_backend_lock_does_not_unload_new_model() {
+        struct CountingBackend {
+            loaded: Mutex<Option<String>>,
+            unloads: AtomicUsize,
+        }
+        impl ModelBackendLifecycle for CountingBackend {
+            fn load_model<'a>(
+                &'a self,
+                model_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<u32>>> + Send + 'a>> {
+                Box::pin(async move {
+                    *self.loaded.lock().unwrap() = Some(model_id.to_string());
+                    Ok(Some(7))
+                })
+            }
+            fn unload_model<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+                Box::pin(async move {
+                    self.unloads.fetch_add(1, Ordering::SeqCst);
+                    *self.loaded.lock().unwrap() = None;
+                    Ok(())
+                })
+            }
+        }
+
+        let backend = Arc::new(CountingBackend {
+            loaded: Mutex::new(None),
+            unloads: AtomicUsize::new(0),
+        });
+        let mgr = ModelLifecycleManager::new(Arc::clone(&backend), Duration::from_secs(60));
+        drop(mgr.acquire_lease("model-a").await.unwrap());
+
+        // Hold backend_lock so `stale` bumps generation and sets `Unloading`,
+        // then blocks before executing `backend.unload_model()`.
+        let held = mgr.backend_lock.lock().await;
+        let m_stale = Arc::clone(&mgr);
+        let stale = tokio::spawn(async move { m_stale.unload_now().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Simulate a newer unload + load of `model-b` completing while `stale` waits.
+        {
+            let mut g = mgr.lock_inner();
+            g.generation = g.generation.wrapping_add(1);
+            g.loaded_model = Some("model-b".to_string());
+            g.worker_pid = Some(8);
+            g.leases = 1;
+            g.state = ModelState::Active { leases: 1 };
+        }
+        *backend.loaded.lock().unwrap() = Some("model-b".to_string());
+        drop(held);
+
+        stale.await.unwrap().unwrap();
+        let snap = mgr.snapshot().await;
+        assert_eq!(snap.loaded_model.as_deref(), Some("model-b"));
+        assert_eq!(snap.state, ModelState::Active { leases: 1 });
+        assert_eq!(backend.loaded.lock().unwrap().as_deref(), Some("model-b"));
+        assert_eq!(backend.unloads.load(Ordering::SeqCst), 0);
+        mgr.shutdown();
     }
 }

@@ -18,12 +18,16 @@ use tokio::sync::Semaphore;
 
 static HTTP_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 const MAX_CONCURRENT_HTTP_SYNTH: usize = 4;
+const MAX_CONCURRENT_HTTP_TRANSCRIBE: usize = 4;
 const HTTP_SYNTH_TIMEOUT: Duration = Duration::from_secs(120);
+const HTTP_TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_TRANSCRIBE_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 const OPENAI_PCM_SAMPLE_RATE: u32 = 24_000;
 
 struct HttpState {
     daemon: Arc<PexDaemon>,
     synth_limit: Arc<Semaphore>,
+    transcribe_limit: Arc<Semaphore>,
 }
 
 struct TempFileGuard {
@@ -66,6 +70,7 @@ pub fn router(daemon: Arc<PexDaemon>) -> Router {
     let state = Arc::new(HttpState {
         daemon,
         synth_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_SYNTH)),
+        transcribe_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_TRANSCRIBE)),
     });
     Router::new()
         .route("/health", get(health_handler))
@@ -341,10 +346,22 @@ async fn speech_handler(
     }
 
     if ext == "pcm" {
-        let bytes =
-            tokio::task::spawn_blocking(move || encode_openai_pcm_s16le(sample_rate, &samples))
-                .await
-                .unwrap_or_default();
+        let bytes = match tokio::task::spawn_blocking(move || {
+            encode_openai_pcm_s16le(sample_rate, &samples)
+        })
+        .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::error!("http pcm task failed: {err}");
+                return openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "export_failed",
+                    "audio export failed",
+                );
+            }
+        };
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "audio/pcm")
@@ -427,7 +444,7 @@ async fn speech_handler(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn decode_wav_to_mono_f32(bytes: &[u8]) -> Result<(u32, Vec<f32>), String> {
+pub(crate) fn decode_wav_to_mono_f32(bytes: &[u8]) -> Result<(u32, Vec<f32>), String> {
     let mut reader = hound::WavReader::new(Cursor::new(bytes))
         .map_err(|e| format!("invalid WAV payload: {e}"))?;
     let spec = reader.spec();
@@ -435,6 +452,7 @@ fn decode_wav_to_mono_f32(bytes: &[u8]) -> Result<(u32, Vec<f32>), String> {
     let raw: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader
             .samples::<f32>()
+            .map(|s| s.map(|v| if v.is_finite() { v } else { 0.0 }))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("failed to read WAV float samples: {e}"))?,
         hound::SampleFormat::Int => {
@@ -467,23 +485,33 @@ fn decode_wav_to_mono_f32(bytes: &[u8]) -> Result<(u32, Vec<f32>), String> {
 async fn transcriptions_handler(
     State(state): State<Arc<HttpState>>,
     headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> Response {
-    const MAX_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+    let Ok(_permit) = state.transcribe_limit.clone().try_acquire_owned() else {
+        return openai_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "server_busy",
+            "too many concurrent transcription requests",
+        );
+    };
+    let body = match axum::body::to_bytes(body, MAX_TRANSCRIBE_UPLOAD_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return openai_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "audio_too_large",
+                "audio upload exceeds 16 MiB limit",
+            );
+        }
+    };
     if body.is_empty() {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "empty_audio",
             "audio body must not be empty",
-        );
-    }
-    if body.len() > MAX_UPLOAD_BYTES {
-        return openai_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "invalid_request_error",
-            "audio_too_large",
-            "audio upload exceeds 16 MiB limit",
         );
     }
     let content_type = headers
@@ -520,12 +548,19 @@ async fn transcriptions_handler(
             );
         }
     };
-    match state
-        .daemon
-        .transcribe_pcm(sample_rate, &samples, None)
-        .await
+    match tokio::time::timeout(
+        HTTP_TRANSCRIBE_TIMEOUT,
+        state.daemon.transcribe_pcm(sample_rate, &samples, None),
+    )
+    .await
     {
-        Ok((text, language, duration_ms)) => (
+        Err(_) => openai_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "server_error",
+            "transcription_timeout",
+            "audio transcription timed out",
+        ),
+        Ok(Ok((text, language, duration_ms))) => (
             StatusCode::OK,
             Json(serde_json::json!({
                 "text": text,
@@ -534,19 +569,19 @@ async fn transcriptions_handler(
             })),
         )
             .into_response(),
-        Err(pex_core::PexError::ModelNotInstalled(msg)) => openai_error(
+        Ok(Err(pex_core::PexError::ModelNotInstalled(msg))) => openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
             "stt_model_not_installed",
             msg,
         ),
-        Err(pex_core::PexError::Config(msg)) => openai_error(
+        Ok(Err(pex_core::PexError::Config(msg))) => openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "invalid_audio",
             msg,
         ),
-        Err(err) => openai_error(
+        Ok(Err(err)) => openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
             "transcription_unavailable",

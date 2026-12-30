@@ -235,6 +235,12 @@ fn menu_node(value: (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) -> Owne
     OwnedValue::try_from(Structure::from(value)).expect("menu node converts to variant")
 }
 
+fn root_props() -> HashMap<String, OwnedValue> {
+    let mut root = HashMap::new();
+    root.insert("children-display".into(), own("submenu"));
+    root
+}
+
 fn menu_layout(view: TrayView, property_names: &[String]) -> MenuNode {
     let children = MENU_IDS
         .into_iter()
@@ -246,9 +252,7 @@ fn menu_layout(view: TrayView, property_names: &[String]) -> MenuNode {
             ))
         })
         .collect();
-    let mut root_props = HashMap::new();
-    root_props.insert("children-display".into(), own("submenu"));
-    (0, filter_props(root_props, property_names), children)
+    (0, filter_props(root_props(), property_names), children)
 }
 
 fn tooltip(view: TrayView) -> ToolTip {
@@ -384,8 +388,9 @@ impl TrayItem {
 
 /// Launch another Pex surface (Studio, mini-player, read-selection) from the
 /// daemon process: the `pex` binary beside this executable, else on PATH.
-fn spawn_pex(args: &[&str]) -> fdo::Result<()> {
-    use std::process::{Command as ProcessCommand, Stdio};
+/// Reaps the child asynchronously so repeated menu clicks never leak zombies.
+fn spawn_pex(args: &[&std::ffi::OsStr]) -> fdo::Result<()> {
+    use std::process::Stdio;
     let exe = std::env::current_exe()
         .ok()
         .and_then(|path| {
@@ -393,21 +398,21 @@ fn spawn_pex(args: &[&str]) -> fdo::Result<()> {
             candidate.is_file().then_some(candidate)
         })
         .unwrap_or_else(|| std::path::PathBuf::from("pex"));
-    let mut command = ProcessCommand::new(&exe);
+    let mut command = tokio::process::Command::new(&exe);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    command
+    command.process_group(0);
+    let mut child = command
         .spawn()
-        .map(|_| ())
-        .map_err(|error| fdo::Error::Failed(format!("could not launch pex: {error}")))
+        .map_err(|error| fdo::Error::Failed(format!("could not launch pex: {error}")))?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
 }
 
 struct TrayMenu {
@@ -440,13 +445,20 @@ impl TrayMenu {
     fn get_layout(
         &self,
         parent_id: i32,
-        _recursion_depth: i32,
+        recursion_depth: i32,
         property_names: Vec<String>,
     ) -> fdo::Result<(u32, MenuNode)> {
         let view = self.shared.snapshot();
         let revision = self.shared.menu_revision.load(Ordering::SeqCst);
         if parent_id == 0 {
-            Ok((revision, menu_layout(view, &property_names)))
+            if recursion_depth == 0 {
+                Ok((
+                    revision,
+                    (0, filter_props(root_props(), &property_names), Vec::new()),
+                ))
+            } else {
+                Ok((revision, menu_layout(view, &property_names)))
+            }
         } else if MENU_IDS.contains(&parent_id) {
             Ok((
                 revision,
@@ -482,9 +494,7 @@ impl TrayMenu {
         ids.into_iter()
             .map(|id| {
                 let props = if id == 0 {
-                    let mut root = HashMap::new();
-                    root.insert("children-display".into(), own("submenu"));
-                    root
+                    root_props()
                 } else {
                     menu_props(view, id)
                 };
@@ -495,7 +505,12 @@ impl TrayMenu {
 
     fn get_property(&self, id: i32, name: String) -> fdo::Result<OwnedValue> {
         let view = self.shared.snapshot();
-        menu_props(view, id)
+        let mut props = if id == 0 {
+            root_props()
+        } else {
+            menu_props(view, id)
+        };
+        props
             .remove(&name)
             .ok_or_else(|| fdo::Error::InvalidArgs(format!("no property {name} on item {id}")))
     }
@@ -530,11 +545,23 @@ impl TrayMenu {
             3..=5 => {
                 let shared = Arc::clone(&self.shared);
                 tokio::spawn(async move {
-                    let socket = shared.socket.display().to_string();
-                    let args: Vec<&str> = match id {
-                        3 => vec!["ui", "--studio", "--socket", &socket],
-                        4 => vec!["trigger", "read-selection", "--no-ui", "--socket", &socket],
-                        _ => vec!["ui", "--socket", &socket],
+                    use std::ffi::OsStr;
+                    let socket = shared.socket.as_os_str();
+                    let args: Vec<&OsStr> = match id {
+                        3 => vec![
+                            OsStr::new("ui"),
+                            OsStr::new("--studio"),
+                            OsStr::new("--socket"),
+                            socket,
+                        ],
+                        4 => vec![
+                            OsStr::new("trigger"),
+                            OsStr::new("read-selection"),
+                            OsStr::new("--no-ui"),
+                            OsStr::new("--socket"),
+                            socket,
+                        ],
+                        _ => vec![OsStr::new("ui"), OsStr::new("--socket"), socket],
                     };
                     if let Err(error) = spawn_pex(&args) {
                         eprintln!("pex-tray: action {id} failed: {error}");
@@ -553,8 +580,13 @@ impl TrayMenu {
             7 => {
                 let shared = Arc::clone(&self.shared);
                 tokio::spawn(async move {
-                    let socket = shared.socket.display().to_string();
-                    let args = ["trigger", "voice-toggle", "--socket", &socket];
+                    use std::ffi::OsStr;
+                    let args = [
+                        OsStr::new("trigger"),
+                        OsStr::new("voice-toggle"),
+                        OsStr::new("--socket"),
+                        shared.socket.as_os_str(),
+                    ];
                     if let Err(error) = spawn_pex(&args) {
                         eprintln!("pex-tray: voice toggle failed: {error}");
                     }
@@ -922,6 +954,19 @@ mod tests {
             .unwrap();
         assert_eq!(layout.0, 0);
         assert_eq!(layout.2.len(), MENU_IDS.len());
+
+        let (_revision, root_only): (u32, MenuNode) = menu
+            .call("GetLayout", &(0i32, 0i32, Vec::<String>::new()))
+            .await
+            .unwrap();
+        assert_eq!(root_only.0, 0);
+        assert!(root_only.2.is_empty());
+
+        let display_prop: OwnedValue = menu
+            .call("GetProperty", &(0i32, "children-display"))
+            .await
+            .unwrap();
+        assert_eq!(String::try_from(display_prop).unwrap(), "submenu");
 
         // Left-click Activate should send Pause once the poller sees Playing.
         let item = zbus::Proxy::new(

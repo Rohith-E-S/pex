@@ -43,7 +43,8 @@ impl AudioInputRing {
     }
 
     /// Wait-free push called from the real-time capture callback.
-    /// Overwrites oldest unread data on overflow and tracks dropped count.
+    /// Overwrites oldest unread data on overflow; `drain` records exact drops.
+    /// Only the producer writes `slots` and `write_pos`, avoiding races on `read_pos`.
     pub fn push_mono(&self, sample: f32) {
         let clean = if sample.is_finite() {
             sample.clamp(-1.0, 1.0)
@@ -52,11 +53,6 @@ impl AudioInputRing {
         };
         let cap = self.slots.len();
         let w = self.write_pos.load(Ordering::Relaxed);
-        let r = self.read_pos.load(Ordering::Acquire);
-        if w.wrapping_sub(r) >= cap {
-            self.read_pos.store(r.wrapping_add(1), Ordering::Release);
-            self.dropped_samples.fetch_add(1, Ordering::Relaxed);
-        }
         self.slots[w % cap].store(clean.to_bits(), Ordering::Relaxed);
         self.write_pos.store(w.wrapping_add(1), Ordering::Release);
     }
@@ -68,32 +64,41 @@ impl AudioInputRing {
     }
 
     pub fn available(&self) -> usize {
+        // Load `read_pos` before `write_pos` so a concurrent `drain` cannot
+        // push `read_pos` past a previously loaded `write_pos` and wrap.
+        let r = self.read_pos.load(Ordering::Acquire);
         let w = self.write_pos.load(Ordering::Acquire);
-        let r = self.read_pos.load(Ordering::Relaxed);
         w.wrapping_sub(r).min(self.slots.len())
     }
 
     pub fn dropped_samples(&self) -> usize {
-        self.dropped_samples.load(Ordering::Relaxed)
+        let recorded = self.dropped_samples.load(Ordering::Acquire);
+        let r = self.read_pos.load(Ordering::Acquire);
+        let w = self.write_pos.load(Ordering::Acquire);
+        let pending_overflow = w.wrapping_sub(r).saturating_sub(self.slots.len());
+        recorded.saturating_add(pending_overflow)
     }
 
     /// Drain all currently buffered mono samples.
     pub fn drain(&self) -> Vec<f32> {
         let cap = self.slots.len();
-        let w = self.write_pos.load(Ordering::Acquire);
         let r = self.read_pos.load(Ordering::Relaxed);
-        let count = w.wrapping_sub(r).min(cap);
-        let start = if w.wrapping_sub(r) > cap {
-            w.wrapping_sub(cap)
-        } else {
-            r
-        };
+        let w = self.write_pos.load(Ordering::Acquire);
+        let pending = w.wrapping_sub(r);
+        let dropped = pending.saturating_sub(cap);
+        let count = pending.min(cap);
+        let start = if dropped > 0 { w.wrapping_sub(cap) } else { r };
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let bits = self.slots[start.wrapping_add(i) % cap].load(Ordering::Relaxed);
             out.push(f32::from_bits(bits));
         }
+        // Advance `read_pos` before recording `dropped_samples` so a concurrent
+        // reader never double-counts the overflow from this drain.
         self.read_pos.store(w, Ordering::Release);
+        if dropped > 0 {
+            self.dropped_samples.fetch_add(dropped, Ordering::Release);
+        }
         out
     }
 
@@ -174,8 +179,17 @@ impl AudioInput {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = None;
-        let (stream, rate) = build_input_stream(Arc::clone(&self.ring), Arc::clone(&self.errored))?;
-        self.errored.store(false, Ordering::Release);
+        // Clear `errored` before starting the new stream so an immediate error
+        // from the new stream is not overwritten back to false.
+        self.errored.store(false, Ordering::SeqCst);
+        let (stream, rate) =
+            match build_input_stream(Arc::clone(&self.ring), Arc::clone(&self.errored)) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.errored.store(true, Ordering::SeqCst);
+                    return Err(err);
+                }
+            };
         self.sample_rate.store(rate, Ordering::Release);
         *guard = Some(stream);
         Ok(true)
@@ -251,6 +265,22 @@ fn build_input_stream(
                 )
                 .map_err(|e| PexError::Audio(format!("failed to open i16 mic stream: {e}")))?
         }
+        SampleFormat::I32 => {
+            let ring = Arc::clone(&ring);
+            device
+                .build_input_stream(
+                    &stream_cfg,
+                    move |data: &[i32], _| {
+                        for frame in data.chunks(channels) {
+                            let sum: f64 = frame.iter().map(|&s| s as f64 / 2_147_483_648.0).sum();
+                            ring.push_mono((sum / frame.len().max(1) as f64) as f32);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| PexError::Audio(format!("failed to open i32 mic stream: {e}")))?
+        }
         SampleFormat::U16 => {
             let ring = Arc::clone(&ring);
             device
@@ -308,8 +338,22 @@ mod tests {
 
         let loud = vec![0.5f32; 300];
         ring.push_slice(&loud);
-        assert!(ring.dropped_samples() >= 44);
+        assert_eq!(ring.dropped_samples(), 44);
         assert_eq!(ring.drain().len(), 256);
+        assert_eq!(ring.dropped_samples(), 44);
+    }
+
+    #[test]
+    fn input_ring_overflow_preserves_newest_samples_in_order() {
+        let ring = AudioInputRing::new(256);
+        let samples: Vec<f32> = (0..300).map(|i| i as f32 / 300.0).collect();
+        ring.push_slice(&samples);
+        assert_eq!(ring.available(), 256);
+        assert_eq!(ring.dropped_samples(), 44);
+        let drained = ring.drain();
+        assert_eq!(drained, samples[44..]);
+        assert_eq!(ring.available(), 0);
+        assert_eq!(ring.dropped_samples(), 44);
     }
 
     #[test]

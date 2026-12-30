@@ -263,6 +263,7 @@ pub fn load_document(state: &mut StudioState, tx: &mut rune::Tx) {
         Ok(doc) if !doc.chapters.is_empty() => {
             if !is_source {
                 state.paste_text.text = target;
+                state.load_seq = super::jobs::next_load_seq();
             }
             state.message = apply_loaded_document(state, doc);
         }
@@ -301,6 +302,7 @@ pub fn load_pasted(state: &mut StudioState, _: &mut Tx) {
         state.message = "Paste or type some text to read".into();
         return;
     }
+    state.load_seq = super::jobs::next_load_seq();
     let doc = ingest::ingest_markdown("Pasted text", "Pasted text", &text);
     state.message = apply_loaded_document(state, doc);
 }
@@ -637,8 +639,11 @@ pub fn cancel_remove(state: &mut StudioState, _: &mut rune::Tx) {
 pub fn remove_model(state: &mut StudioState, id: &str) {
     if let Some(tx) = &state.job_tx {
         state.confirm_remove = None;
-        let _ = tx.send(StudioJob::Uninstall(id.to_string()));
-        state.message = format!("Removing {id}...");
+        if tx.send(StudioJob::Uninstall(id.to_string())).is_err() {
+            state.message = "Delete is unavailable (worker stopped)".into();
+        } else {
+            state.message = format!("Removing {id}...");
+        }
     } else {
         state.message = "Delete is unavailable in this window".into();
     }
@@ -838,6 +843,20 @@ pub fn cancel_remove_voice(state: &mut StudioState, _: &mut rune::Tx) {
     state.message = "Remove cancelled".into();
 }
 
+/// Whether deleting a cloned voice should reset `default_voice` for `model`.
+/// Matches `voices::cloned_owns_selection`: a clone sharing a curated id (like
+/// `"default"`) only owns the selection on its own engine.
+fn should_reset_default_voice(
+    default_voice: &str,
+    removed_id: &str,
+    removed_engine: Option<EngineKind>,
+    model: &pex_core::catalog::ModelSpec,
+) -> bool {
+    default_voice == removed_id
+        && (!model.voices.iter().any(|voice| voice == removed_id)
+            || removed_engine == Some(model.engine))
+}
+
 pub fn remove_cloned_voice(state: &mut StudioState, id: &str) {
     state.confirm_remove_voice = None;
     let mut store = match VoiceStore::load_or_default() {
@@ -848,6 +867,11 @@ pub fn remove_cloned_voice(state: &mut StudioState, id: &str) {
             return;
         }
     };
+    let removed_engine = store
+        .voices
+        .iter()
+        .find(|voice| voice.id == id)
+        .map(|voice| voice.engine);
     if !store.remove(id) {
         state.message = format!("Cloned voice '{id}' was not found");
         return;
@@ -855,11 +879,16 @@ pub fn remove_cloned_voice(state: &mut StudioState, id: &str) {
     match store.save_to(&VoiceStore::path()) {
         Ok(()) => {
             state.cloned_voices = store.voices;
-            if state.config.default_voice == id
-                && !state.config_corrupt
+            if !state.config_corrupt
                 && let Some(model) = cached_catalog()
                     .iter()
                     .find(|model| model.id == state.config.default_model)
+                && should_reset_default_voice(
+                    &state.config.default_voice,
+                    id,
+                    removed_engine,
+                    model,
+                )
                 && let Some(first) = model.voices.first()
             {
                 state.config.default_voice = first.clone();
@@ -969,5 +998,47 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_cloned_voice_respects_curated_voice_id_collision() {
+        let piper = cached_catalog()
+            .iter()
+            .find(|m| m.id == "piper-en-us-lessac")
+            .unwrap();
+        let f5 = cached_catalog()
+            .iter()
+            .find(|m| m.id == "f5-tts-fp16")
+            .unwrap();
+        // Deleting an F5 clone named "default" must not reset Piper's curated "default".
+        assert!(!should_reset_default_voice(
+            "default",
+            "default",
+            Some(EngineKind::F5Tts),
+            piper
+        ));
+        // Deleting an F5 clone while F5 is selected does reset.
+        assert!(should_reset_default_voice(
+            "my-clone",
+            "my-clone",
+            Some(EngineKind::F5Tts),
+            f5
+        ));
+    }
+
+    #[test]
+    fn remove_model_reports_stopped_worker() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        let mut state = StudioState::with_config(PexConfig::default());
+        state.job_tx = Some(tx);
+        state.confirm_remove = Some("kokoro-82m-int8".into());
+        remove_model(&mut state, "kokoro-82m-int8");
+        assert!(state.confirm_remove.is_none());
+        assert!(
+            state.message.contains("worker stopped"),
+            "{}",
+            state.message
+        );
     }
 }

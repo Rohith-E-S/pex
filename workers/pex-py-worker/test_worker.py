@@ -440,6 +440,82 @@ class WorkerInternalsTests(unittest.TestCase):
         self.assertEqual(resp["type"], "audio_chunk")
         self.assertEqual(qwen_calls[0]["instruct"], "Warm and friendly")
 
+    def test_optional_float_rejects_non_numeric_types_as_value_error(self) -> None:
+        for bad_val in ("abc", {"x": 1}, [1.0], True, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                self.worker._optional_float({"exaggeration": bad_val}, "exaggeration", 0.25, 2.0)
+
+    def test_chatterbox_lang_id_maps_names_and_bcp47(self) -> None:
+        self.assertEqual(self.worker._chatterbox_lang_id("Chinese"), "zh")
+        self.assertEqual(self.worker._chatterbox_lang_id("Spanish"), "es")
+        self.assertEqual(self.worker._chatterbox_lang_id("German"), "de")
+        self.assertEqual(self.worker._chatterbox_lang_id("Portuguese"), "pt")
+        self.assertEqual(self.worker._chatterbox_lang_id("Polish"), "pl")
+        self.assertEqual(self.worker._chatterbox_lang_id("Dutch"), "nl")
+        self.assertEqual(self.worker._chatterbox_lang_id("Swedish"), "sv")
+        self.assertEqual(self.worker._chatterbox_lang_id("Turkish"), "tr")
+        self.assertEqual(self.worker._chatterbox_lang_id("Greek"), "el")
+        self.assertEqual(self.worker._chatterbox_lang_id("Malay"), "ms")
+        self.assertEqual(self.worker._chatterbox_lang_id("zh-CN"), "zh")
+        self.assertEqual(self.worker._chatterbox_lang_id("pt_BR"), "pt")
+        self.assertEqual(self.worker._chatterbox_lang_id("fr"), "fr")
+        self.assertEqual(self.worker._chatterbox_lang_id(""), "en")
+
+    def test_synthesize_rejects_none_text_and_empty_qwen_wavs(self) -> None:
+        class _EmptyQwen:
+            def generate_custom_voice(self, **kwargs: object) -> tuple[list[list[float]], int]:
+                return [], 24000
+
+        self.worker._loaded_model = "qwen3-tts-0.6b"
+        self.worker._backend = "qwen3"
+        self.worker._engine_variant = "custom"
+        self.worker._engine = _EmptyQwen()
+        self.worker._test_mode = False
+
+        resp, pcm = self.worker._synthesize({"text": None, "speed": 1.0})
+        self.assertEqual(resp["type"], "error")
+        self.assertIn("empty", resp["message"])
+        self.assertIsNone(pcm)
+
+        resp, pcm = self.worker._synthesize({"text": "hello", "voice": "serena"})
+        self.assertEqual(resp["type"], "error")
+        self.assertIn("no audio", resp["message"])
+        self.assertIsNone(pcm)
+
+    def test_qwen_variant_switch_releases_old_engine_and_handles_failure(self) -> None:
+        events: list[str] = []
+
+        class _FakeTorch:
+            class _Cuda:
+                def is_available(self) -> bool:
+                    return True
+
+                def empty_cache(self) -> None:
+                    events.append("clear_cache")
+
+            cuda = _Cuda()
+
+        def _fake_load(variant: str, device: str, model_id: str = "") -> object:
+            events.append(f"load:{variant}")
+            self.assertIsNone(self.worker._engine)
+            raise RuntimeError("boom")
+
+        self.worker._torch = _FakeTorch()
+        self.worker._loaded_model = "qwen3-tts-1.7b"
+        self.worker._backend = "qwen3"
+        self.worker._engine = object()
+        self.worker._engine_variant = "custom"
+        orig_loader = self.worker._load_qwen_model
+        self.worker._load_qwen_model = _fake_load
+        try:
+            with self.assertRaises(RuntimeError):
+                self.worker._switch_qwen_variant("base", "cuda", "qwen3-tts-1.7b")
+        finally:
+            self.worker._load_qwen_model = orig_loader
+        self.assertEqual(events, ["clear_cache", "load:base"])
+        self.assertIsNone(self.worker._loaded_model)
+        self.assertIsNone(self.worker._engine)
+
 
 if __name__ == "__main__":
     unittest.main()

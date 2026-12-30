@@ -41,7 +41,10 @@ fetch() { # fetch <url> <dest> <expected_sha256_or_empty>
         echo "downloading $(basename "$2")"
         curl -fsSL --retry 3 "$1" -o "$2.tmp.$$"
         if [ -n "${3:-}" ]; then
-            echo "$3  $2.tmp.$$" | sha256sum -c -
+            if ! echo "$3  $2.tmp.$$" | sha256sum -c -; then
+                rm -f "$2.tmp.$$"
+                exit 1
+            fi
         elif [ "${PEX_REQUIRE_TOOL_CHECKSUMS:-0}" = "1" ]; then
             rm -f "$2.tmp.$$"
             echo "refusing unverified download for $(basename "$2") (set checksum env)" >&2

@@ -41,12 +41,38 @@ struct CachedChunks {
     rules: RulesConfig,
     burst_short_max_chars: usize,
     burst_long_window_chars: usize,
+    default_voice: String,
+    default_model: String,
+    default_speed_bits: u32,
+    hook_path: PathBuf,
     /// Stamp of the `onBeforeSpeak` hook file the chunks were planned from:
     /// (exists, modified, len) of the resolved hook path, or the zero stamp
     /// `(false, UNIX_EPOCH, 0)` when it is missing. A changed stamp (the user
     /// edited, added, or removed their hook) must recompute the chunks.
     hook_stamp: (bool, SystemTime, u64),
     chunks: Arc<Vec<String>>,
+}
+
+impl CachedChunks {
+    fn matches(
+        &self,
+        s: &StudioState,
+        source_text: &str,
+        hook_path: &Path,
+        hook_stamp: (bool, SystemTime, u64),
+    ) -> bool {
+        self.chapter_index == s.selected_chapter
+            && self.source_text == source_text
+            && self.hygiene == s.config.hygiene
+            && self.rules == s.rules
+            && self.burst_short_max_chars == s.config.burst_short_max_chars
+            && self.burst_long_window_chars == s.config.burst_long_window_chars
+            && self.default_voice == s.config.default_voice
+            && self.default_model == s.config.default_model
+            && self.default_speed_bits == s.config.default_speed.to_bits()
+            && self.hook_path == hook_path
+            && self.hook_stamp == hook_stamp
+    }
 }
 
 static CHUNK_CACHE: Mutex<Option<CachedChunks>> = Mutex::new(None);
@@ -96,13 +122,7 @@ fn chapter_chunks_with_hook(s: &StudioState, hook_path: &Path) -> Arc<Vec<String
     {
         let cache = CHUNK_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cached) = cache.as_ref()
-            && cached.chapter_index == s.selected_chapter
-            && cached.source_text == chapter.text
-            && cached.hygiene == *hygiene
-            && cached.rules == s.rules
-            && cached.burst_short_max_chars == s.config.burst_short_max_chars
-            && cached.burst_long_window_chars == s.config.burst_long_window_chars
-            && cached.hook_stamp == hook_stamp
+            && cached.matches(s, &chapter.text, hook_path, hook_stamp)
         {
             return Arc::clone(&cached.chunks);
         }
@@ -149,6 +169,10 @@ fn chapter_chunks_with_hook(s: &StudioState, hook_path: &Path) -> Arc<Vec<String
         rules: s.rules.clone(),
         burst_short_max_chars: s.config.burst_short_max_chars,
         burst_long_window_chars: s.config.burst_long_window_chars,
+        default_voice: s.config.default_voice.clone(),
+        default_model: s.config.default_model.clone(),
+        default_speed_bits: s.config.default_speed.to_bits(),
+        hook_path: hook_path.to_path_buf(),
         hook_stamp,
         chunks: Arc::clone(&chunks),
     });
@@ -824,6 +848,35 @@ pub(super) mod tests {
                 format!("Four five six. {marker} stands here."),
             ]
         );
+    }
+
+    #[test]
+    fn chunk_cache_key_includes_hook_path_and_hook_context_fields() {
+        let mut state = StudioState::with_config(pex_core::config::PexConfig::default());
+        state.document = book("# Cache key\n\nHello world.");
+        let source = state.document.chapters[0].text.clone();
+        let hook_a = PathBuf::from("/tmp/pex-hook-a.ts");
+        let hook_b = PathBuf::from("/tmp/pex-hook-b.ts");
+        let stamp = (false, UNIX_EPOCH, 0);
+        let cached = CachedChunks {
+            chapter_index: state.selected_chapter,
+            source_text: source.clone(),
+            hygiene: state.config.hygiene.clone(),
+            rules: state.rules.clone(),
+            burst_short_max_chars: state.config.burst_short_max_chars,
+            burst_long_window_chars: state.config.burst_long_window_chars,
+            default_voice: state.config.default_voice.clone(),
+            default_model: state.config.default_model.clone(),
+            default_speed_bits: state.config.default_speed.to_bits(),
+            hook_path: hook_a.clone(),
+            hook_stamp: stamp,
+            chunks: Arc::new(vec!["Hello world.".into()]),
+        };
+        assert!(cached.matches(&state, &source, &hook_a, stamp));
+        assert!(!cached.matches(&state, &source, &hook_b, stamp));
+
+        state.config.default_voice = "bf_emma".into();
+        assert!(!cached.matches(&state, &source, &hook_a, stamp));
     }
 
     #[test]

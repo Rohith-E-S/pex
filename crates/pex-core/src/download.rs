@@ -175,6 +175,10 @@ pub async fn install_model_cancellable(
             spec.engine.worker_slug().unwrap_or("python")
         )));
     }
+    validate_model_id(&spec.id)?;
+    for art in &spec.artifacts {
+        validate_artifact_filename(&art.filename)?;
+    }
     if token.is_cancelled() {
         return Err(cancelled(&spec.id));
     }
@@ -202,11 +206,15 @@ pub async fn install_model_cancellable(
             tokio::fs::create_dir_all(parent).await?;
         }
         let tmp = part_tmp_path(&dest);
-        let mut resp = client
-            .get(&art.url)
-            .send()
-            .await
-            .map_err(|e| PexError::Worker(format!("download failed for {}: {e}", art.url)))?;
+        let mut resp = tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                let _ = remove_partial_files(&dir).await;
+                return Err(cancelled(&spec.id));
+            }
+            result = client.get(&art.url).send() => result
+                .map_err(|e| PexError::Worker(format!("download failed for {}: {e}", art.url)))?,
+        };
         if !resp.status().is_success() {
             return Err(PexError::Worker(format!(
                 "HTTP {} downloading {}",
@@ -215,7 +223,17 @@ pub async fn install_model_cancellable(
             )));
         }
 
-        let mut file = tokio::fs::File::create(&tmp).await?;
+        // Remove any stale temp file or planted symlink before creating exclusively.
+        match tokio::fs::remove_file(&tmp).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .await?;
         let mut hasher = Sha256::new();
         let mut written: u64 = 0;
         let download_res: Result<()> = async {
@@ -228,6 +246,14 @@ pub async fn install_model_cancellable(
                 };
                 let Some(chunk) = chunk else { break };
                 written = written.saturating_add(chunk.len() as u64);
+                if let Some(expected_size) = art.expected_size
+                    && written > expected_size
+                {
+                    return Err(PexError::Worker(format!(
+                        "size mismatch for {}: expected {expected_size} bytes, got more than {written} bytes",
+                        art.filename
+                    )));
+                }
                 hasher.update(&chunk);
                 file.write_all(&chunk).await?;
             }
@@ -358,8 +384,37 @@ pub async fn remove_partial_files(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn validate_model_id(id: &str) -> Result<()> {
+    use std::path::Component;
+    let mut components = Path::new(id).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(PexError::Config(format!("invalid model id: {id:?}"))),
+    }
+}
+
+fn validate_artifact_filename(filename: &str) -> Result<()> {
+    use std::path::Component;
+    if filename.is_empty() {
+        return Err(PexError::Config(
+            "artifact filename must not be empty".into(),
+        ));
+    }
+    if Path::new(filename)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        Ok(())
+    } else {
+        Err(PexError::Config(format!(
+            "invalid artifact filename: {filename:?}"
+        )))
+    }
+}
+
 /// Delete a downloaded model's files. Missing directories are a no-op.
 pub fn uninstall_model(spec: &ModelSpec, models_root: &Path) -> Result<()> {
+    validate_model_id(&spec.id)?;
     let dir = spec.model_dir(models_root);
     // A planted symlink at the model dir must not redirect deletion to an
     // unrelated tree: remove the link itself, not its target.
@@ -504,5 +559,32 @@ mod tests {
         drop(job);
         assert!(registry.active_jobs().is_empty());
         assert!(registry.cancel_all().is_empty());
+    }
+
+    #[test]
+    fn path_validation_rejects_traversal_and_absolute_paths() {
+        assert!(validate_model_id("kokoro-82m-int8").is_ok());
+        for bad in ["", ".", "..", "../other", "/etc", "a/b"] {
+            assert!(validate_model_id(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert!(validate_artifact_filename("model.onnx").is_ok());
+        assert!(validate_artifact_filename("voices/af_heart.bin").is_ok());
+        for bad in ["", "/etc/passwd", "../evil", "voices/../../evil", "./a"] {
+            assert!(
+                validate_artifact_filename(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_model_refuses_traversal_model_id() {
+        let root = std::env::temp_dir().join(format!("pex-traversal-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut spec = find_model("kokoro-82m-int8").unwrap();
+        spec.id = "..".into();
+        assert!(uninstall_model(&spec, &root).is_err());
+        assert!(root.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -221,16 +221,19 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                             } else {
                                 s.error.clone()
                             };
-                            // Keep the immediate capture feedback until the daemon reports a
-                            // model, but drop the local loading state once it does.
-                            let next_loading_model = if status.loaded_model.is_some()
-                                || (s.loading_model.as_deref() != Some("selection")
-                                    && status.model_state == "unloaded")
-                            {
-                                None
-                            } else {
-                                s.loading_model.clone()
-                            };
+                            // Keep the immediate capture feedback until the read thread finishes
+                            // (even if a model is already loaded), and drop a stale model-load
+                            // spinner once the daemon reports loaded or unloaded.
+                            let next_loading_model =
+                                if s.loading_model.as_deref() == Some("selection") {
+                                    s.loading_model.clone()
+                                } else if status.loaded_model.is_some()
+                                    || status.model_state == "unloaded"
+                                {
+                                    None
+                                } else {
+                                    s.loading_model.clone()
+                                };
                             let toast_expired = s
                                 .speed_toast_until
                                 .is_some_and(|until| std::time::Instant::now() >= until);
@@ -280,19 +283,29 @@ pub fn run_overlay(socket: PathBuf, loading_model: Option<String>, args: Vec<Str
                     }
                     Ok(DaemonResponse::Ok { .. }) => {}
                     Err(_) => {
-                        failures += 1;
-                        if failures >= 12 {
-                            // ~3s of failures: surface it instead of silently
-                            // keeping the last status until connected.
-                            pill_poll.update_if(move |s, tx| {
-                                if s.error.as_deref() == Some(UNREACHABLE) {
-                                    return false;
-                                }
+                        failures = failures.saturating_add(1);
+                        let unreachable = failures >= 12;
+                        // ~3s of failures: surface it instead of silently
+                        // keeping the last status until connected. Also clear
+                        // expired speed toasts even while the daemon is down.
+                        pill_poll.update_if(move |s, tx| {
+                            let toast_expired = s
+                                .speed_toast_until
+                                .is_some_and(|until| std::time::Instant::now() >= until);
+                            let set_error = unreachable && s.error.as_deref() != Some(UNREACHABLE);
+                            if !set_error && !toast_expired {
+                                return false;
+                            }
+                            if set_error {
                                 s.error = Some(UNREACHABLE.to_string());
-                                tx.animated();
-                                true
-                            });
-                        }
+                            }
+                            if toast_expired {
+                                s.speed_toast = None;
+                                s.speed_toast_until = None;
+                            }
+                            tx.animated();
+                            true
+                        });
                     }
                 }
                 std::thread::sleep(Duration::from_millis(250));

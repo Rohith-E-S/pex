@@ -39,7 +39,11 @@ fn parse_fence(trimmed: &str) -> Option<(char, usize, &str)> {
     }
     let count = trimmed.chars().take_while(|&c| c == first).count();
     if count >= 3 {
-        Some((first, count, &trimmed[count * first.len_utf8()..]))
+        let rest = &trimmed[count * first.len_utf8()..];
+        if first == '`' && rest.contains('`') {
+            return None;
+        }
+        Some((first, count, rest))
     } else {
         None
     }
@@ -55,6 +59,9 @@ pub fn apply_default_hygiene(input: &str, cfg: &HygieneConfig) -> String {
     for line in input.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            if open_fence.is_some() && cfg.code_block_mode != CodeBlockMode::Read {
+                continue;
+            }
             if !out.is_empty() && !out.ends_with("\n\n") {
                 out.push('\n');
             }
@@ -198,9 +205,9 @@ fn collapse_urls(line: &str) -> String {
                     .chars()
                     .rev()
                     .collect();
-                let host = rest.split('/').next().unwrap_or(rest);
+                let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
                 let host_clean = host.trim_end_matches(|c: char| {
-                    matches!(c, '.' | ',' | ')' | ']' | ';' | '!' | '?')
+                    matches!(c, '.' | ',' | ')' | ']' | ';' | ':' | '!' | '?')
                 });
                 if host_clean.is_empty() {
                     format!("link{trailing_punct}")
@@ -612,5 +619,31 @@ mod tests {
         assert!(!cleaned.contains("nested()"));
         assert!(cleaned.contains("md code block skipped."));
         assert!(cleaned.contains("After."));
+    }
+
+    #[test]
+    fn hygiene_ignores_inline_triple_backticks_and_strips_query_and_fragment() {
+        let cfg = HygieneConfig::default();
+        let src = "Use ```inline``` here.\nNext paragraph with https://example.com?a=1&b=2 and https://example.org#top and https://example.net:";
+        let cleaned = apply_default_hygiene(src, &cfg);
+        assert!(cleaned.contains("Next paragraph"));
+        assert!(
+            cleaned
+                .contains("link to example.com and link to example.org and link to example.net:")
+        );
+        assert!(!cleaned.contains("?a=1"));
+        assert!(!cleaned.contains("#top"));
+        assert!(!cleaned.contains("net::"));
+    }
+
+    #[test]
+    fn hygiene_does_not_emit_extra_blank_lines_inside_skipped_code_block() {
+        let cfg = HygieneConfig {
+            code_block_mode: CodeBlockMode::Skip,
+            ..HygieneConfig::default()
+        };
+        let src = "Before.\n```rust\nline1\n\nline2\n```\nAfter.";
+        let cleaned = apply_default_hygiene(src, &cfg);
+        assert_eq!(cleaned, "Before.\nAfter.");
     }
 }

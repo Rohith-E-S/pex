@@ -241,6 +241,9 @@ fn chapter_label(s: &UiState) -> String {
 
 /// Whether the daemon is visibly working, so an unknown fraction needs a moving pill.
 fn phase_animating(s: &UiState) -> bool {
+    if s.error.is_some() {
+        return false;
+    }
     s.loading_model.is_some()
         || s.status.model_state == "loading"
         || matches!(
@@ -348,7 +351,21 @@ pub(crate) fn write_handoff(path: &Path, text: &str, chunk_index: usize) -> Resu
     }
     let payload = serde_json::json!({ "text": text, "chunk_index": chunk_index });
     let raw = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
-    std::fs::write(path, raw).map_err(|e| e.to_string())
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "studio_handoff.json".into());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
+    std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 fn spawn_studio(socket: &Path) -> Result<(), String> {
@@ -442,7 +459,12 @@ fn toggle_mute(s: &mut UiState) {
 /// Step playback speed by `delta` (clamped to 0.5–2.5×, rounded to 0.1×),
 /// showing a transient speed toast and persisting the default.
 fn step_speed(s: &mut UiState, delta: f32) {
-    let next = ((s.status.speed + delta).clamp(0.5, 2.5) * 10.0).round() / 10.0;
+    let current = if s.status.speed.is_finite() && s.status.speed > 0.0 {
+        s.status.speed
+    } else {
+        1.0
+    };
+    let next = ((current + delta).clamp(0.5, 2.5) * 10.0).round() / 10.0;
     s.status.speed = next;
     s.speed_toast = Some(format!("Speed {next:.1}×"));
     s.speed_toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
@@ -548,7 +570,13 @@ fn preview_line_text(s: &UiState) -> String {
 }
 
 fn bar_fraction(s: &UiState, phase: &PhaseProgress) -> Option<f32> {
-    if s.status.voice_state == pex_core::ipc::VoiceSessionState::Listening && !s.status.mic_muted {
+    if s.error.is_some() {
+        return None;
+    }
+    if s.status.voice_state == pex_core::ipc::VoiceSessionState::Listening
+        && !s.status.mic_muted
+        && s.status.mic_rms.is_finite()
+    {
         return Some(s.status.mic_rms.clamp(0.0, 1.0));
     }
     phase.fraction
@@ -1236,5 +1264,37 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("progress-fill").is_some());
         assert!(rt.find("progress-indeterminate").is_none());
+    }
+
+    #[test]
+    fn step_speed_guards_non_finite_and_error_suppresses_stale_bar_and_animation() {
+        let _config = SpeedConfigGuard::new();
+        let (tx, rx) = mpsc::channel();
+        let mut s = test_state();
+        s.action_tx = Some(tx);
+        s.status.speed = f32::NAN;
+        step_speed(&mut s, 0.1);
+        assert!((s.status.speed - 1.1).abs() < 1e-4, "{}", s.status.speed);
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonRequest::SetSpeed { speed }) if (speed - 1.1).abs() < 1e-4)
+        );
+
+        s.status.speed = 0.0;
+        step_speed(&mut s, -0.1);
+        assert!((s.status.speed - 0.9).abs() < 1e-4, "{}", s.status.speed);
+        assert!(rx.try_recv().is_ok());
+
+        s.status.phase = DaemonPhase::LoadingModel;
+        s.status.voice_state = pex_core::ipc::VoiceSessionState::Listening;
+        s.status.mic_rms = f32::NAN;
+        let phase = phase_progress(&s);
+        assert_eq!(bar_fraction(&s, &phase), None);
+        assert!(phase_animating(&s));
+
+        s.status.mic_rms = 0.5;
+        s.error = Some("daemon down".into());
+        let err_phase = phase_progress(&s);
+        assert_eq!(bar_fraction(&s, &err_phase), None);
+        assert!(!phase_animating(&s));
     }
 }

@@ -24,7 +24,8 @@ use pex_core::{
     ipc::{
         DaemonPhase, DaemonRequest, DaemonResponse, DaemonStatus, MAX_FRAME_BYTES, VoiceEvent,
         VoiceSessionState, WorkerRequest, WorkerResponse, f32_slice_to_le_bytes,
-        le_bytes_to_f32_vec, read_json_frame, read_raw_frame, write_json_frame, write_raw_frame,
+        le_bytes_to_f32_vec_checked, read_json_frame, read_raw_frame, write_json_frame,
+        write_raw_frame,
     },
     lifecycle::{ModelBackendLifecycle, ModelLifecycleManager, ModelState},
     voices::{VoiceProfile, VoiceStore},
@@ -56,6 +57,14 @@ struct SttWorkerHandle {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+}
+
+impl Drop for SttWorkerHandle {
+    fn drop(&mut self) {
+        signal_process_group(self.child.id(), libc::SIGKILL);
+        let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
+    }
 }
 
 const WORKER_LOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -161,6 +170,8 @@ pub fn failed_audio_dir() -> PathBuf {
     PexConfig::data_dir().join("failed-audio")
 }
 
+static FAILED_REC_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Save a failed utterance WAV (`0o600` on Unix) and prune older files beyond 20.
 fn save_failed_recording(sample_rate: u32, samples: &[f32]) -> Result<PathBuf> {
     let dir = failed_audio_dir();
@@ -170,10 +181,30 @@ fn save_failed_recording(sample_rate: u32, samples: &[f32]) -> Result<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let path = dir.join(format!("failed-{stamp}-{}.wav", std::process::id()));
-    let mut file = std::fs::File::create(&path)?;
-    chmod_best_effort(&path, 0o600);
-    write_wav_to(&mut file, sample_rate, samples)?;
+    let (path, mut file) = (0..100)
+        .find_map(|_| {
+            let id = FAILED_REC_ID.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!("failed-{stamp}-{}-{id}.wav", std::process::id()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(file) => Some(Ok((candidate, file))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(err) => Some(Err(err)),
+            }
+        })
+        .ok_or_else(|| {
+            PexError::Audio("could not create a unique failed recording file".into())
+        })??;
+    if let Err(err) = write_wav_to(&mut file, sample_rate, samples) {
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
+    }
     prune_failed_recordings(&dir, MAX_FAILED_RECORDINGS);
     Ok(path)
 }
@@ -468,7 +499,13 @@ impl WorkerProcessBackend {
                             bytes.len()
                         )))
                     } else {
-                        Ok((sample_rate, le_bytes_to_f32_vec(&bytes)))
+                        match le_bytes_to_f32_vec_checked(&bytes) {
+                            Ok(samples) => Ok((sample_rate, samples)),
+                            Err(err) => {
+                                in_flight.armed = true;
+                                Err(PexError::Worker(format!("invalid worker PCM frame: {err}")))
+                            }
+                        }
                     }
                 }
                 WorkerResponse::Error { message } => {
@@ -483,9 +520,14 @@ impl WorkerProcessBackend {
             }
         }
         .await;
+        let result_is_err = result.is_err();
+        if result_is_err && !framed_error {
+            in_flight.armed = false;
+        }
         drop(in_flight);
         match result {
             Ok((sample_rate, samples)) => {
+                drop(worker_guard);
                 let stretched = if supports_native_speed {
                     samples
                 } else {
@@ -556,6 +598,8 @@ fn signal_process_group(pid: Option<u32>, _signal: i32) {
 
 const EMBEDDED_PY_WORKER: &str = include_str!("../../../workers/pex-py-worker/worker.py");
 
+static PY_WORKER_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
 async fn build_python_worker_command(engine: EngineKind) -> Result<Command> {
     let worker_dir = PexConfig::workers_dir();
     tokio::fs::create_dir_all(&worker_dir).await?;
@@ -565,7 +609,18 @@ async fn build_python_worker_command(engine: EngineKind) -> Result<Command> {
         .map(|cur| cur != EMBEDDED_PY_WORKER)
         .unwrap_or(true);
     if needs_write {
-        tokio::fs::write(&script_path, EMBEDDED_PY_WORKER).await?;
+        // Write to a sibling temp file and rename atomically so concurrent
+        // processes cannot observe a truncated worker.py.
+        let id = PY_WORKER_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = worker_dir.join(format!("worker.py.tmp-{}-{id}", std::process::id()));
+        if let Err(err) = tokio::fs::write(&tmp_path, EMBEDDED_PY_WORKER).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(err.into());
+        }
+        if let Err(err) = tokio::fs::rename(&tmp_path, &script_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(err.into());
+        }
     }
 
     let engine_slug = engine.worker_slug().unwrap_or("default");
@@ -859,6 +914,44 @@ pub struct PexDaemon {
     _shutdown_rx: watch::Receiver<bool>,
 }
 
+#[cfg(unix)]
+fn ensure_private_socket_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(PexError::Config(format!(
+            "refusing to use socket directory {}: must be a real directory, not a symlink",
+            dir.display()
+        )));
+    }
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(PexError::Config(format!(
+            "refusing to use socket directory {}: owned by uid {}, expected {euid}",
+            dir.display(),
+            meta.uid()
+        )));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let updated = std::fs::symlink_metadata(dir)?;
+        if updated.permissions().mode() & 0o077 != 0 {
+            return Err(PexError::Config(format!(
+                "socket directory {} is not private (mode {:o})",
+                dir.display(),
+                updated.permissions().mode() & 0o777
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_socket_dir(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
 impl PexDaemon {
     pub fn new(
         config: PexConfig,
@@ -990,6 +1083,7 @@ impl PexDaemon {
     async fn poison_stt_worker(guard: &mut Option<SttWorkerHandle>) {
         if let Some(mut worker) = guard.take() {
             signal_process_group(worker.child.id(), libc::SIGKILL);
+            let _ = worker.child.start_kill();
             let _ = tokio::time::timeout(Duration::from_millis(500), worker.child.wait()).await;
         }
     }
@@ -1000,7 +1094,7 @@ impl PexDaemon {
         root: &Path,
     ) -> Result<SttWorkerHandle> {
         let worker_bin = WorkerProcessBackend::worker_path();
-        if !worker_bin.is_file() {
+        if !is_executable_file(&worker_bin) {
             return Err(PexError::Worker(format!(
                 "native worker binary not found at {}",
                 worker_bin.display()
@@ -1009,7 +1103,8 @@ impl PexDaemon {
         let mut cmd = Command::new(&worker_bin);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
         let mut child = cmd
@@ -1034,15 +1129,33 @@ impl PexDaemon {
             use_gpu: false,
             threads,
         };
-        write_json_frame(&mut stdin, &req)
+        if let Err(err) = write_json_frame(&mut stdin, &req)
             .await
-            .map_err(WorkerProcessBackend::map_worker_io)?;
+            .map_err(WorkerProcessBackend::map_worker_io)
+        {
+            signal_process_group(child.id(), libc::SIGKILL);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            return Err(err);
+        }
         let resp: WorkerResponse =
-            tokio::time::timeout(WORKER_LOAD_TIMEOUT, read_json_frame(&mut stdout))
+            match tokio::time::timeout(WORKER_LOAD_TIMEOUT, read_json_frame(&mut stdout))
                 .await
-                .map_err(|_| PexError::Worker("STT worker timed out while loading model".into()))?
-                .map_err(WorkerProcessBackend::map_worker_io)?
-                .ok_or_else(|| PexError::Worker("STT worker exited during model load".into()))?;
+                .map_err(|_| PexError::Worker("STT worker timed out while loading model".into()))
+                .and_then(|r| r.map_err(WorkerProcessBackend::map_worker_io))
+                .and_then(|opt| {
+                    opt.ok_or_else(|| {
+                        PexError::Worker("STT worker exited during model load".into())
+                    })
+                }) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    signal_process_group(child.id(), libc::SIGKILL);
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                    return Err(err);
+                }
+            };
         match resp {
             WorkerResponse::Loaded { .. } => Ok(SttWorkerHandle {
                 model_id: model.id.clone(),
@@ -1052,12 +1165,14 @@ impl PexDaemon {
             }),
             WorkerResponse::Error { message } => {
                 signal_process_group(child.id(), libc::SIGKILL);
-                let _ = child.wait().await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
                 Err(PexError::Worker(message))
             }
             other => {
                 signal_process_group(child.id(), libc::SIGKILL);
-                let _ = child.wait().await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
                 Err(PexError::Worker(format!(
                     "unexpected STT worker load response: {other:?}"
                 )))
@@ -1189,7 +1304,24 @@ impl PexDaemon {
                 }
             }
         }
-        let worker = guard.as_mut().expect("stt worker initialized");
+        // Drop guard: if this future is cancelled mid-flight after writing
+        // Transcribe, kill the STT worker synchronously so an unread transcript
+        // can never leak into the next request.
+        struct SttInFlightGuard<'a> {
+            worker: &'a mut Option<SttWorkerHandle>,
+            armed: bool,
+        }
+        impl Drop for SttInFlightGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    drop(self.worker.take());
+                }
+            }
+        }
+        let mut in_flight = SttInFlightGuard {
+            worker: &mut guard,
+            armed: false,
+        };
         let req = WorkerRequest::Transcribe {
             sample_rate: 16_000,
             pcm_f32_le_bytes: bytes.len(),
@@ -1197,6 +1329,11 @@ impl PexDaemon {
         };
         let mut framed_error = false;
         let result: Result<(String, Option<String>, u64)> = async {
+            let worker = in_flight
+                .worker
+                .as_mut()
+                .ok_or_else(|| PexError::Worker("STT worker is not running".into()))?;
+            in_flight.armed = true;
             write_json_frame(&mut worker.stdin, &req)
                 .await
                 .map_err(WorkerProcessBackend::map_worker_io)?;
@@ -1211,6 +1348,7 @@ impl PexDaemon {
             .map_err(|_| PexError::Worker("STT worker timed out while transcribing".into()))?
             .map_err(WorkerProcessBackend::map_worker_io)?
             .ok_or_else(|| PexError::Worker("STT worker exited during transcription".into()))?;
+            in_flight.armed = false;
             match resp {
                 WorkerResponse::Transcript {
                     text,
@@ -1221,12 +1359,19 @@ impl PexDaemon {
                     framed_error = true;
                     Err(PexError::Worker(message))
                 }
-                other => Err(PexError::Worker(format!(
-                    "unexpected STT worker response: {other:?}"
-                ))),
+                other => {
+                    in_flight.armed = true;
+                    Err(PexError::Worker(format!(
+                        "unexpected STT worker response: {other:?}"
+                    )))
+                }
             }
         }
         .await;
+        if result.is_err() && !framed_error {
+            in_flight.armed = false;
+        }
+        drop(in_flight);
         if result.is_err() && !framed_error {
             Self::poison_stt_worker(&mut guard).await;
         }
@@ -1347,7 +1492,12 @@ impl PexDaemon {
                         None => {
                             if let Some(mut dead) = silero_worker.take() {
                                 signal_process_group(dead.child.id(), libc::SIGKILL);
-                                let _ = dead.child.wait().await;
+                                let _ = dead.child.start_kill();
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    dead.child.wait(),
+                                )
+                                .await;
                             }
                             vad.process_frame(&frame, playback_rms)
                         }
@@ -1404,7 +1554,8 @@ impl PexDaemon {
             let _ = write_json_frame(&mut worker.stdin, &WorkerRequest::Shutdown).await;
             let _ = tokio::time::timeout(Duration::from_millis(200), worker.child.wait()).await;
             signal_process_group(worker.child.id(), libc::SIGKILL);
-            let _ = worker.child.wait().await;
+            let _ = worker.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), worker.child.wait()).await;
         }
         if we_ducked {
             self.ducked.store(false, Ordering::SeqCst);
@@ -1933,6 +2084,11 @@ impl PexDaemon {
                     // Wait briefly for any active turn to finish instead of clobbering it.
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
                     while tokio::time::Instant::now() < deadline {
+                        if *self.shutdown_tx.borrow() {
+                            return DaemonResponse::Error {
+                                message: "daemon shutting down".into(),
+                            };
+                        }
                         let audio = self.audio.snapshot().await;
                         let running = self.speech_running().await;
                         if !running && audio.playback_state == PlaybackState::Idle {
@@ -2399,10 +2555,23 @@ impl PexDaemon {
     }
 
     pub async fn serve_unix_socket(self: Arc<Self>, socket_path: &Path) -> Result<()> {
-        if let Some(parent) = socket_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+        if let Some(parent) = socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             if parent != std::env::temp_dir().as_path() {
-                chmod_best_effort(parent, 0o700);
+                // Reject pre-existing symlink before create_dir_all follows it.
+                if let Ok(meta) = std::fs::symlink_metadata(parent)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(PexError::Config(format!(
+                        "refusing to use socket directory {}: must be a real directory, not a symlink",
+                        parent.display()
+                    )));
+                }
+                tokio::fs::create_dir_all(parent).await?;
+                ensure_private_socket_dir(parent)?;
+            } else {
+                tokio::fs::create_dir_all(parent).await?;
             }
         }
         if std::fs::symlink_metadata(socket_path).is_ok() {
@@ -3517,5 +3686,85 @@ mod tests {
         let left = std::fs::read_dir(&tmp).unwrap().count();
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(left, 20);
+    }
+
+    #[tokio::test]
+    async fn http_transcriptions_accepts_over_2mib_and_rejects_over_16mib_as_json() {
+        use axum::http::StatusCode;
+        let daemon = daemon();
+        let app = crate::http::router(Arc::clone(&daemon));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        // 3 MiB exceeds Axum's default 2 MiB body limit but fits within our 16 MiB cap.
+        let pcm_3m = vec![0u8; 3 * 1024 * 1024];
+        let resp = client
+            .post(format!("http://{addr}/v1/audio/transcriptions"))
+            .header("content-type", "audio/pcm")
+            .body(pcm_3m)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 16 MiB + 2 bytes must return OpenAI-formatted JSON 413.
+        let pcm_too_big = vec![0u8; 16 * 1024 * 1024 + 2];
+        let resp = client
+            .post(format!("http://{addr}/v1/audio/transcriptions"))
+            .header("content-type", "audio/pcm")
+            .body(pcm_too_big)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let text = resp.text().await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["error"]["code"], "audio_too_large");
+
+        srv.abort();
+    }
+
+    #[test]
+    fn decode_wav_sanitizes_non_finite_float_samples() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for s in [0.5f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.25] {
+            writer.write_sample(s).unwrap();
+        }
+        writer.finalize().unwrap();
+        let (rate, samples) = crate::http::decode_wav_to_mono_f32(&cursor.into_inner()).unwrap();
+        assert_eq!(rate, 16_000);
+        assert_eq!(samples, vec![0.5, 0.0, 0.0, 0.0, -0.25]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_socket_dir_enforces_mode_and_rejects_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("pex-sockdir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let real = base.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_socket_dir(&real).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&real).unwrap().mode() & 0o777,
+            0o700
+        );
+
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = ensure_private_socket_dir(&link).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

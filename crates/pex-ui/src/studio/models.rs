@@ -256,9 +256,14 @@ fn estimate_label(model: &ModelSpec) -> String {
     }
 }
 
-/// What [`HardwareProfile::check_model_fit`] says about the recommendation, in a few words.
+/// What [`HardwareProfile::check_model_fit_with_available`] says about the recommendation, in a few words.
 fn fit_note(hardware: &HardwareProfile, model: &ModelSpec, guard_mb: u64) -> String {
-    match hardware.check_model_fit(model.estimated_ram_mb, model.estimated_vram_mb, guard_mb) {
+    match hardware.check_model_fit_with_available(
+        model.estimated_ram_mb,
+        model.estimated_vram_mb,
+        guard_mb,
+        hardware.available_ram_mb,
+    ) {
         LoadFitDecision::FitsGpu => "fits in GPU memory".to_string(),
         LoadFitDecision::FallbackCpu { .. } => "runs on CPU".to_string(),
         LoadFitDecision::InsufficientMemory { needed_mb, .. } => {
@@ -662,7 +667,7 @@ pub fn view(s: &StudioState, st: &StitchTheme) -> El {
     }
 
     if let Some(spec) = find_model(&s.config.default_model)
-        && !spec.is_installed(&models_root)
+        && !installed_ids.contains(&spec.id)
     {
         root = root.child(
                 row()

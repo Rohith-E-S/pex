@@ -388,7 +388,9 @@ fn load_onnx(
             let model = onnx_files.into_iter().next().ok_or_else(|| {
                 format!("Piper model missing: expected *.onnx in {}", dir.display())
             })?;
-            let config_path = PathBuf::from(format!("{}.json", model.display()));
+            let mut config_os = model.as_os_str().to_os_string();
+            config_os.push(".json");
+            let config_path = PathBuf::from(config_os);
             if !config_path.is_file() {
                 return Err(format!(
                     "Piper config missing: expected {}",
@@ -402,7 +404,8 @@ fn load_onnx(
             let rate = config
                 .pointer("/audio/sample_rate")
                 .and_then(serde_json::Value::as_u64)
-                .map(|r| r as u32);
+                .and_then(|r| u32::try_from(r).ok())
+                .filter(|&r| r > 0);
             (model, None, Some(config), rate)
         }
         _ => {
@@ -600,7 +603,11 @@ fn resolve_kokoro_voice_path(default_voice: &Path, voice: &str) -> Result<PathBu
     if trimmed.is_empty() || trimmed == "default" {
         return Ok(default_voice.to_path_buf());
     }
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
         return Err(format!("Invalid Kokoro voice name: {voice:?}"));
     }
     if let Some(parent) = default_voice.parent() {
@@ -641,7 +648,12 @@ fn parse_kokoro_voice_blend(voice: &str) -> Result<Vec<(String, f32)>, String> {
             }
             None => (token, 1.0),
         };
-        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.contains('\0')
+        {
             return Err(format!("Invalid Kokoro voice name: {voice:?}"));
         }
         parts.push((name.to_string(), weight));
@@ -649,9 +661,12 @@ fn parse_kokoro_voice_blend(voice: &str) -> Result<Vec<(String, f32)>, String> {
     if parts.is_empty() {
         return Ok(vec![("default".to_string(), 1.0)]);
     }
-    let sum: f32 = parts.iter().map(|(_, w)| *w).sum();
+    let sum: f64 = parts.iter().map(|(_, w)| f64::from(*w)).sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err(format!("Invalid Kokoro voice blend weights in '{voice}'"));
+    }
     for (_, w) in &mut parts {
-        *w /= sum;
+        *w = (f64::from(*w) / sum) as f32;
     }
     Ok(parts)
 }
@@ -684,6 +699,9 @@ fn append_with_crossfade(dest: &mut Vec<f32>, next: Vec<f32>, sample_rate: u32) 
 #[cfg(feature = "onnx")]
 fn append_with_pause(dest: &mut Vec<f32>, mut next: Vec<f32>, sample_rate: u32, pause_ms: u32) {
     next = trim_edge_silence(next, sample_rate);
+    if next.is_empty() {
+        return;
+    }
     if dest.is_empty() {
         *dest = next;
         return;
@@ -833,20 +851,28 @@ fn synthesize_onnx(
             let rate = config
                 .pointer("/audio/sample_rate")
                 .and_then(serde_json::Value::as_u64)
-                .unwrap_or(22_050) as u32;
+                .and_then(|r| u32::try_from(r).ok())
+                .filter(|&r| r > 0)
+                .unwrap_or(22_050);
             model.sample_rate = rate;
             let noise_scale = config
                 .pointer("/inference/noise_scale")
                 .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.667) as f32;
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.667);
             let noise_w = config
                 .pointer("/inference/noise_w")
                 .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.8) as f32;
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.8);
             let base_length_scale = config
                 .pointer("/inference/length_scale")
                 .and_then(serde_json::Value::as_f64)
-                .unwrap_or(1.0) as f32;
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0);
             let length_scale = base_length_scale / speed;
             let num_speakers = config
                 .pointer("/num_speakers")
@@ -875,7 +901,8 @@ fn synthesize_onnx(
                         .ok()
                         .or_else(|| {
                             config
-                                .pointer(&format!("/speaker_id_map/{voice}"))
+                                .get("speaker_id_map")
+                                .and_then(|m| m.get(voice))
                                 .and_then(serde_json::Value::as_i64)
                         })
                         .unwrap_or(0)
@@ -1378,10 +1405,24 @@ where
                     let energy = if samples.is_empty() {
                         0.0
                     } else {
-                        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+                        let sum_sq: f32 = samples
+                            .iter()
+                            .map(|&s| {
+                                let clean = if s.is_finite() {
+                                    s.clamp(-1.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                clean * clean
+                            })
+                            .sum();
                         (sum_sq / samples.len() as f32).sqrt()
                     };
-                    let probability = (energy * 10.0).clamp(0.0, 1.0);
+                    let probability = if energy.is_finite() {
+                        (energy * 10.0).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     (model, WorkerResponse::VadScore { probability })
                 }
                 #[cfg(feature = "onnx")]
@@ -1754,6 +1795,10 @@ mod tests {
         assert!((blend[1].1 - 0.35).abs() < 1e-5);
         assert!(parse_kokoro_voice_blend("../evil").is_err());
         assert!(parse_kokoro_voice_blend("af_heart:0").is_err());
+        assert!(parse_kokoro_voice_blend("af_heart\0bad").is_err());
+        let big = parse_kokoro_voice_blend("af_heart:1e38+af_bella:1e38").unwrap();
+        assert!((big[0].1 - 0.5).abs() < 1e-5);
+        assert!((big[1].1 - 0.5).abs() < 1e-5);
 
         assert!(natural_pause_ms("Wait...") > natural_pause_ms("Hi."));
         assert!(natural_pause_ms("Hi.") > natural_pause_ms("Hi,"));

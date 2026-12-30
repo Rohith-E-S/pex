@@ -23,6 +23,8 @@ const DAEMON_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 /// a fresh daemon connection for every property Get.
 const STATUS_CACHE_TTL: Duration = Duration::from_millis(500);
 const OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
+const MIN_RATE: f64 = 0.5;
+const MAX_RATE: f64 = 3.0;
 
 /// Map daemon phase + playback_state to an MPRIS `PlaybackStatus` value.
 fn map_playback_status(phase: &DaemonPhase, playback_state: &str) -> &'static str {
@@ -105,7 +107,14 @@ impl Player {
         request: DaemonRequest,
         emitter: &SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        let result = match self.call_daemon(request).await? {
+        let response = match self.call_daemon(request).await {
+            Ok(response) => response,
+            Err(err) => {
+                self.invalidate_and_notify(emitter).await;
+                return Err(err);
+            }
+        };
+        let result = match response {
             Some(DaemonResponse::Ok { .. }) => Ok(()),
             Some(DaemonResponse::Error { message }) => Err(fdo::Error::Failed(message)),
             Some(_) => Err(fdo::Error::Failed("unexpected daemon response".into())),
@@ -119,7 +128,7 @@ impl Player {
 
     fn cache_from_status(status: &DaemonStatus) -> CachedStatus {
         let rate = if status.speed.is_finite() && status.speed > 0.0 {
-            f64::from(status.speed)
+            f64::from(status.speed).clamp(MIN_RATE, MAX_RATE)
         } else {
             1.0
         };
@@ -197,6 +206,21 @@ impl Player {
     #[zbus(property)]
     async fn rate(&self) -> f64 {
         self.fetch_cached_status().await.rate
+    }
+
+    #[zbus(property)]
+    fn minimum_rate(&self) -> f64 {
+        MIN_RATE
+    }
+
+    #[zbus(property)]
+    fn maximum_rate(&self) -> f64 {
+        MAX_RATE
+    }
+
+    #[zbus(property)]
+    fn position(&self) -> i64 {
+        0
     }
 
     #[zbus(property)]
@@ -340,5 +364,24 @@ mod tests {
             fallback.get("xesam:title"),
             Some(&Value::from("Pex".to_owned()))
         );
+    }
+
+    #[test]
+    fn cache_from_status_clamps_rate_within_mpris_bounds() {
+        let status = DaemonStatus {
+            speed: 99.0,
+            ..DaemonStatus::default()
+        };
+        assert_eq!(Player::cache_from_status(&status).rate, MAX_RATE);
+        let slow = DaemonStatus {
+            speed: 0.01,
+            ..DaemonStatus::default()
+        };
+        assert_eq!(Player::cache_from_status(&slow).rate, MIN_RATE);
+        let nan = DaemonStatus {
+            speed: f32::NAN,
+            ..DaemonStatus::default()
+        };
+        assert_eq!(Player::cache_from_status(&nan).rate, 1.0);
     }
 }

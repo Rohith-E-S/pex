@@ -233,25 +233,13 @@ impl MoonshineStt {
                 .map_err(|e| format!("Moonshine decoder failed at step {step}: {e}"))?;
 
             let next_token = {
-                let logits_val = &outputs["logits"];
+                let logits_val = outputs
+                    .get("logits")
+                    .ok_or_else(|| "Moonshine decoder produced no 'logits' output".to_string())?;
                 let (shape, data) = logits_val
                     .try_extract_tensor::<f32>()
                     .map_err(|e| format!("Failed to extract Moonshine logits: {e}"))?;
-                let slice: &[f32] = match shape.len() {
-                    3 => {
-                        let seq_len = shape[1].max(1) as usize;
-                        let vocab = shape[2] as usize;
-                        let offset = (seq_len - 1) * vocab;
-                        data.get(offset..offset + vocab)
-                            .ok_or_else(|| "Moonshine logits slice out of bounds".to_string())?
-                    }
-                    2 => {
-                        let vocab = shape[1] as usize;
-                        data.get(..vocab)
-                            .ok_or_else(|| "Moonshine logits slice out of bounds".to_string())?
-                    }
-                    _ => return Err(format!("Unexpected Moonshine logits shape: {shape:?}")),
-                };
+                let slice = last_logits_slice(shape, data, "Moonshine")?;
                 argmax(slice).ok_or_else(|| "Empty logits vector".to_string())?
             };
 
@@ -379,7 +367,7 @@ impl SileroVadOnnx {
             ])
             .map_err(|e| format!("Silero VAD inference failed: {e}"))?;
 
-        let prob = match outputs.get("output") {
+        let raw_prob = match outputs.get("output") {
             Some(v) => v,
             None => return Err("Silero VAD missing 'output' tensor".to_string()),
         }
@@ -388,15 +376,19 @@ impl SileroVadOnnx {
         .1
         .first()
         .copied()
-        .unwrap_or(0.0)
-        .clamp(0.0, 1.0);
+        .unwrap_or(0.0);
+        let prob = if raw_prob.is_finite() {
+            raw_prob.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         if let Some(next_state) = outputs.get("stateN") {
             let data = next_state
                 .try_extract_tensor::<f32>()
                 .map_err(|e| format!("Failed to extract Silero stateN: {e}"))?
                 .1;
-            if data.len() == self.state.len() {
+            if data.len() == self.state.len() && data.iter().all(|v| v.is_finite()) {
                 self.state.copy_from_slice(data);
             }
         }
@@ -456,12 +448,43 @@ fn detect_kv_dims(decoder: &Session, model_id: &str) -> (usize, usize) {
     }
 }
 
+fn last_logits_slice<'a>(shape: &[i64], data: &'a [f32], model: &str) -> Result<&'a [f32], String> {
+    match shape.len() {
+        3 => {
+            let seq_len = usize::try_from(shape[1])
+                .map_err(|_| format!("Invalid {model} logits seq_len: {shape:?}"))?;
+            let vocab = usize::try_from(shape[2])
+                .map_err(|_| format!("Invalid {model} logits vocab: {shape:?}"))?;
+            let last = seq_len
+                .checked_sub(1)
+                .ok_or_else(|| format!("{model} logits seq_len is zero"))?;
+            let offset = last
+                .checked_mul(vocab)
+                .ok_or_else(|| format!("{model} logits offset overflow"))?;
+            let end = offset
+                .checked_add(vocab)
+                .ok_or_else(|| format!("{model} logits end overflow"))?;
+            data.get(offset..end)
+                .ok_or_else(|| format!("{model} logits slice out of bounds"))
+        }
+        2 => {
+            let vocab = usize::try_from(shape[1])
+                .map_err(|_| format!("Invalid {model} logits vocab: {shape:?}"))?;
+            data.get(..vocab)
+                .ok_or_else(|| format!("{model} logits slice out of bounds"))
+        }
+        _ => Err(format!("Unexpected {model} logits shape: {shape:?}")),
+    }
+}
+
 fn argmax(logits: &[f32]) -> Option<i64> {
-    logits
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(idx, _)| idx as i64)
+    let mut best: Option<(usize, f32)> = None;
+    for (idx, &v) in logits.iter().enumerate() {
+        if v.is_finite() && best.is_none_or(|(_, bv)| v > bv) {
+            best = Some((idx, v));
+        }
+    }
+    best.map(|(idx, _)| idx as i64)
 }
 
 /// Detect degenerate greedy repetition loops (same token 4x or 2-3 token cycle 3x).
@@ -714,7 +737,9 @@ impl SherpaCtcStt {
         let mut inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
             vec![(Cow::Borrowed(self.input_name.as_str()), x.into())];
         if let Some(len_name) = &self.length_input_name {
-            let len_t = Tensor::<i32>::from_array(([1usize], vec![n_frames as i32]))
+            let n_frames_i32 = i32::try_from(n_frames)
+                .map_err(|_| format!("CTC frame count exceeds i32::MAX: {n_frames}"))?;
+            let len_t = Tensor::<i32>::from_array(([1usize], vec![n_frames_i32]))
                 .map_err(|e| format!("Failed to build CTC length tensor: {e}"))?;
             inputs.push((Cow::Borrowed(len_name.as_str()), len_t.into()));
         }
@@ -750,8 +775,18 @@ impl SherpaCtcStt {
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("Failed to extract CTC logits: {e}"))?;
         let (out_frames, vocab_size) = match shape.len() {
-            3 => (shape[1] as usize, shape[2] as usize),
-            2 => (shape[0] as usize, shape[1] as usize),
+            3 => (
+                usize::try_from(shape[1])
+                    .map_err(|_| format!("Invalid CTC logits shape: {shape:?}"))?,
+                usize::try_from(shape[2])
+                    .map_err(|_| format!("Invalid CTC logits shape: {shape:?}"))?,
+            ),
+            2 => (
+                usize::try_from(shape[0])
+                    .map_err(|_| format!("Invalid CTC logits shape: {shape:?}"))?,
+                usize::try_from(shape[1])
+                    .map_err(|_| format!("Invalid CTC logits shape: {shape:?}"))?,
+            ),
             _ => return Err(format!("Unexpected CTC logits shape: {shape:?}")),
         };
         Ok(crate::fbank::ctc_greedy_decode(
@@ -980,25 +1015,13 @@ impl WhisperOnnxStt {
                 .map_err(|e| format!("Whisper decoder failed at step {step}: {e}"))?;
 
             let next_token = {
-                let logits_val = &outputs["logits"];
+                let logits_val = outputs
+                    .get("logits")
+                    .ok_or_else(|| "Whisper decoder produced no 'logits' output".to_string())?;
                 let (shape, data) = logits_val
                     .try_extract_tensor::<f32>()
                     .map_err(|e| format!("Failed to extract Whisper logits: {e}"))?;
-                let slice: &[f32] = match shape.len() {
-                    3 => {
-                        let seq_len = shape[1].max(1) as usize;
-                        let vocab = shape[2] as usize;
-                        let offset = (seq_len - 1) * vocab;
-                        data.get(offset..offset + vocab)
-                            .ok_or_else(|| "Whisper logits slice out of bounds".to_string())?
-                    }
-                    2 => {
-                        let vocab = shape[1] as usize;
-                        data.get(..vocab)
-                            .ok_or_else(|| "Whisper logits slice out of bounds".to_string())?
-                    }
-                    _ => return Err(format!("Unexpected Whisper logits shape: {shape:?}")),
-                };
+                let slice = last_logits_slice(shape, data, "Whisper")?;
                 argmax(slice).ok_or_else(|| "Empty Whisper logits vector".to_string())?
             };
             if next_token == self.eos_token {
@@ -1015,6 +1038,13 @@ impl WhisperOnnxStt {
                     next_decoder_kv.push(val);
                 }
             }
+            if next_decoder_kv.len() != self.decoder_kv_inputs.len() {
+                return Err(format!(
+                    "Whisper decoder KV output count mismatch: got {}, expected {}",
+                    next_decoder_kv.len(),
+                    self.decoder_kv_inputs.len()
+                ));
+            }
             decoder_kv_cache = next_decoder_kv;
             if step == 0 {
                 let mut enc_kv = Vec::with_capacity(self.encoder_kv_outputs.len());
@@ -1022,6 +1052,13 @@ impl WhisperOnnxStt {
                     if let Some(val) = outputs.remove(name.as_str()) {
                         enc_kv.push(val);
                     }
+                }
+                if enc_kv.len() != self.encoder_kv_inputs.len() {
+                    return Err(format!(
+                        "Whisper encoder KV output count mismatch: got {}, expected {}",
+                        enc_kv.len(),
+                        self.encoder_kv_inputs.len()
+                    ));
                 }
                 encoder_kv_cache = enc_kv;
             }
@@ -1051,5 +1088,23 @@ mod tests {
         assert!(is_stuck_repeating(&[4, 9, 4, 9, 4, 9]));
         assert!(is_stuck_repeating(&[1, 2, 3, 1, 2, 3, 1, 2, 3]));
         assert!(!is_stuck_repeating(&[1, 2, 1, 2, 3]));
+    }
+
+    #[test]
+    fn argmax_ignores_nans() {
+        assert_eq!(argmax(&[f32::NAN, 0.1, 2.5, f32::NEG_INFINITY]), Some(2));
+        assert_eq!(argmax(&[f32::NAN, f32::NAN]), None);
+    }
+
+    #[test]
+    fn last_logits_slice_rejects_invalid_shapes() {
+        let data = [1.0f32, 2.0, 3.0, 4.0];
+        assert_eq!(
+            last_logits_slice(&[1, 2, 2], &data, "test").unwrap(),
+            &[3.0, 4.0]
+        );
+        assert!(last_logits_slice(&[1, 0, 2], &data, "test").is_err());
+        assert!(last_logits_slice(&[1, -1, 2], &data, "test").is_err());
+        assert!(last_logits_slice(&[1, 2, -2], &data, "test").is_err());
     }
 }

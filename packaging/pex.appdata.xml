@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- AppStream metainfo for Pex. Shipped in the AppImage; appimagetool is run with
-     appstream validation disabled (see scripts/build-appimage.sh), so this file is
-     data for software centers rather than a build-time validation gate. -->
+<!-- AppStream metainfo for Pex. Shipped in the AppImage and validated by
+     appstreamcli in CI and release workflows (see .github/workflows/ci.yml
+     and .github/workflows/release.yml). -->
 <component type="desktop-application">
   <id>io.github.rohith_e_s.pex</id>
   <name>Pex</name>

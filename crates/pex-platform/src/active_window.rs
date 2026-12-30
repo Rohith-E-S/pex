@@ -158,6 +158,10 @@ async fn output(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&result.stdout).trim().to_owned())
 }
 
+fn valid_window_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('-')
+}
+
 fn is_kde_session() -> bool {
     std::env::var_os("KDE_FULL_SESSION").is_some()
         || std::env::var("XDG_CURRENT_DESKTOP")
@@ -197,6 +201,7 @@ pub async fn detect_active_app() -> Option<ActiveAppInfo> {
     }
     if is_kde_session()
         && let Some(id) = output("kdotool", &["getactivewindow"]).await
+        && valid_window_id(&id)
         && let Some(class) = output("kdotool", &["getwindowclassname", &id]).await
     {
         let title = output("kdotool", &["getwindowname", &id])
@@ -210,6 +215,9 @@ pub async fn detect_active_app() -> Option<ActiveAppInfo> {
     // window, which could bypass the terminal guard and send SIGINT via Ctrl+C.
     if should_use_xdotool(is_wayland(), std::env::var_os("DISPLAY").is_some()) {
         let id = output("xdotool", &["getactivewindow"]).await?;
+        if !valid_window_id(&id) {
+            return None;
+        }
         let class = output("xdotool", &["getwindowclassname", &id]).await?;
         let title = output("xdotool", &["getwindowname", &id])
             .await

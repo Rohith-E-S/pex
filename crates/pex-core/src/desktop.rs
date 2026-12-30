@@ -11,10 +11,27 @@ use crate::{Result, config::PexConfig};
 /// (whitespace or shell-reserved characters).
 pub fn desktop_exec_token(exe: &str) -> String {
     let escaped = exe.replace('%', "%%");
-    if !escaped
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '$' | '`'))
-    {
+    if !escaped.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '\\'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '$'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
+                    | '`'
+            )
+    }) {
         return escaped;
     }
     let mut quoted = String::with_capacity(escaped.len() + 2);
@@ -67,6 +84,12 @@ Exec={token} stop\n"
 /// Never falls back to `.`: writing `./applications` into the cwd would
 /// silently install the launcher wherever the caller happened to run.
 pub fn install_desktop_launcher(pex_exe: &std::path::Path) -> Result<std::path::PathBuf> {
+    let exe_str = pex_exe.to_string_lossy();
+    if exe_str.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+        return Err(crate::PexError::Config(
+            "executable path must not contain control newlines or NUL bytes".into(),
+        ));
+    }
     let apps_dir = PexConfig::desktop_applications_dir()?;
     std::fs::create_dir_all(&apps_dir)?;
     let desktop_path = apps_dir.join("pex.desktop");
@@ -85,6 +108,16 @@ mod tests {
         assert_eq!(desktop_exec_token("/home/a b/pex"), "\"/home/a b/pex\"");
         assert_eq!(desktop_exec_token("/home/$x/pex"), "\"/home/\\$x/pex\"");
         assert_eq!(desktop_exec_token("/home/a%b/pex"), "/home/a%%b/pex");
+        assert_eq!(desktop_exec_token("/home/a&b/pex"), "\"/home/a&b/pex\"");
+        assert_eq!(desktop_exec_token("/home/a(1)/pex"), "\"/home/a(1)/pex\"");
+        assert_eq!(desktop_exec_token("/home/a'b/pex"), "\"/home/a'b/pex\"");
+    }
+
+    #[test]
+    fn install_desktop_launcher_rejects_newline_injection() {
+        let err = install_desktop_launcher(std::path::Path::new("/tmp/pex\nExec=/bin/sh"))
+            .expect_err("newline in path must be rejected");
+        assert!(err.to_string().contains("control newlines"), "{err}");
     }
 
     #[test]

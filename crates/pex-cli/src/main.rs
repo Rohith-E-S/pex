@@ -442,13 +442,13 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                     tokio::select! {
                         result = serving => result.context("serving daemon socket")?,
                         result = serving_http => result.context("serving HTTP API")?,
-                        result = tokio::signal::ctrl_c() => result.context("waiting for shutdown signal")?,
+                        result = wait_for_shutdown_signal() => result.context("waiting for shutdown signal")?,
                     }
                 }
                 None => {
                     tokio::select! {
                         result = serving => result.context("serving daemon socket")?,
-                        result = tokio::signal::ctrl_c() => result.context("waiting for shutdown signal")?,
+                        result = wait_for_shutdown_signal() => result.context("waiting for shutdown signal")?,
                     }
                 }
             }
@@ -496,7 +496,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             tokio::select! {
                 result = serving_http => result.context("serving HTTP speech API")?,
                 result = serving_uds => result.context("serving daemon socket")?,
-                result = tokio::signal::ctrl_c() => result.context("waiting for shutdown signal")?,
+                result = wait_for_shutdown_signal() => result.context("waiting for shutdown signal")?,
             }
             Ok(())
         }
@@ -683,9 +683,16 @@ async fn run(command: Commands) -> anyhow::Result<()> {
         } => run_listen(socket, test_synth, !no_autostart).await,
         Commands::Transcribe {
             path,
-            http: _,
+            http,
             test_synth,
-        } => run_transcribe(&path, test_synth).await,
+        } => {
+            if let Some(addr) = http {
+                bail!(
+                    "--http ({addr}) is not yet supported by `pex transcribe`; omit --http to run local STT or POST directly to http://{addr}/v1/audio/transcriptions"
+                );
+            }
+            run_transcribe(&path, test_synth).await
+        }
         Commands::Voice {
             socket,
             test_synth,
@@ -743,6 +750,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
             // clobber a corrupt-but-recoverable config when fixing the default.
             let mut config = PexConfig::load_or_default()
                 .context("loading Pex configuration to update the default model")?;
+            let mut config_changed = false;
             if config.default_model == model.id {
                 match pex_core::catalog::installed_models_of_kind(
                     &PexConfig::models_dir(),
@@ -752,7 +760,7 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                 {
                     Some(next) => {
                         config.default_model = next.id.clone();
-                        config.save_to(&PexConfig::config_path())?;
+                        config_changed = true;
                         println!(
                             "Default model was {}, now defaulting to {}",
                             model.id, next.id
@@ -763,6 +771,25 @@ async fn run(command: Commands) -> anyhow::Result<()> {
                         model.id
                     ),
                 }
+            }
+            if config.default_stt_model.as_deref() == Some(model.id.as_str()) {
+                let next_stt = pex_core::catalog::installed_models_of_kind(
+                    &PexConfig::models_dir(),
+                    pex_core::catalog::ModelKind::Stt,
+                )
+                .first()
+                .map(|m| m.id.clone());
+                config.default_stt_model = next_stt.clone();
+                config_changed = true;
+                match next_stt {
+                    Some(id) => {
+                        println!("Default STT model was {}, now defaulting to {id}", model.id)
+                    }
+                    None => println!("Cleared default STT model ({} was removed)", model.id),
+                }
+            }
+            if config_changed {
+                config.save_to(&PexConfig::config_path())?;
             }
             Ok(())
         }
@@ -840,18 +867,19 @@ async fn run_listen(
 const MAX_TRANSCRIBE_WAV_BYTES: u64 = 64 * 1024 * 1024;
 
 async fn run_transcribe(path: &Path, test_synth: bool) -> anyhow::Result<()> {
-    let meta =
-        std::fs::metadata(path).with_context(|| format!("stat audio file {}", path.display()))?;
-    if meta.len() > MAX_TRANSCRIBE_WAV_BYTES {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("opening audio file {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TRANSCRIBE_WAV_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading audio file {}", path.display()))?;
+    if bytes.len() as u64 > MAX_TRANSCRIBE_WAV_BYTES {
         bail!(
-            "audio file {} is {} bytes, exceeding the {} MiB limit",
+            "audio file {} exceeds the {} MiB limit",
             path.display(),
-            meta.len(),
             MAX_TRANSCRIBE_WAV_BYTES / (1024 * 1024)
         );
     }
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading audio file {}", path.display()))?;
     let mut reader = hound::WavReader::new(std::io::Cursor::new(&bytes))
         .with_context(|| format!("decoding WAV file {}", path.display()))?;
     let spec = reader.spec();
@@ -859,6 +887,7 @@ async fn run_transcribe(path: &Path, test_synth: bool) -> anyhow::Result<()> {
     let raw: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader
             .samples::<f32>()
+            .map(|s| s.map(|v| if v.is_finite() { v } else { 0.0 }))
             .collect::<Result<Vec<_>, _>>()
             .context("reading float WAV samples")?,
         hound::SampleFormat::Int => {
@@ -884,11 +913,11 @@ async fn run_transcribe(path: &Path, test_synth: bool) -> anyhow::Result<()> {
     };
     let config = PexConfig::load_or_default().context("loading Pex configuration")?;
     let daemon = PexDaemon::new(config, HardwareProfile::detect(), true, test_synth);
-    let (text, _lang, _ms) = daemon
+    let result = daemon
         .transcribe_pcm(spec.sample_rate.max(1), &mono, None)
-        .await
-        .context("transcribing audio")?;
+        .await;
     let _ = daemon.handle_request(DaemonRequest::ShutdownDaemon).await;
+    let (text, _lang, _ms) = result.context("transcribing audio")?;
     println!("{text}");
     Ok(())
 }
@@ -922,30 +951,43 @@ async fn run_voice_loop(
             break;
         }
         if trimmed == "/interrupt" {
-            let _ = send_simple(Some(socket.clone()), DaemonRequest::Interrupt).await;
+            if let Err(err) = send_simple(Some(socket.clone()), DaemonRequest::Interrupt).await {
+                eprintln!("interrupt error: {err}");
+            }
             continue;
         }
         if trimmed == "/mute" {
-            let _ = send_simple(
+            if let Err(err) = send_simple(
                 Some(socket.clone()),
                 DaemonRequest::SetMicMuted { muted: true },
             )
-            .await;
+            .await
+            {
+                eprintln!("mute error: {err}");
+            }
             continue;
         }
         if trimmed == "/unmute" {
-            let _ = send_simple(
+            if let Err(err) = send_simple(
                 Some(socket.clone()),
                 DaemonRequest::SetMicMuted { muted: false },
             )
-            .await;
+            .await
+            {
+                eprintln!("unmute error: {err}");
+            }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("/speed ") {
-            if let Ok(speed) = rest.trim().parse::<f32>() {
-                let _ = send_simple(Some(socket.clone()), DaemonRequest::SetSpeed { speed }).await;
-            } else {
-                eprintln!("invalid speed value: {rest}");
+            match parse_speed(rest.trim()) {
+                Ok(speed) => {
+                    if let Err(err) =
+                        send_simple(Some(socket.clone()), DaemonRequest::SetSpeed { speed }).await
+                    {
+                        eprintln!("speed error: {err}");
+                    }
+                }
+                Err(msg) => eprintln!("{msg}"),
             }
             continue;
         }
@@ -1264,7 +1306,7 @@ fn spawn_ui(socket: &Path, loading: Option<&str>, studio: bool) -> anyhow::Resul
     let ui_bin = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|p| p.join("pex-ui")))
-        .filter(|p| p.is_file())
+        .filter(|p| is_executable_file(p))
         .or_else(|| find_in_path("pex-ui"))
         .ok_or_else(|| anyhow!("pex-ui binary not found beside pex or on PATH"))?;
     let mut cmd = ProcessCommand::new(ui_bin);
@@ -1551,6 +1593,9 @@ async fn run_setup(
         _ => "kokoro-82m-fp16".to_string(),
     });
     let tts_spec = find_model(&tts_id).ok_or_else(|| anyhow!("unknown model id: {tts_id}"))?;
+    if tts_spec.kind != pex_core::catalog::ModelKind::Tts {
+        bail!("model '{tts_id}' is not a TTS model (see `pex models list`)");
+    }
     println!(
         "Detected hardware: {} ({} cores, {} MB free RAM, GPU: {})",
         hardware.tier, hardware.cpu_cores, hardware.available_ram_mb, hardware.gpu_backend
@@ -1585,6 +1630,9 @@ async fn run_setup(
             }
         };
         let stt_spec = find_model(&stt_id).ok_or_else(|| anyhow!("unknown STT model: {stt_id}"))?;
+        if stt_spec.kind != pex_core::catalog::ModelKind::Stt {
+            bail!("model '{stt_id}' is not an STT model (see `pex models list`)");
+        }
         if stt_spec.amd_cpu_only
             && hardware
                 .gpu_backend
@@ -1713,8 +1761,11 @@ fn apply_config_key(config: &mut PexConfig, key: &str, value: &str) -> anyhow::R
             config.default_stt_model = if value.eq_ignore_ascii_case("none") || value.is_empty() {
                 None
             } else {
-                if find_model(value).is_none() {
+                let Some(spec) = find_model(value) else {
                     bail!("unknown STT model id: {value} (see `pex models list`)");
+                };
+                if spec.kind != pex_core::catalog::ModelKind::Stt {
+                    bail!("model '{value}' is not an STT model (see `pex models list`)");
                 }
                 Some(value.to_string())
             };
@@ -2230,7 +2281,11 @@ fn doctor(json: bool, bench: bool) -> anyhow::Result<()> {
         .ok()
         .map(|it| {
             it.filter_map(Result::ok)
-                .filter(|e| e.path().extension().is_some_and(|x| x == "wav"))
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("wav"))
+                })
                 .count()
         })
         .unwrap_or(0);
@@ -2457,10 +2512,41 @@ fn tier_short(tier: HardwareTier) -> &'static str {
     }
 }
 
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn find_in_path(binary: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| dir.join(binary))
-        .find(|path| path.is_file())
+        .find(|path| is_executable_file(path))
 }
 
 /// Where an auto-started daemon's stdout/stderr go (was: discarded, making
@@ -2472,12 +2558,20 @@ fn daemon_log_path() -> PathBuf {
 fn open_log_file(path: &Path) -> Option<std::fs::File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .ok()
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).ok()
 }
 
 /// Connect to the daemon, starting it when allowed and it is not running.
@@ -2812,6 +2906,25 @@ mod tests {
         assert!(cfg.default_stt_model.is_none());
         assert!(apply_config_key(&mut cfg, "duck_gain", "2.5").is_err());
         assert!(apply_config_key(&mut cfg, "defualt_model", "x").is_err());
+        assert!(
+            apply_config_key(&mut cfg, "default_stt_model", "kokoro-82m-int8")
+                .unwrap_err()
+                .to_string()
+                .contains("not an STT model")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_executable_file_checks_mode_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("pex-cli-exec-test-{}", std::process::id()));
+        std::fs::write(&base, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&base));
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&base));
+        let _ = std::fs::remove_file(&base);
     }
 
     #[test]

@@ -162,6 +162,7 @@ impl HardwareProfile {
         if self.unified_memory {
             let needed_with_floor = required_vram_mb
                 .unwrap_or(required_ram_mb)
+                .max(required_ram_mb)
                 .saturating_add(unified_floor_mb);
             if required_vram_mb.is_some() && live_avail_ram >= needed_with_floor {
                 return match self.gpu_backend {
@@ -522,5 +523,22 @@ mod tests {
             classify_tier(65536, false, GpuBackend::Cuda, Some(24576)),
             HardwareTier::Tier3WorkstationGpu
         );
+    }
+
+    #[test]
+    fn unified_memory_gpu_check_respects_ram_when_higher_than_vram() {
+        let profile = HardwareProfile {
+            cpu_cores: 8,
+            total_ram_mb: 16384,
+            available_ram_mb: 4400,
+            unified_memory: true,
+            gpu_backend: GpuBackend::AppleSiliconLinux,
+            total_vram_mb: Some(16384),
+            free_vram_mb: None,
+            tier: HardwareTier::Tier1EntryGpu,
+        };
+        // Cohere-like model: RAM 1900 > VRAM 1800, floor 2560 -> needs 4460 MB total.
+        let decision = profile.check_model_fit_with_available(1900, Some(1800), 2560, 4400);
+        assert!(matches!(decision, LoadFitDecision::FallbackCpu { .. }));
     }
 }

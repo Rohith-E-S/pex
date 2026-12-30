@@ -43,7 +43,11 @@ def _init_protocol_writer() -> None:
         os.dup2(2, 1)
     except OSError:
         pass
-    _protocol_writer = os.fdopen(saved_fd, "wb")
+    try:
+        _protocol_writer = os.fdopen(saved_fd, "wb")
+    except OSError:
+        os.close(saved_fd)
+        _protocol_writer = sys.stdout.buffer
 
 
 def _read_exact(stream: Any, size: int, *, allow_clean_eof: bool = False) -> bytes | None:
@@ -172,7 +176,7 @@ def _load_model(request: dict[str, Any]) -> dict[str, Any]:
     # A failed load (including an unsupported model id) must leave nothing
     # loaded; otherwise a later synthesize would silently use the old engine.
     _unload()
-    model_id = str(request.get("model_id", ""))
+    model_id = str(request.get("model_id") or "")
     use_gpu = bool(request.get("use_gpu", False))
     target = _engine_for_model(model_id)
     if target is None:
@@ -216,9 +220,10 @@ def _load_model(request: dict[str, Any]) -> dict[str, Any]:
                 _engine_variant = "turbo"
             rate = int(getattr(_engine, "sr", SAMPLE_RATE))
         else:
-            if "voicedesign" in model_id.lower():
+            model_id_lower = model_id.lower()
+            if "voicedesign" in model_id_lower:
                 _engine_variant = "voicedesign"
-            elif bool(request.get("reference_audio")) or "base" in model_id or "clone" in model_id:
+            elif bool(request.get("reference_audio")) or "base" in model_id_lower or "clone" in model_id_lower:
                 _engine_variant = "base"
             else:
                 _engine_variant = "custom"
@@ -254,6 +259,8 @@ def _reference_seed(reference: Any) -> bytes:
     if isinstance(reference, bytes):
         return reference
     value = os.fspath(reference) if isinstance(reference, os.PathLike) else str(reference)
+    if not os.path.isfile(value):
+        return value.encode("utf-8", errors="replace")
     try:
         with open(value, "rb") as source:
             data = source.read(MAX_REFERENCE_BYTES + 1)
@@ -355,10 +362,90 @@ def _optional_float(request: dict[str, Any], key: str, low: float, high: float) 
         return None
     if isinstance(raw, bool):
         raise ValueError(f"{key} must be a finite number")
-    value = float(raw)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a finite number") from None
     if not math.isfinite(value) or value < low or value > high:
         raise ValueError(f"{key} must be in [{low}, {high}], got {value}")
     return value
+
+
+_CHATTERBOX_LANG_IDS: dict[str, str] = {
+    "arabic": "ar",
+    "chinese": "zh",
+    "mandarin": "zh",
+    "danish": "da",
+    "dutch": "nl",
+    "english": "en",
+    "finnish": "fi",
+    "french": "fr",
+    "german": "de",
+    "greek": "el",
+    "hebrew": "he",
+    "hindi": "hi",
+    "italian": "it",
+    "japanese": "ja",
+    "korean": "ko",
+    "malay": "ms",
+    "norwegian": "no",
+    "polish": "pl",
+    "portuguese": "pt",
+    "russian": "ru",
+    "spanish": "es",
+    "swahili": "sw",
+    "swedish": "sv",
+    "turkish": "tr",
+}
+
+
+def _chatterbox_lang_id(language: str) -> str:
+    norm = language.strip().lower()
+    if not norm:
+        return "en"
+    if norm in _CHATTERBOX_LANG_IDS:
+        return _CHATTERBOX_LANG_IDS[norm]
+    base = norm.replace("_", "-").split("-", 1)[0]
+    if base in _CHATTERBOX_LANG_IDS:
+        return _CHATTERBOX_LANG_IDS[base]
+    if len(base) == 2 and base.isalpha():
+        return base
+    return "en"
+
+
+def _clear_torch_cache() -> None:
+    if _torch is not None:
+        try:
+            if _torch.cuda.is_available():
+                _torch.cuda.empty_cache()
+        except Exception as exc:  # noqa: BLE001 - CUDA may be unavailable or partially initialized.
+            print(f"torch CUDA cache cleanup failed: {exc}", file=sys.stderr)
+        mps = getattr(getattr(_torch, "backends", None), "mps", None)
+        if mps is not None:
+            try:
+                if mps.is_available() and callable(getattr(getattr(_torch, "mps", None), "empty_cache", None)):
+                    _torch.mps.empty_cache()
+            except Exception as exc:  # noqa: BLE001 - MPS may be unavailable or partially initialized.
+                print(f"torch MPS cache cleanup failed: {exc}", file=sys.stderr)
+
+
+def _switch_qwen_variant(target_variant: str, device: str, model_id: str) -> None:
+    global _loaded_model, _backend, _engine, _engine_variant
+    # Release the previous variant before loading the replacement so two
+    # full Qwen3 models do not coexist in GPU VRAM.
+    _engine = None
+    _engine_variant = None
+    gc.collect()
+    _clear_torch_cache()
+    try:
+        _engine = _load_qwen_model(target_variant, device, model_id=model_id)
+        _engine_variant = target_variant
+    except Exception:
+        _loaded_model = None
+        _backend = None
+        _engine = None
+        _engine_variant = None
+        raise
 
 
 def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
@@ -371,7 +458,8 @@ def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
         except ValueError as exc:
             return {"type": "error", "message": str(exc)}, None
         return _audio_response(SAMPLE_RATE, pcm)
-    text = str(request.get("text", "")).strip()
+    raw_text = request.get("text")
+    text = raw_text.strip() if isinstance(raw_text, str) else ""
     if not text:
         return {"type": "error", "message": "text must not be empty"}, None
     try:
@@ -403,8 +491,7 @@ def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
                 "temperature": temperature,
             }
             if _engine_variant == "multilingual":
-                lang_id = language[:2].lower() if len(language) >= 2 else "en"
-                raw_kwargs["language_id"] = lang_id
+                raw_kwargs["language_id"] = _chatterbox_lang_id(language)
             kwargs = _accepted_kwargs(_engine.generate, raw_kwargs)
             wav = _engine.generate(text, **kwargs)
             sr = int(getattr(_engine, "sr", SAMPLE_RATE))
@@ -420,8 +507,7 @@ def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
                 wavs, sr = _engine.generate_voice_design(**vd_kwargs)
             elif ref_audio:
                 if _engine_variant != "base":
-                    _engine = _load_qwen_model("base", device, model_id=model_id)
-                    _engine_variant = "base"
+                    _switch_qwen_variant("base", device, model_id)
                 clone_kwargs: dict[str, Any] = {
                     "text": text,
                     "language": language,
@@ -433,8 +519,7 @@ def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
                 wavs, sr = _engine.generate_voice_clone(**clone_kwargs)
             else:
                 if _engine_variant != "custom":
-                    _engine = _load_qwen_model("custom", device, model_id=model_id)
-                    _engine_variant = "custom"
+                    _switch_qwen_variant("custom", device, model_id)
                 speaker = str(request.get("voice") or "default")
                 cv_kwargs = _accepted_kwargs(
                     _engine.generate_custom_voice,
@@ -446,7 +531,12 @@ def _synthesize(request: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
                     },
                 )
                 wavs, sr = _engine.generate_custom_voice(**cv_kwargs)
-            wav = wavs[0] if isinstance(wavs, (list, tuple)) else wavs
+            if isinstance(wavs, (list, tuple)):
+                if not wavs:
+                    return {"type": "error", "message": "Qwen3 engine returned no audio"}, None
+                wav = wavs[0]
+            else:
+                wav = wavs
             return _audio_response(int(sr), _waveform_to_f32_le(wav))
     return {"type": "error", "message": f"Unknown active backend: {_backend}"}, None
 
@@ -460,19 +550,7 @@ def _unload() -> None:
     _load_options = {}
     _test_mode = False
     gc.collect()
-    if _torch is not None:
-        try:
-            if _torch.cuda.is_available():
-                _torch.cuda.empty_cache()
-        except Exception as exc:  # noqa: BLE001 - CUDA may be unavailable or partially initialized.
-            print(f"torch CUDA cache cleanup failed: {exc}", file=sys.stderr)
-        mps = getattr(getattr(_torch, "backends", None), "mps", None)
-        if mps is not None:
-            try:
-                if mps.is_available() and callable(getattr(getattr(_torch, "mps", None), "empty_cache", None)):
-                    _torch.mps.empty_cache()
-            except Exception as exc:  # noqa: BLE001 - MPS may be unavailable or partially initialized.
-                print(f"torch MPS cache cleanup failed: {exc}", file=sys.stderr)
+    _clear_torch_cache()
 
 
 def main() -> int:

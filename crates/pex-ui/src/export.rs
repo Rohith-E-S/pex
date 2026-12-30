@@ -38,9 +38,10 @@ pub struct ExportJob {
     /// Bytes of chapter text handed to `pex synth`; the only progress signal there is.
     source_bytes: u64,
     started: Instant,
-    /// The last [`STDERR_TAIL_BYTES`] of the child's stderr, drained by a reader thread
-    /// so a chatty synthesizer cannot block on a full pipe.
-    stderr_buf: Arc<Mutex<String>>,
+    /// The last [`STDERR_TAIL_BYTES`] of the child's stderr, drained as raw bytes by a
+    /// reader thread so a chatty synthesizer cannot block on a full pipe and multi-byte
+    /// UTF-8 sequences split across reads are never corrupted.
+    stderr_buf: Arc<Mutex<Vec<u8>>>,
     stderr_thread: Option<std::thread::JoinHandle<()>>,
     finished: bool,
     /// The first terminal outcome, replayed by later `poll()` calls (the temp file
@@ -77,6 +78,16 @@ impl ExportJob {
         destination: Option<PathBuf>,
     ) -> Result<Self, String> {
         let pex = find_pex_binary().ok_or_else(|| "pex executable not found".to_string())?;
+        Self::start_with_binary(&pex, title, text, format, destination)
+    }
+
+    fn start_with_binary(
+        pex: &std::path::Path,
+        title: &str,
+        text: &str,
+        format: &str,
+        destination: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let (input, temp_output, output) = output_paths(title, text, format, destination)?;
         let mut command = std::process::Command::new(pex);
         command
@@ -95,7 +106,13 @@ impl ExportJob {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let child = command.spawn().map_err(|error| error.to_string())?;
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = std::fs::remove_file(&input);
+                return Err(error.to_string());
+            }
+        };
         Ok(Self::from_child(
             child,
             input,
@@ -117,7 +134,7 @@ impl ExportJob {
                 let (buf, handle) = spawn_stderr_reader(stderr);
                 (buf, Some(handle))
             }
-            None => (Arc::new(Mutex::new(String::new())), None),
+            None => (Arc::new(Mutex::new(Vec::new())), None),
         };
         Self {
             child,
@@ -242,15 +259,32 @@ impl ExportJob {
 
     fn stderr(&mut self) -> String {
         self.join_stderr();
-        let text = self
+        let bytes = self
             .stderr_buf
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let text = String::from_utf8_lossy(&bytes);
         match text.trim() {
             "" => "pex synth failed".to_string(),
             message => message.to_string(),
         }
+    }
+}
+
+/// Append raw stderr bytes, retaining only the trailing `max_bytes` bytes and
+/// skipping any orphaned UTF-8 continuation bytes at the cut edge.
+fn append_stderr_tail(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
+    buf.extend_from_slice(chunk);
+    if buf.len() > max_bytes {
+        let mut cut = buf.len() - max_bytes;
+        // Skip up to 3 UTF-8 continuation bytes (10xx_xxxx) so the retained
+        // tail starts on a code-point boundary whenever possible.
+        let limit = (cut + 3).min(buf.len());
+        while cut < limit && (buf[cut] & 0b1100_0000) == 0b1000_0000 {
+            cut += 1;
+        }
+        buf.drain(..cut);
     }
 }
 
@@ -259,9 +293,9 @@ impl ExportJob {
 /// would block forever while Studio waits for it to exit.
 fn spawn_stderr_reader(
     mut stderr: std::process::ChildStderr,
-) -> (Arc<Mutex<String>>, std::thread::JoinHandle<()>) {
+) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
     use std::io::Read;
-    let buf = Arc::new(Mutex::new(String::new()));
+    let buf = Arc::new(Mutex::new(Vec::new()));
     let thread_buf = Arc::clone(&buf);
     let handle = std::thread::spawn(move || {
         let mut chunk = [0_u8; 1024];
@@ -269,15 +303,8 @@ fn spawn_stderr_reader(
             match stderr.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let mut text = thread_buf.lock().unwrap_or_else(PoisonError::into_inner);
-                    text.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                    if text.len() > STDERR_TAIL_BYTES {
-                        let mut cut = text.len() - STDERR_TAIL_BYTES;
-                        while cut < text.len() && !text.is_char_boundary(cut) {
-                            cut += 1;
-                        }
-                        text.drain(..cut);
-                    }
+                    let mut bytes = thread_buf.lock().unwrap_or_else(PoisonError::into_inner);
+                    append_stderr_tail(&mut bytes, &chunk[..n], STDERR_TAIL_BYTES);
                 }
             }
         }
@@ -520,5 +547,59 @@ mod tests {
         assert!(!temp_output.exists());
         assert_eq!(std::fs::read(&output).unwrap(), b"older export");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_spawn_removes_temp_input_file() {
+        let dir =
+            std::env::temp_dir().join(format!("pex-export-spawn-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let before: std::collections::HashSet<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let dest = dir.join("out.wav");
+        let err = ExportJob::start_with_binary(
+            std::path::Path::new("/nonexistent/pex-does-not-exist"),
+            "spawn fail",
+            "hello world",
+            "wav",
+            Some(dest.clone()),
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!dest.exists());
+        let after: std::collections::HashSet<_> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let leaked: Vec<_> = after
+            .difference(&before)
+            .filter(|name| {
+                let s = name.to_string_lossy();
+                s.starts_with(&format!("pex-export-{}-", std::process::id())) && s.ends_with(".md")
+            })
+            .collect();
+        assert!(leaked.is_empty(), "leaked temp input files: {leaked:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stderr_tail_preserves_split_multibyte_utf8() {
+        let mut buf = Vec::new();
+        let word = "café".as_bytes();
+        // Split the 2-byte 'é' (0xC3 0xA9) across two separate reads.
+        append_stderr_tail(&mut buf, &word[..4], 64);
+        append_stderr_tail(&mut buf, &word[4..], 64);
+        assert_eq!(String::from_utf8_lossy(&buf), "café");
+
+        // Truncating inside a multi-byte sequence advances past continuation bytes.
+        let mut capped = Vec::new();
+        let input = "aaaébbb"; // 'a'x3 (3) + 'é' (2) + 'b'x3 (3) = 8 bytes
+        append_stderr_tail(&mut capped, input.as_bytes(), 4);
+        assert_eq!(String::from_utf8_lossy(&capped), "bbb");
     }
 }

@@ -262,7 +262,11 @@ impl PexConfig {
 
     pub fn runtime_dir() -> PathBuf {
         dirs::runtime_dir()
-            .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
+            .or_else(|| {
+                std::env::var_os("XDG_RUNTIME_DIR")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+            })
             .unwrap_or_else(|| {
                 #[cfg(unix)]
                 let suffix = {

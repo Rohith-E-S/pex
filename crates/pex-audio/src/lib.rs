@@ -131,6 +131,11 @@ pub fn export_chapters(
     chapters: &[ExportChapter],
     book_title: Option<&str>,
 ) -> Result<()> {
+    if sample_rate == 0 {
+        return Err(PexError::Audio(
+            "sample rate must be greater than zero".into(),
+        ));
+    }
     // Write to a sibling temp file and rename on success, so a failed or
     // interrupted export never truncates a previous good file at `path`.
     let temp = atomic_export_temp_path(path)?;
@@ -202,6 +207,11 @@ pub fn export_spilled_chapters(
     chapters: &[SpilledChapter],
     book_title: Option<&str>,
 ) -> Result<()> {
+    if sample_rate == 0 {
+        return Err(PexError::Audio(
+            "sample rate must be greater than zero".into(),
+        ));
+    }
     validate_spilled_chapters(sample_rate, chapters)?;
     let temp = atomic_export_temp_path(path)?;
     let result = write_export_spilled_chapters(&temp, sample_rate, chapters, book_title);
@@ -337,10 +347,14 @@ fn validate_spilled_chapters(sample_rate: u32, chapters: &[SpilledChapter]) -> R
                 chapter.path.display()
             )));
         }
-        if spec.channels != 1 || spec.sample_format != hound::SampleFormat::Float {
+        if spec.channels != 1
+            || spec.sample_format != hound::SampleFormat::Float
+            || spec.bits_per_sample != 32
+        {
             return Err(PexError::Audio(format!(
-                "spilled chapter '{}' must be mono float WAV, got {} channel(s) {:?} ({})",
+                "spilled chapter '{}' must be 32-bit mono float WAV, got {}-bit {} channel(s) {:?} ({})",
                 chapter.title,
+                spec.bits_per_sample,
                 spec.channels,
                 spec.sample_format,
                 chapter.path.display()
@@ -804,6 +818,11 @@ pub fn write_wav_to<W: Write + std::io::Seek>(
     sample_rate: u32,
     samples: &[f32],
 ) -> Result<()> {
+    if sample_rate == 0 {
+        return Err(PexError::Audio(
+            "sample rate must be greater than zero".into(),
+        ));
+    }
     let spec = wav_spec(sample_rate);
     let mut writer =
         hound::WavWriter::new(writer, spec).map_err(|e| PexError::Audio(e.to_string()))?;
@@ -894,6 +913,7 @@ enum StreamCommand {
     Resume,
     Drop,
     Reopen,
+    Shutdown,
 }
 
 struct PlayerInner {
@@ -910,6 +930,14 @@ struct PlayerInner {
     /// Recent rendered output samples (~1 s @ 24 kHz) for echo suppression / AEC.
     reference: Arc<RefRingBuffer>,
     headless: bool,
+}
+
+impl Drop for PlayerInner {
+    fn drop(&mut self) {
+        // The worker thread holds its own `reopen_tx` clone for cpal's error
+        // callback, so closing `stream_tx` alone never wakes `recv()`.
+        let _ = self.stream_tx.send(StreamCommand::Shutdown);
+    }
 }
 
 struct RtContext {
@@ -1031,6 +1059,10 @@ impl AudioPlayer {
                                 s.stream_active = false;
                                 s.output_sample_rate = None;
                             }
+                            StreamCommand::Shutdown => {
+                                stream.take();
+                                break;
+                            }
                             _ => {}
                         }
                     }
@@ -1144,6 +1176,15 @@ impl AudioPlayer {
                 state.playback_state = PlaybackState::Idle;
                 state.current_paragraph = 0;
                 state.bridge_speed = 1.0;
+                drop(state);
+                self.arm_drop_timer();
+                return Ok(());
+            }
+            if state.position >= state.segments.len() {
+                // Appending an empty batch after playback already reached the
+                // end leaves `position == segments.len()`; stay Idle instead of
+                // indexing out of bounds.
+                state.playback_state = PlaybackState::Idle;
                 drop(state);
                 self.arm_drop_timer();
                 return Ok(());
@@ -1317,7 +1358,7 @@ impl AudioPlayer {
                 .collect();
             let stretched = tokio::task::spawn_blocking(move || {
                 work.into_iter()
-                    .map(|(pcm, sr)| wsola_time_stretch(&pcm, sr, ratio))
+                    .map(|(pcm, sr)| stretch_by_ratio(pcm, sr, ratio))
                     .collect::<Vec<_>>()
             })
             .await
@@ -1453,6 +1494,22 @@ impl AudioPlayer {
             }
         });
     }
+}
+
+/// Apply WSOLA time-stretch in bounded steps (`0.5..=3.0`) so large speed
+/// transitions like `0.5x -> 3.0x` (ratio `6.0`) reach the requested ratio
+/// instead of silently clamping inside `wsola_time_stretch`.
+fn stretch_by_ratio(mut pcm: Vec<f32>, sample_rate: u32, ratio: f32) -> Vec<f32> {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return pcm;
+    }
+    let mut remaining = ratio;
+    while (remaining - 1.0).abs() > 1e-4 {
+        let step = remaining.clamp(0.5, 3.0);
+        pcm = wsola_time_stretch(&pcm, sample_rate, step);
+        remaining /= step;
+    }
+    pcm
 }
 
 fn format_priority(fmt: SampleFormat) -> Option<u8> {
@@ -2233,5 +2290,66 @@ mod tests {
             assert_eq!(&frame[2..], &[0.0, 0.0, 0.0, 0.0]);
         }
         assert!(reference.recent_rms(4) > 0.1);
+    }
+
+    #[test]
+    fn rejects_zero_sample_rate_for_wav_and_exports() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let err = write_wav_to(&mut buf, 0, &[0.0]).unwrap_err();
+        assert!(err.to_string().contains("sample rate"), "{err}");
+
+        let path = export_path("wav");
+        let err = export_chapters(&path, 0, &export_chapters_fixture(), None).unwrap_err();
+        assert!(err.to_string().contains("sample rate"), "{err}");
+        let err = export_spilled_chapters(&path, 0, &[], None).unwrap_err();
+        assert!(err.to_string().contains("sample rate"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn append_empty_after_playback_finished_does_not_panic() {
+        let player = AudioPlayer::new_headless(10);
+        player
+            .enqueue_segments(
+                vec![AudioSegment {
+                    paragraph_index: 3,
+                    sample_rate: 16_000,
+                    samples: vec![0.25; 4],
+                }],
+                true,
+            )
+            .await
+            .unwrap();
+        {
+            let gain = Arc::clone(&player.inner.target_gain);
+            let reference = Arc::clone(&player.inner.reference);
+            let mut ctx = RtContext {
+                shared: Arc::clone(&player.inner.state),
+                target_gain: gain,
+                reference,
+                current_gain: 1.0,
+            };
+            let mut out = [0.0f32; 8];
+            fill_output(&mut out, 1, &mut ctx, |x| x);
+        }
+        assert_eq!(player.snapshot().await.playback_state, PlaybackState::Idle);
+        player.enqueue_segments(Vec::new(), false).await.unwrap();
+        assert_eq!(player.snapshot().await.playback_state, PlaybackState::Idle);
+    }
+
+    #[test]
+    fn stretch_by_ratio_handles_full_speed_range() {
+        let input: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin()).collect();
+        let fast = stretch_by_ratio(input.clone(), 16_000, 6.0);
+        assert!(
+            (fast.len() as isize - 800).abs() < 160,
+            "len={}",
+            fast.len()
+        );
+        let slow = stretch_by_ratio(input, 16_000, 1.0 / 6.0);
+        assert!(
+            (slow.len() as isize - 28_800).abs() < 1_600,
+            "len={}",
+            slow.len()
+        );
     }
 }
