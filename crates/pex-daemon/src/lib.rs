@@ -1,8 +1,11 @@
 pub mod http;
 
+pub use pex_text::spoken::{format_agent_reply, format_agent_reply_with_prefix};
+
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -12,13 +15,14 @@ use std::{
 
 use pex_audio::{
     AudioPlayer, AudioSegment, AudioSnapshot, PlaybackState, SpilledChapter,
+    earcons::{Earcon, play_earcon},
     export_spilled_chapters, write_wav_to, wsola_time_stretch,
 };
 use pex_core::{
     PexError, Result,
     catalog::{EngineKind, RuntimeKind, find_model, installed_models},
     chunking::plan_chunks_and_bursts,
-    config::PexConfig,
+    config::{AgentProfile, DictationInjectMode, PexConfig, default_agent_label},
     download::JobRegistry,
     hardware::{HardwareProfile, LoadFitDecision},
     ipc::{
@@ -30,15 +34,24 @@ use pex_core::{
     lifecycle::{ModelBackendLifecycle, ModelLifecycleManager, ModelState},
     voices::{VoiceProfile, VoiceStore},
 };
+use pex_platform::{
+    ActiveAppInfo,
+    active_window::detect_active_app,
+    inject::{
+        InjectMethod, InjectOptions, InjectOutcome, InjectPreference, PasteShortcut, inject_text,
+    },
+};
 use pex_text::{
-    Chapter, RulesConfig, prepare_speech,
+    Chapter, RulesConfig,
+    dictation::{DictationCommand, process_dictation},
+    prepare_speech,
     sandbox::{SpeakHookContext, maybe_run_before_speak},
 };
 use tokio::{
     io::BufReader,
     net::UnixListener,
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{Mutex, broadcast, watch},
+    sync::{Mutex, Notify, broadcast, watch},
     task::JoinHandle,
 };
 
@@ -880,6 +893,157 @@ impl SpeakDisposition {
     }
 }
 
+const PTT_MAX_DURATION: Duration = Duration::from_secs(120);
+
+fn map_inject_preference(mode: DictationInjectMode) -> InjectPreference {
+    match mode {
+        DictationInjectMode::Auto => InjectPreference::Auto,
+        DictationInjectMode::Wtype => InjectPreference::Wtype,
+        DictationInjectMode::Clipboard => InjectPreference::Clipboard,
+        DictationInjectMode::Ydotool => InjectPreference::Ydotool,
+        DictationInjectMode::Xdotool => InjectPreference::Xdotool,
+        DictationInjectMode::ClipboardOnly => InjectPreference::ClipboardOnly,
+    }
+}
+
+fn parse_paste_shortcut(value: &str) -> Option<PasteShortcut> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "ctrl+v" => Some(PasteShortcut::CtrlV),
+        "ctrl+shift+v" => Some(PasteShortcut::CtrlShiftV),
+        "shift+insert" => Some(PasteShortcut::ShiftInsert),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DictationOverrides {
+    preference: InjectPreference,
+    shortcut: Option<PasteShortcut>,
+    submit: bool,
+    trailing_space: bool,
+    restore_clipboard: bool,
+}
+
+fn is_supported_stt_engine(e: EngineKind) -> bool {
+    matches!(
+        e,
+        EngineKind::MoonshineOnnx
+            | EngineKind::ParakeetOnnx
+            | EngineKind::CohereOnnx
+            | EngineKind::SenseVoiceOnnx
+            | EngineKind::ParaformerOnnx
+            | EngineKind::DolphinOnnx
+            | EngineKind::OmnilingualOnnx
+            | EngineKind::WhisperOnnx
+    )
+}
+
+fn select_stt_model<'a>(
+    stt_models: &'a [pex_core::catalog::ModelSpec],
+    preferred_id: Option<&str>,
+) -> Option<&'a pex_core::catalog::ModelSpec> {
+    preferred_id
+        .and_then(|id| stt_models.iter().find(|m| m.id == id))
+        .filter(|m| is_supported_stt_engine(m.engine))
+        .or_else(|| {
+            stt_models
+                .iter()
+                .find(|m| is_supported_stt_engine(m.engine))
+        })
+}
+
+fn resolve_agent_profile<'a>(
+    config: &'a PexConfig,
+    app_id: Option<&str>,
+) -> Option<&'a AgentProfile> {
+    let raw = app_id?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let label = default_agent_label(raw).to_ascii_lowercase();
+    config
+        .agent_profiles
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(raw))
+        .or_else(|| {
+            config.agent_profiles.iter().find(|(key, _)| {
+                let key_label = default_agent_label(key).to_ascii_lowercase();
+                key.to_ascii_lowercase() == lower || key_label == label
+            })
+        })
+        .map(|(_, profile)| profile)
+}
+
+fn resolve_dictation_overrides(
+    config: &PexConfig,
+    rules: &RulesConfig,
+    target_app_id: Option<&str>,
+    req_mode: Option<DictationInjectMode>,
+    req_submit: Option<bool>,
+    req_trailing_space: Option<bool>,
+) -> DictationOverrides {
+    let matched_rule = target_app_id.and_then(|app_id| {
+        let lower = app_id.to_ascii_lowercase();
+        rules.app_rules.iter().find(|rule| {
+            !rule.app_id_contains.is_empty()
+                && lower.contains(&rule.app_id_contains.to_ascii_lowercase())
+        })
+    });
+    let rule_mode = matched_rule
+        .and_then(|r| r.inject_mode.as_deref())
+        .and_then(|s| DictationInjectMode::from_str(s).ok());
+    let mode = req_mode
+        .or(rule_mode)
+        .unwrap_or(config.dictation_inject_mode);
+    let shortcut = matched_rule
+        .and_then(|r| r.paste_shortcut.as_deref())
+        .and_then(parse_paste_shortcut);
+    let submit = req_submit
+        .or_else(|| matched_rule.and_then(|r| r.auto_submit))
+        .unwrap_or(config.dictation_auto_submit);
+    let trailing_space = req_trailing_space
+        .or_else(|| matched_rule.and_then(|r| r.trailing_space))
+        .unwrap_or(config.dictation_trailing_space);
+    DictationOverrides {
+        preference: map_inject_preference(mode),
+        shortcut,
+        submit,
+        trailing_space,
+        restore_clipboard: config.dictation_restore_clipboard,
+    }
+}
+
+fn format_inject_status(
+    target_app: Option<&str>,
+    method: InjectMethod,
+    fallback_clipboard_only: bool,
+) -> String {
+    if fallback_clipboard_only {
+        if let Some(app) = target_app {
+            format!("Copied to clipboard for {app} (direct typing unavailable)")
+        } else {
+            "Copied to clipboard (direct typing unavailable)".into()
+        }
+    } else if method == InjectMethod::ClipboardOnly {
+        "Copied to clipboard".into()
+    } else if let Some(app) = target_app {
+        format!("Inserted into {app}")
+    } else {
+        format!("Inserted ({method})")
+    }
+}
+
+struct PttSession {
+    stop: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    submit: Option<bool>,
+    inject_mode: Option<DictationInjectMode>,
+    trailing_space: Option<bool>,
+    app_id: Option<String>,
+    handle: JoinHandle<Result<(String, Option<String>, u64)>>,
+}
+
 pub struct PexDaemon {
     config: PexConfig,
     active_speed: Mutex<f32>,
@@ -904,6 +1068,11 @@ pub struct PexDaemon {
     mic_rms: Mutex<f32>,
     mic_muted: AtomicBool,
     last_transcript: Mutex<Option<String>>,
+    last_target_app: Mutex<Option<String>>,
+    inject_status: Mutex<Option<String>>,
+    partial_transcript: Mutex<Option<String>>,
+    active_agent: Mutex<Option<String>>,
+    ptt_session: Mutex<Option<PttSession>>,
     ducked: AtomicBool,
     events_tx: broadcast::Sender<VoiceEvent>,
     stt_worker: Mutex<Option<SttWorkerHandle>>,
@@ -1010,6 +1179,11 @@ impl PexDaemon {
             mic_rms: Mutex::new(0.0),
             mic_muted: AtomicBool::new(false),
             last_transcript: Mutex::new(None),
+            last_target_app: Mutex::new(None),
+            inject_status: Mutex::new(None),
+            partial_transcript: Mutex::new(None),
+            active_agent: Mutex::new(None),
+            ptt_session: Mutex::new(None),
             ducked: AtomicBool::new(false),
             events_tx,
             stt_worker: Mutex::new(None),
@@ -1205,6 +1379,80 @@ impl PexDaemon {
         }
     }
 
+    /// Transcribe mono 16 kHz PCM on the STT worker without mutating
+    /// `voice_state`, `last_transcript`, or emitting `VoiceEvent::Transcript`.
+    /// Uses `try_lock()` so a rolling partial never blocks final decoding.
+    async fn transcribe_partial_pcm(
+        &self,
+        samples: &[f32],
+        language: Option<String>,
+    ) -> Option<String> {
+        if samples.is_empty() || self.test_synth {
+            return None;
+        }
+        let root = PexConfig::models_dir();
+        let stt_models =
+            pex_core::catalog::installed_models_of_kind(&root, pex_core::catalog::ModelKind::Stt);
+        if stt_models.is_empty() {
+            return None;
+        }
+        let preferred_id = self.effective_config().default_stt_model;
+        let model = select_stt_model(&stt_models, preferred_id.as_deref())?;
+        let bytes = f32_slice_to_le_bytes(samples);
+        if bytes.len() > MAX_FRAME_BYTES {
+            return None;
+        }
+        let mut guard = self.stt_worker.try_lock().ok()?;
+        if guard.as_ref().is_some_and(|w| w.model_id != model.id) {
+            Self::poison_stt_worker(&mut guard).await;
+        }
+        if guard.is_none() {
+            let worker = self.spawn_stt_worker(model, &root).await.ok()?;
+            *guard = Some(worker);
+        }
+        struct SttPartialGuard<'a> {
+            worker: &'a mut Option<SttWorkerHandle>,
+            armed: bool,
+        }
+        impl Drop for SttPartialGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    drop(self.worker.take());
+                }
+            }
+        }
+        let mut in_flight = SttPartialGuard {
+            worker: &mut guard,
+            armed: false,
+        };
+        let req = WorkerRequest::Transcribe {
+            sample_rate: 16_000,
+            pcm_f32_le_bytes: bytes.len(),
+            language,
+        };
+        let worker = in_flight.worker.as_mut()?;
+        in_flight.armed = true;
+        if write_json_frame(&mut worker.stdin, &req).await.is_err()
+            || write_raw_frame(&mut worker.stdin, &bytes).await.is_err()
+        {
+            return None;
+        }
+        let resp: WorkerResponse =
+            tokio::time::timeout(Duration::from_secs(5), read_json_frame(&mut worker.stdout))
+                .await
+                .ok()?
+                .ok()??;
+        in_flight.armed = false;
+        match resp {
+            WorkerResponse::Transcript { text, .. } if !text.trim().is_empty() => Some(text),
+            WorkerResponse::Error { .. } => None,
+            _ => {
+                in_flight.armed = true;
+                None
+            }
+        }
+    }
+
     /// Transcribe mono f32 PCM samples using the configured local STT backend.
     /// In `test_synth` mode returns a deterministic transcript so the full
     /// voice-mode loop can be tested without external model weights.
@@ -1244,26 +1492,17 @@ impl PexDaemon {
                 "no local STT model is installed — run `pex models pull moonshine-tiny-onnx` (fast EN, ~32 MB), `moonshine-base-onnx` (balanced EN, ~251 MB), `parakeet-tdt-0.6b-v3-int8` (EU+punct), or `dolphin-base` (40+ langs incl. hi/ar)".into(),
             ));
         }
-        let is_supported_stt = |e: EngineKind| {
-            matches!(
-                e,
-                EngineKind::MoonshineOnnx
-                    | EngineKind::ParakeetOnnx
-                    | EngineKind::CohereOnnx
-                    | EngineKind::SenseVoiceOnnx
-                    | EngineKind::ParaformerOnnx
-                    | EngineKind::DolphinOnnx
-                    | EngineKind::OmnilingualOnnx
-                    | EngineKind::WhisperOnnx
-            )
-        };
         let preferred_id = self.effective_config().default_stt_model;
         let model = preferred_id
             .as_deref()
             .and_then(|id| stt_models.iter().find(|m| m.id == id))
-            .or_else(|| stt_models.iter().find(|m| is_supported_stt(m.engine)))
+            .or_else(|| {
+                stt_models
+                    .iter()
+                    .find(|m| is_supported_stt_engine(m.engine))
+            })
             .unwrap_or(&stt_models[0]);
-        if !is_supported_stt(model.engine) {
+        if !is_supported_stt_engine(model.engine) {
             self.set_voice_state(VoiceSessionState::Idle, None).await;
             return Err(PexError::Worker(format!(
                 "local STT model '{}' ({}) is installed, but not yet supported by native worker execution",
@@ -1387,12 +1626,49 @@ impl PexDaemon {
         result
     }
 
+    fn maybe_play_earcon(&self, cue: Earcon) {
+        if !self.test_synth && self.effective_config().earcons_enabled {
+            play_earcon(cue);
+        }
+    }
+
+    async fn set_partial_transcript(&self, text: Option<String>) {
+        *self.partial_transcript.lock().await = text.clone();
+        if let Some(t) = text
+            && !t.trim().is_empty()
+        {
+            let _ = self
+                .events_tx
+                .send(VoiceEvent::PartialTranscript { text: t });
+        }
+    }
+
+    async fn cancel_ptt(&self) {
+        if let Some(session) = self.ptt_session.lock().await.take() {
+            session.stop.store(true, Ordering::Release);
+            session.notify.notify_waiters();
+            session.handle.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), session.handle).await;
+        }
+    }
+
     /// Capture one live microphone utterance (VAD-segmented, echo-suppressed,
     /// dead-input guarded, duck-then-interrupt barge-in) and transcribe it.
     pub async fn listen_once(
         self: &Arc<Self>,
         timeout: Duration,
         language: Option<String>,
+    ) -> Result<(String, Option<String>, u64)> {
+        self.listen_once_with_stop(timeout, language, None, None)
+            .await
+    }
+
+    async fn listen_once_with_stop(
+        self: &Arc<Self>,
+        timeout: Duration,
+        language: Option<String>,
+        stop: Option<Arc<AtomicBool>>,
+        stop_notify: Option<Arc<Notify>>,
     ) -> Result<(String, Option<String>, u64)> {
         if self.mic_muted.load(Ordering::Acquire) {
             return Err(PexError::Config(
@@ -1401,9 +1677,25 @@ impl PexDaemon {
         }
         let cfg = self.effective_config();
         if self.test_synth {
-            let synth = vec![0.0f32; 16_000 / 2];
             self.set_voice_state(VoiceSessionState::Listening, Some(0.15))
                 .await;
+            if let (Some(stop_flag), Some(notify)) = (stop.as_ref(), stop_notify.as_ref()) {
+                let deadline = tokio::time::Instant::now() + timeout;
+                while !stop_flag.load(Ordering::Acquire) {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    let _ = notified.as_mut().enable();
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(remaining, notified).await;
+                }
+            }
+            let synth = vec![0.0f32; 16_000 / 2];
             let res = self.transcribe_pcm(16_000, &synth, language).await;
             self.set_voice_state(VoiceSessionState::Idle, Some(0.0))
                 .await;
@@ -1441,6 +1733,13 @@ impl PexDaemon {
         let mut silero_needs_reset = true;
         let ref_buf = self.reference_buffer();
         let mut pending = Vec::<f32>::new();
+        const PARTIAL_WINDOW_SAMPLES: usize = 16_000 * 10;
+        const PARTIAL_MIN_SAMPLES: usize = 16_000 / 2;
+        const PARTIAL_THROTTLE: Duration = Duration::from_millis(850);
+        let mut rolling_speech = Vec::<f32>::new();
+        let mut last_partial_spawn = tokio::time::Instant::now() - PARTIAL_THROTTLE;
+        let partial_in_flight = Arc::new(AtomicBool::new(false));
+        let mut partial_task: Option<JoinHandle<()>> = None;
         let deadline = tokio::time::Instant::now() + timeout;
         let mut last_rms_emit = tokio::time::Instant::now() - Duration::from_secs(1);
         let mut we_ducked = false;
@@ -1451,6 +1750,12 @@ impl PexDaemon {
         let captured: Result<Vec<f32>> = loop {
             if self.mic_muted.load(Ordering::Acquire) {
                 break Err(PexError::Config("listening cancelled: mic muted".into()));
+            }
+            if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+                if let Some(tail) = vad.flush() {
+                    break Ok(tail);
+                }
+                break Err(PexError::Audio("no speech detected".into()));
             }
             if tokio::time::Instant::now() >= deadline {
                 if let Some(tail) = vad.flush() {
@@ -1542,14 +1847,67 @@ impl PexDaemon {
                     finished = Some(Ok(utterance));
                     break;
                 }
+                if cfg.streaming_partials {
+                    if is_speech {
+                        rolling_speech.extend_from_slice(&frame);
+                        if rolling_speech.len() > PARTIAL_WINDOW_SAMPLES {
+                            let excess = rolling_speech.len() - PARTIAL_WINDOW_SAMPLES;
+                            rolling_speech.drain(..excess);
+                        }
+                        if rolling_speech.len() >= PARTIAL_MIN_SAMPLES
+                            && last_partial_spawn.elapsed() >= PARTIAL_THROTTLE
+                            && !partial_in_flight.swap(true, Ordering::AcqRel)
+                        {
+                            last_partial_spawn = tokio::time::Instant::now();
+                            let snap = rolling_speech.clone();
+                            let lang = language.clone();
+                            let daemon_p = Arc::clone(self);
+                            let flag = Arc::clone(&partial_in_flight);
+                            partial_task = Some(tokio::spawn(async move {
+                                struct FlagReset(Arc<AtomicBool>);
+                                impl Drop for FlagReset {
+                                    fn drop(&mut self) {
+                                        self.0.store(false, Ordering::Release);
+                                    }
+                                }
+                                let _reset = FlagReset(flag);
+                                let res = daemon_p.transcribe_partial_pcm(&snap, lang).await;
+                                if let Some(text) = res
+                                    && *daemon_p.voice_state.lock().await
+                                        == VoiceSessionState::Listening
+                                {
+                                    daemon_p.set_partial_transcript(Some(text)).await;
+                                }
+                            }));
+                        }
+                    } else if ev == pex_audio::VadEvent::Silence {
+                        rolling_speech.clear();
+                    }
+                }
             }
             if let Some(res) = finished {
                 break res;
             }
-            tokio::time::sleep(Duration::from_millis(16)).await;
+            if let Some(notify) = stop_notify.as_ref() {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                if stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+                    continue;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(16), notified).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
         };
 
         input.stop();
+        if let Some(task) = partial_task.take() {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(50), task).await;
+            partial_in_flight.store(false, Ordering::Release);
+        }
+        self.set_partial_transcript(None).await;
         if let Some(mut worker) = silero_worker.take() {
             let _ = write_json_frame(&mut worker.stdin, &WorkerRequest::Shutdown).await;
             let _ = tokio::time::timeout(Duration::from_millis(200), worker.child.wait()).await;
@@ -1861,6 +2219,10 @@ impl PexDaemon {
         let active_speed = *self.active_speed.lock().await;
         let config_for_prep = config.clone();
         let app_id_for_prep = app_id.clone();
+        let agent_profile = resolve_agent_profile(&config, app_id.as_deref());
+        let model_id = model_id.or_else(|| agent_profile.and_then(|p| p.model.clone()));
+        let voice = voice.or_else(|| agent_profile.and_then(|p| p.voice.clone()));
+        let speed = speed.or_else(|| agent_profile.and_then(|p| p.speed));
         let (prepared, base_model_opt) = tokio::task::spawn_blocking(move || {
             let rules = RulesConfig::load_or_default().unwrap_or_else(|error| {
                 tracing::warn!(
@@ -1886,6 +2248,7 @@ impl PexDaemon {
             .unwrap_or_else(|| config.default_voice.clone());
         let base_speed = speed.or(prepared.speed).unwrap_or(active_speed);
         let hook_text = prepared.cleaned_text;
+        let active_agent_id = app_id.clone();
         let hook_ctx = SpeakHookContext {
             app_id,
             source: "daemon".into(),
@@ -1973,12 +2336,14 @@ impl PexDaemon {
             tracker.chunk_base = chunk_base;
             tracker.explicit = None;
         }
+        *self.active_agent.lock().await = active_agent_id.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
         let worker = Arc::clone(&self.worker);
         let audio = self.audio.clone();
         let daemon = Arc::clone(self);
         let synthesis_gate = Arc::clone(&self.synthesis_gate);
         let speech_model = model_id.clone();
+        let is_agent_reply = active_agent_id.is_some();
         let task = tokio::spawn(async move {
             let mut first_chunk = true;
             let mut chunk_index = 0usize;
@@ -2061,12 +2426,210 @@ impl PexDaemon {
                 }
                 drop(lease);
             }
+            if is_agent_reply && !daemon.test_synth {
+                loop {
+                    if *daemon.shutdown_tx.borrow() {
+                        return;
+                    }
+                    if matches!(
+                        daemon.phase.lock().await.explicit,
+                        Some(DaemonPhase::Error(_))
+                    ) {
+                        return;
+                    }
+                    match audio.snapshot().await.playback_state {
+                        PlaybackState::Idle => {
+                            daemon.maybe_play_earcon(Earcon::AgentDone);
+                            break;
+                        }
+                        PlaybackState::Paused => return,
+                        PlaybackState::Playing => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
         });
         *self.speech.lock().await = Some(ActiveSpeech {
             handle: task,
             model_id: speech_model,
         });
         Ok(SpeakDisposition::Queued)
+    }
+
+    async fn inject_dictation_transcript(
+        self: &Arc<Self>,
+        transcript: Result<(String, Option<String>, u64)>,
+        req_app_id: Option<String>,
+        req_inject_mode: Option<DictationInjectMode>,
+        req_submit: Option<bool>,
+        req_trailing_space: Option<bool>,
+    ) -> DaemonResponse {
+        self.set_partial_transcript(None).await;
+        let (text, _lang, duration_ms) = match transcript {
+            Ok(ok) => ok,
+            Err(err) => {
+                *self.inject_status.lock().await = Some(format!("Capture failed: {err}"));
+                self.maybe_play_earcon(Earcon::Error);
+                self.set_voice_state(VoiceSessionState::Idle, Some(0.0))
+                    .await;
+                return DaemonResponse::Error {
+                    message: err.to_string(),
+                };
+            }
+        };
+        if text.trim().is_empty() {
+            self.maybe_play_earcon(Earcon::ListenStop);
+            *self.inject_status.lock().await = Some("No speech captured".into());
+            self.set_voice_state(VoiceSessionState::Idle, Some(0.0))
+                .await;
+            return DaemonResponse::DictationResult {
+                text: String::new(),
+                target_app: None,
+                method: "none".into(),
+                submitted: false,
+                fallback_clipboard_only: false,
+                duration_ms,
+            };
+        }
+        let config = self.effective_config();
+        let processed = process_dictation(
+            &text,
+            config.dictation_voice_commands,
+            config.dictation_strip_fillers,
+            &config.dictation_dictionary,
+        );
+        let detected_app = if req_app_id.is_none() && !self.test_synth {
+            detect_active_app().await
+        } else {
+            None
+        };
+        let target_app_id = req_app_id
+            .clone()
+            .or_else(|| detected_app.as_ref().map(|a| a.app_id.clone()));
+        if processed.command == DictationCommand::Cancel {
+            self.maybe_play_earcon(Earcon::ListenStop);
+            *self.inject_status.lock().await = Some("Dictation cancelled".into());
+            self.set_voice_state(VoiceSessionState::Idle, Some(0.0))
+                .await;
+            return DaemonResponse::DictationResult {
+                text: String::new(),
+                target_app: target_app_id,
+                method: "cancelled".into(),
+                submitted: false,
+                fallback_clipboard_only: false,
+                duration_ms,
+            };
+        }
+        let text = processed.text;
+        if text.trim().is_empty() {
+            self.maybe_play_earcon(Earcon::ListenStop);
+            *self.inject_status.lock().await = Some("No speech captured".into());
+            self.set_voice_state(VoiceSessionState::Idle, Some(0.0))
+                .await;
+            return DaemonResponse::DictationResult {
+                text: String::new(),
+                target_app: None,
+                method: "none".into(),
+                submitted: false,
+                fallback_clipboard_only: false,
+                duration_ms,
+            };
+        }
+        let effective_submit = if processed.command == DictationCommand::Submit {
+            Some(true)
+        } else {
+            req_submit
+        };
+        let rules = if self.test_synth {
+            RulesConfig::default()
+        } else {
+            RulesConfig::load_or_default().unwrap_or_default()
+        };
+        let overrides = resolve_dictation_overrides(
+            &config,
+            &rules,
+            target_app_id.as_deref(),
+            req_inject_mode,
+            effective_submit,
+            req_trailing_space,
+        );
+        self.maybe_play_earcon(Earcon::ListenStop);
+        self.set_voice_state(VoiceSessionState::Injecting, Some(0.0))
+            .await;
+        let outcome_res = if self.test_synth {
+            let fallback = overrides.preference == InjectPreference::ClipboardOnly;
+            let method = if fallback {
+                InjectMethod::ClipboardOnly
+            } else {
+                InjectMethod::Wtype
+            };
+            Ok(InjectOutcome {
+                method,
+                target_app: target_app_id.as_ref().map(|id| ActiveAppInfo {
+                    app_id: id.clone(),
+                    title: id.clone(),
+                    is_terminal: false,
+                }),
+                submitted: overrides.submit && !fallback,
+                fallback_clipboard_only: fallback,
+                note: None,
+            })
+        } else {
+            let opts = InjectOptions {
+                preference: overrides.preference,
+                shortcut: overrides.shortcut,
+                submit: overrides.submit,
+                trailing_space: overrides.trailing_space,
+                restore_clipboard: overrides.restore_clipboard,
+                offer_settle_ms: config.inject_offer_settle_ms,
+                restore_settle_ms: config.inject_restore_settle_ms,
+                submit_settle_ms: config.inject_submit_settle_ms,
+            };
+            inject_text(&text, &opts).await
+        };
+        match outcome_res {
+            Ok(outcome) => {
+                let target_app = outcome
+                    .target_app
+                    .as_ref()
+                    .map(|a| a.app_id.clone())
+                    .or(target_app_id);
+                let status_msg = format_inject_status(
+                    target_app.as_deref(),
+                    outcome.method,
+                    outcome.fallback_clipboard_only,
+                );
+                *self.last_target_app.lock().await = target_app.clone();
+                *self.inject_status.lock().await = Some(status_msg);
+                let _ = self.events_tx.send(VoiceEvent::Injected {
+                    text: text.clone(),
+                    target_app: target_app.clone(),
+                    method: outcome.method.as_str().to_string(),
+                    fallback_clipboard_only: outcome.fallback_clipboard_only,
+                });
+                self.maybe_play_earcon(Earcon::Injected);
+                self.set_voice_state(VoiceSessionState::Idle, Some(0.0))
+                    .await;
+                DaemonResponse::DictationResult {
+                    text,
+                    target_app,
+                    method: outcome.method.as_str().to_string(),
+                    submitted: outcome.submitted,
+                    fallback_clipboard_only: outcome.fallback_clipboard_only,
+                    duration_ms,
+                }
+            }
+            Err(err) => {
+                *self.inject_status.lock().await = Some(format!("Injection failed: {err}"));
+                self.maybe_play_earcon(Earcon::Error);
+                self.set_voice_state(VoiceSessionState::Idle, Some(0.0))
+                    .await;
+                DaemonResponse::Error {
+                    message: err.to_string(),
+                }
+            }
+        }
     }
 
     pub async fn handle_request(self: &Arc<Self>, req: DaemonRequest) -> DaemonResponse {
@@ -2130,9 +2693,11 @@ impl PexDaemon {
             }
             DaemonRequest::Interrupt => {
                 let _speak_guard = self.speak_lock.lock().await;
+                self.cancel_ptt().await;
                 self.set_voice_state(VoiceSessionState::Interrupting, None)
                     .await;
                 self.cancel_speech().await;
+                *self.active_agent.lock().await = None;
                 self.ducked.store(false, Ordering::SeqCst);
                 self.audio.set_gain(1.0);
                 self.reset_phase().await;
@@ -2175,6 +2740,118 @@ impl PexDaemon {
                     },
                 }
             }
+            DaemonRequest::Dictate {
+                timeout_ms,
+                language,
+                submit,
+                inject_mode,
+                trailing_space,
+                app_id,
+            } => {
+                {
+                    let mut guard = self.ptt_session.lock().await;
+                    if let Some(existing) = guard.as_ref() {
+                        if !existing.handle.is_finished() {
+                            return DaemonResponse::Error {
+                                message: "push-to-talk session is already active; stop it before dictating".into(),
+                            };
+                        }
+                        let _ = guard.take();
+                    }
+                }
+                let timeout =
+                    Duration::from_millis(timeout_ms.unwrap_or(20_000).clamp(500, 120_000));
+                self.maybe_play_earcon(Earcon::ListenStart);
+                let transcript = self.listen_once(timeout, language).await;
+                self.inject_dictation_transcript(
+                    transcript,
+                    app_id,
+                    inject_mode,
+                    submit,
+                    trailing_space,
+                )
+                .await
+            }
+            DaemonRequest::StartPtt {
+                language,
+                submit,
+                inject_mode,
+                trailing_space,
+                app_id,
+            } => {
+                let mut guard = self.ptt_session.lock().await;
+                if let Some(existing) = guard.as_ref() {
+                    if !existing.handle.is_finished() {
+                        return DaemonResponse::Error {
+                            message: "push-to-talk session is already active".into(),
+                        };
+                    }
+                    let _ = guard.take();
+                }
+                if self.mic_muted.load(Ordering::Acquire) {
+                    return DaemonResponse::Error {
+                        message: "microphone is muted — unmute before starting push-to-talk".into(),
+                    };
+                }
+                let stop = Arc::new(AtomicBool::new(false));
+                let notify = Arc::new(Notify::new());
+                let daemon = Arc::clone(self);
+                let stop_task = Arc::clone(&stop);
+                let notify_task = Arc::clone(&notify);
+                self.maybe_play_earcon(Earcon::ListenStart);
+                self.set_voice_state(VoiceSessionState::Listening, Some(0.0))
+                    .await;
+                let handle = tokio::spawn(async move {
+                    daemon
+                        .listen_once_with_stop(
+                            PTT_MAX_DURATION,
+                            language,
+                            Some(stop_task),
+                            Some(notify_task),
+                        )
+                        .await
+                });
+                *guard = Some(PttSession {
+                    stop,
+                    notify,
+                    submit,
+                    inject_mode,
+                    trailing_space,
+                    app_id,
+                    handle,
+                });
+                DaemonResponse::Ok {
+                    message: "ptt started".into(),
+                }
+            }
+            DaemonRequest::StopPtt => {
+                let session = self.ptt_session.lock().await.take();
+                let Some(session) = session else {
+                    return DaemonResponse::Error {
+                        message: "no push-to-talk session is active".into(),
+                    };
+                };
+                session.stop.store(true, Ordering::Release);
+                session.notify.notify_waiters();
+                let transcript =
+                    match tokio::time::timeout(Duration::from_secs(60), session.handle).await {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(join_err)) => Err(PexError::Worker(format!(
+                            "push-to-talk task failed: {join_err}"
+                        ))),
+                        Err(_) => Err(PexError::Audio(
+                            "timed out waiting for push-to-talk transcription".into(),
+                        )),
+                    };
+                self.inject_dictation_transcript(
+                    transcript,
+                    session.app_id,
+                    session.inject_mode,
+                    session.submit,
+                    session.trailing_space,
+                )
+                .await
+            }
             DaemonRequest::Pause => {
                 self.pause_speech().await;
                 DaemonResponse::Ok {
@@ -2191,7 +2868,9 @@ impl PexDaemon {
             },
             DaemonRequest::Stop => {
                 let _speak_guard = self.speak_lock.lock().await;
+                self.cancel_ptt().await;
                 self.cancel_speech().await;
+                *self.active_agent.lock().await = None;
                 self.ducked.store(false, Ordering::SeqCst);
                 self.audio.set_gain(1.0);
                 self.reset_phase().await;
@@ -2274,6 +2953,7 @@ impl PexDaemon {
             DaemonRequest::UnloadModel => {
                 let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
+                *self.active_agent.lock().await = None;
                 self.reset_phase().await;
                 self.stop_stt_worker().await;
                 match self.lifecycle.force_unload().await {
@@ -2288,6 +2968,7 @@ impl PexDaemon {
             DaemonRequest::UnloadNow => {
                 let _speak_guard = self.speak_lock.lock().await;
                 self.cancel_speech().await;
+                *self.active_agent.lock().await = None;
                 self.reset_phase().await;
                 self.stop_stt_worker().await;
                 match self.lifecycle.unload_now().await {
@@ -2360,6 +3041,16 @@ impl PexDaemon {
                 let mic_rms = *self.mic_rms.lock().await;
                 let mic_muted = self.mic_muted.load(Ordering::Acquire);
                 let last_transcript = self.last_transcript.lock().await.clone();
+                let last_target_app = self.last_target_app.lock().await.clone();
+                let inject_status = self.inject_status.lock().await.clone();
+                let partial_transcript = self.partial_transcript.lock().await.clone();
+                let active_agent = {
+                    let mut agent = self.active_agent.lock().await;
+                    if !speech_running && audio.playback_state == PlaybackState::Idle {
+                        *agent = None;
+                    }
+                    agent.clone()
+                };
                 DaemonResponse::Status(Box::new(DaemonStatus {
                     pid: std::process::id(),
                     loaded_model: lifecycle.loaded_model,
@@ -2382,11 +3073,17 @@ impl PexDaemon {
                     mic_rms,
                     mic_muted,
                     last_transcript,
+                    last_target_app,
+                    inject_status,
+                    partial_transcript,
+                    active_agent,
                 }))
             }
             DaemonRequest::ShutdownDaemon => {
                 let _speak_guard = self.speak_lock.lock().await;
+                self.cancel_ptt().await;
                 self.cancel_speech().await;
+                *self.active_agent.lock().await = None;
                 self.reset_phase().await;
                 self.stop_stt_worker().await;
                 let _ = self.lifecycle.force_unload().await;
@@ -3766,5 +4463,456 @@ mod tests {
         let err = ensure_private_socket_dir(&link).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_dictation_overrides_prefers_request_then_app_rule_then_config() {
+        let cfg = PexConfig {
+            dictation_inject_mode: DictationInjectMode::Auto,
+            dictation_auto_submit: false,
+            dictation_trailing_space: true,
+            dictation_restore_clipboard: true,
+            ..Default::default()
+        };
+        let rules = RulesConfig {
+            pronunciations: vec![],
+            app_rules: vec![pex_text::AppRule {
+                app_id_contains: "kitty".into(),
+                model_id: None,
+                voice: None,
+                speed: None,
+                code_block_mode: None,
+                strip_markdown: None,
+                inject_mode: Some("clipboard".into()),
+                paste_shortcut: Some("ctrl+shift+v".into()),
+                auto_submit: Some(true),
+                trailing_space: Some(false),
+                spoken_mode: None,
+            }],
+        };
+
+        // Explicit per-call request flags override AppRule (while keeping rule paste_shortcut).
+        let kitty_explicit = resolve_dictation_overrides(
+            &cfg,
+            &rules,
+            Some("org.kovidgoyal.kitty"),
+            Some(DictationInjectMode::Wtype),
+            Some(false),
+            Some(true),
+        );
+        assert_eq!(kitty_explicit.preference, InjectPreference::Wtype);
+        assert_eq!(kitty_explicit.shortcut, Some(PasteShortcut::CtrlShiftV));
+        assert!(!kitty_explicit.submit);
+        assert!(kitty_explicit.trailing_space);
+
+        // When request omits overrides, matching AppRule overrides config defaults.
+        let kitty_rule = resolve_dictation_overrides(
+            &cfg,
+            &rules,
+            Some("org.kovidgoyal.kitty"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(kitty_rule.preference, InjectPreference::Clipboard);
+        assert_eq!(kitty_rule.shortcut, Some(PasteShortcut::CtrlShiftV));
+        assert!(kitty_rule.submit);
+        assert!(!kitty_rule.trailing_space);
+
+        // Non-matching app falls back to request override, then config.
+        let editor = resolve_dictation_overrides(
+            &cfg,
+            &rules,
+            Some("firefox"),
+            Some(DictationInjectMode::ClipboardOnly),
+            None,
+            None,
+        );
+        assert_eq!(editor.preference, InjectPreference::ClipboardOnly);
+        assert_eq!(editor.shortcut, None);
+        assert!(!editor.submit);
+        assert!(editor.trailing_space);
+    }
+
+    #[tokio::test]
+    async fn start_ptt_replaces_stale_finished_session_and_blocks_concurrent_dictate() {
+        let daemon = daemon();
+        let stop = Arc::new(AtomicBool::new(true));
+        let notify = Arc::new(Notify::new());
+        let finished_handle = tokio::spawn(async { Err(PexError::Audio("timed out".into())) });
+        // Ensure handle reports is_finished().
+        while !finished_handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        *daemon.ptt_session.lock().await = Some(PttSession {
+            stop,
+            notify,
+            submit: None,
+            inject_mode: None,
+            trailing_space: None,
+            app_id: None,
+            handle: finished_handle,
+        });
+
+        // A stale finished PTT session must not block starting a new one.
+        let start = daemon
+            .handle_request(DaemonRequest::StartPtt {
+                language: Some("en".into()),
+                submit: None,
+                inject_mode: Some(DictationInjectMode::ClipboardOnly),
+                trailing_space: None,
+                app_id: Some("kitty".into()),
+            })
+            .await;
+        assert!(matches!(start, DaemonResponse::Ok { .. }), "{start:?}");
+
+        // Concurrent Dictate while a live PTT session is running must fail cleanly.
+        let dictate = daemon
+            .handle_request(DaemonRequest::Dictate {
+                timeout_ms: Some(1_000),
+                language: None,
+                submit: None,
+                inject_mode: None,
+                trailing_space: None,
+                app_id: None,
+            })
+            .await;
+        assert!(
+            matches!(dictate, DaemonResponse::Error { ref message } if message.contains("already active")),
+            "{dictate:?}"
+        );
+        let _ = daemon.handle_request(DaemonRequest::StopPtt).await;
+    }
+
+    #[tokio::test]
+    async fn dictate_empty_and_fallback_status_and_ptt_lifecycle() {
+        let daemon = daemon();
+
+        // Empty transcript does not overwrite target app or claim injection.
+        let empty = daemon
+            .inject_dictation_transcript(
+                Ok(("   ".into(), Some("en".into()), 100)),
+                Some("kitty".into()),
+                None,
+                None,
+                None,
+            )
+            .await;
+        match empty {
+            DaemonResponse::DictationResult {
+                text,
+                method,
+                fallback_clipboard_only,
+                ..
+            } => {
+                assert!(text.is_empty());
+                assert_eq!(method, "none");
+                assert!(!fallback_clipboard_only);
+            }
+            other => panic!("expected DictationResult, got {other:?}"),
+        }
+
+        // Clipboard-only fallback updates status and emits Injected event.
+        let mut rx = daemon.subscribe_events();
+        let dictate = daemon
+            .handle_request(DaemonRequest::Dictate {
+                timeout_ms: Some(1_000),
+                language: Some("en".into()),
+                submit: Some(true),
+                inject_mode: Some(DictationInjectMode::ClipboardOnly),
+                trailing_space: Some(false),
+                app_id: Some("kitty".into()),
+            })
+            .await;
+        match dictate {
+            DaemonResponse::DictationResult {
+                target_app,
+                method,
+                fallback_clipboard_only,
+                submitted,
+                ..
+            } => {
+                assert_eq!(target_app.as_deref(), Some("kitty"));
+                assert_eq!(method, "clipboard_only");
+                assert!(fallback_clipboard_only);
+                assert!(!submitted);
+            }
+            other => panic!("expected DictationResult, got {other:?}"),
+        }
+        let st = status_of(&daemon).await;
+        assert_eq!(st.last_target_app.as_deref(), Some("kitty"));
+        assert!(
+            st.inject_status
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Copied to clipboard"),
+            "{:?}",
+            st.inject_status
+        );
+        let mut saw_injected = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                VoiceEvent::Injected {
+                    fallback_clipboard_only: true,
+                    ..
+                }
+            ) {
+                saw_injected = true;
+            }
+        }
+        assert!(saw_injected, "expected VoiceEvent::Injected");
+
+        // StopPtt when idle errors cleanly.
+        assert!(matches!(
+            daemon.handle_request(DaemonRequest::StopPtt).await,
+            DaemonResponse::Error { .. }
+        ));
+
+        // StartPtt -> double StartPtt error -> StopPtt completes cleanly.
+        assert!(matches!(
+            daemon
+                .handle_request(DaemonRequest::StartPtt {
+                    language: Some("en".into()),
+                    submit: None,
+                    inject_mode: Some(DictationInjectMode::Wtype),
+                    trailing_space: None,
+                    app_id: Some("alacritty".into()),
+                })
+                .await,
+            DaemonResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            daemon
+                .handle_request(DaemonRequest::StartPtt {
+                    language: None,
+                    submit: None,
+                    inject_mode: None,
+                    trailing_space: None,
+                    app_id: None,
+                })
+                .await,
+            DaemonResponse::Error { .. }
+        ));
+        let stop_res = daemon.handle_request(DaemonRequest::StopPtt).await;
+        assert!(
+            matches!(
+                stop_res,
+                DaemonResponse::DictationResult {
+                    target_app: Some(ref app),
+                    ..
+                } if app == "alacritty"
+            ),
+            "{stop_res:?}"
+        );
+        assert_eq!(
+            status_of(&daemon).await.voice_state,
+            VoiceSessionState::Idle
+        );
+    }
+
+    #[tokio::test]
+    async fn http_voice_events_forwards_partial_and_injected_events() {
+        use axum::http::StatusCode;
+        let daemon = daemon();
+        let app = crate::http::router(Arc::clone(&daemon));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        let daemon_emit = Arc::clone(&daemon);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            daemon_emit
+                .set_partial_transcript(Some("hello world".into()))
+                .await;
+        });
+        let resp = client
+            .get(format!("http://{addr}/v1/voice/events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = resp.text().await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["event"]["event"], "partial_transcript");
+        assert_eq!(body["event"]["text"], "hello world");
+        assert_eq!(body["partial_transcript"], "hello world");
+
+        let daemon_inj = Arc::clone(&daemon);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = daemon_inj
+                .handle_request(DaemonRequest::Dictate {
+                    timeout_ms: Some(1_000),
+                    language: None,
+                    submit: None,
+                    inject_mode: Some(DictationInjectMode::ClipboardOnly),
+                    trailing_space: None,
+                    app_id: Some("kitty".into()),
+                })
+                .await;
+        });
+        let resp2 = client
+            .get(format!("http://{addr}/v1/voice/events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let text2 = resp2.text().await.unwrap();
+        let body2: serde_json::Value = serde_json::from_str(&text2).unwrap();
+        assert_eq!(body2["event"]["event"], "state_changed");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dictation_commands_fillers_dictionary_and_partial_clear() {
+        let mut cfg = PexConfig {
+            idle_unload_secs: 60,
+            dictation_voice_commands: true,
+            dictation_strip_fillers: true,
+            ..Default::default()
+        };
+        cfg.dictation_dictionary
+            .insert("kube control".into(), "kubectl".into());
+        let daemon = PexDaemon::new(cfg, test_hardware(), true, true);
+
+        // Seed partial transcript; completion must clear it.
+        daemon
+            .set_partial_transcript(Some("in progress".into()))
+            .await;
+        assert_eq!(
+            status_of(&daemon).await.partial_transcript.as_deref(),
+            Some("in progress")
+        );
+
+        // Cancel voice command skips paste/clipboard and marks status cancelled.
+        let cancel_res = daemon
+            .inject_dictation_transcript(
+                Ok(("um hello cancel dictation".into(), Some("en".into()), 250)),
+                Some("kitty".into()),
+                None,
+                None,
+                None,
+            )
+            .await;
+        match cancel_res {
+            DaemonResponse::DictationResult {
+                text,
+                method,
+                submitted,
+                fallback_clipboard_only,
+                ..
+            } => {
+                assert!(text.is_empty());
+                assert_eq!(method, "cancelled");
+                assert!(!submitted);
+                assert!(!fallback_clipboard_only);
+            }
+            other => panic!("expected cancelled DictationResult, got {other:?}"),
+        }
+        let st = status_of(&daemon).await;
+        assert_eq!(st.inject_status.as_deref(), Some("Dictation cancelled"));
+        assert_eq!(st.partial_transcript, None);
+
+        // Filler-only transcript is treated cleanly as empty.
+        let filler_only = daemon
+            .inject_dictation_transcript(
+                Ok(("um uh er".into(), Some("en".into()), 150)),
+                Some("kitty".into()),
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(
+            filler_only,
+            DaemonResponse::DictationResult { ref text, ref method, .. }
+            if text.is_empty() && method == "none"
+        ));
+
+        // Dictionary replacement + trailing submit voice command.
+        let submit_res = daemon
+            .inject_dictation_transcript(
+                Ok((
+                    "um run kube control get pods send it".into(),
+                    Some("en".into()),
+                    400,
+                )),
+                Some("kitty".into()),
+                None,
+                Some(false),
+                None,
+            )
+            .await;
+        match submit_res {
+            DaemonResponse::DictationResult {
+                text,
+                submitted,
+                method,
+                ..
+            } => {
+                assert_eq!(text, "run kubectl get pods");
+                assert!(submitted);
+                assert_eq!(method, "wtype");
+            }
+            other => panic!("expected submit DictationResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_agent_profile_matches_id_and_normalized_label() {
+        let mut cfg = PexConfig::default();
+        cfg.agent_profiles.insert(
+            "claude".into(),
+            AgentProfile {
+                voice: Some("bm_george".into()),
+                speed: Some(1.15),
+                model: Some("kokoro-82m-int8".into()),
+                spoken_mode: Some(pex_core::config::SpokenMode::Summary),
+                announce_prefix: Some(true),
+            },
+        );
+        cfg.agent_profiles.insert(
+            "t3code".into(),
+            AgentProfile {
+                voice: Some("af_heart".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve_agent_profile(&cfg, Some("CLAUDE")).and_then(|p| p.voice.as_deref()),
+            Some("bm_george")
+        );
+        assert_eq!(
+            resolve_agent_profile(&cfg, Some("claude-code")).and_then(|p| p.speed),
+            Some(1.15)
+        );
+        assert_eq!(
+            resolve_agent_profile(&cfg, Some("t3-code")).and_then(|p| p.voice.as_deref()),
+            Some("af_heart")
+        );
+        assert!(resolve_agent_profile(&cfg, Some("unknown-agent")).is_none());
+        assert!(resolve_agent_profile(&cfg, None).is_none());
+    }
+
+    #[test]
+    fn select_stt_model_skips_unsupported_engines() {
+        let mut unsupported = pex_core::catalog::find_model("moonshine-tiny-onnx").unwrap();
+        unsupported.id = "unsupported-stt".into();
+        unsupported.engine = EngineKind::Piper;
+        let supported = pex_core::catalog::find_model("moonshine-tiny-onnx").unwrap();
+
+        let models = vec![unsupported.clone(), supported.clone()];
+        assert_eq!(
+            select_stt_model(&models, None).map(|m| m.id.as_str()),
+            Some("moonshine-tiny-onnx")
+        );
+        assert_eq!(
+            select_stt_model(&models, Some("unsupported-stt")).map(|m| m.id.as_str()),
+            Some("moonshine-tiny-onnx")
+        );
+        assert!(select_stt_model(&[unsupported], None).is_none());
     }
 }

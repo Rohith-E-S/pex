@@ -99,12 +99,16 @@ pex ui --studio                      # Reader · Rules · Voices · Models
 | Command | What it does |
 | --- | --- |
 | `pex setup` | First-run: model download, `config.toml`, `rules.toml`, desktop launcher |
-| `pex doctor [--json]` | Hardware tier, recommended models, worker discovery |
+| `pex doctor [--json] [--bench]` | Hardware tier, models, worker & injection tool checks, Bluetooth HFP/A2DP hint, latency benchmarks |
 | `pex speak [TEXT] [--stdin]` | Speak now; auto-starts the daemon (`--no-autostart` to forbid) |
 | `pex read <PATH\|URL> [--chapter N] [--resume]` | Read a document aloud through the daemon (`--chapter` is 1-based) |
 | `pex synth --input <PATH\|URL> --output <FILE>` | Offline render to `.wav`, `.mp3`, or chaptered `.m4b` (use `--chapter N`, 1-based, for one chapter) |
+| `pex transcribe <WAV> [--http <ADDR>]` | Transcribe a local WAV file offline or via the daemon's HTTP API |
+| `pex hook speak-reply [--agent <NAME>] [--mode full\|concise\|summary] [--max-sentences N]` | Clean and speak a coding-agent reply from a hook payload (applies `[agent_profiles.<id>]` and optional prefix) |
+| `pex dict list\|add\|remove` | Manage custom word-boundary dictation replacements (`dictation_dictionary`) |
+| `pex integrations install claude\|codex\|antigravity\|t3code\|all [--dry-run]` | Safe, idempotent agent integration setup (`.bak` backup on edited configs); `status` inspects profiles & dictionary |
 | `pex ui [--studio]` | Mini-player overlay or full Studio window |
-| `pex trigger <action>` | `read-selection`, `toggle`, `duck`, `stop`, `next`, `prev`, `unload` |
+| `pex trigger <action>` | `read-selection`, `dictate`, `push-to-talk`, `ptt-start`, `ptt-stop`, `voice-toggle`, `toggle`, `duck`, `unduck`, `interrupt`, `stop`, `next`, `prev`, `unload` |
 | `pex status [--json]` | Model, playback, paragraph, audio stream, RSS, idle countdown |
 | `pex models list\|pull\|remove\|setup-worker` | Catalog, native downloads and deletion, Python sidecar provisioning |
 | `pex voices list\|add\|remove` | Built-in voices and cloned profiles |
@@ -205,7 +209,9 @@ Point any MCP-capable agent at the stdio server:
 
 | Tool | Purpose |
 | --- | --- |
-| `speak` | Speak text — `mode`: `interrupt` (default), `enqueue`, or `coalesce`; optional `wait_seconds` (default 30, max 600) |
+| `speak` | Speak text — `mode`: `interrupt` (default), `enqueue`, or `coalesce`; optional `wait_seconds` (default 30, max 600), `spoken_mode` (`full` \| `concise` \| `summary`), `agent`, and `announce_prefix` |
+| `converse` | Speak an agent reply then listen for the user's turn; optional `spoken_mode`, `agent`, and `announce_prefix` |
+| `dictate` | Capture one local mic utterance and inject into the focused window (`max_seconds`, `submit`, `inject_mode`) |
 | `speak_summary` | Short summary on the default model, tagged with a source |
 | `stop_speaking` | Stop playback immediately and cancel pending synthesis |
 | `pause_speaking` | Pause mid-playback and keep your place |
@@ -250,8 +256,14 @@ o.bind("SUPER + ALT + P", "Pause or resume Pex", "pex trigger toggle")
 ```ini
 # Plain Hyprland equivalent
 bind = SUPER ALT, R, exec, pex trigger read-selection
-bind = SUPER ALT, P, exec, pex trigger toggle
+bind = SUPER ALT, D, exec, pex trigger dictate
+bind = SUPER ALT, P, exec, pex trigger push-to-talk
+bind = SUPER ALT, Space, exec, pex trigger ptt-start
+bindr = SUPER ALT, Space, exec, pex trigger ptt-stop
+bind = SUPER ALT, T, exec, pex trigger toggle
 ```
+
+`pex trigger dictate` (and `push-to-talk`, unless `--stdout` is passed) injects transcribed text into the focused window on Wayland/X11 (`--submit`, `--mode`, `--no-trailing-space`). Use `pex integrations install all --dry-run` to preview Claude Code, Codex CLI, Antigravity, and T3 Code hook/MCP setups. See [docs/voice-mode.md](docs/voice-mode.md) for Sway, River, KDE/GNOME, and agent hook examples.
 
 Selection capture is careful by design: AT-SPI2 first (no clipboard mutation), then the primary selection, then a clipboard copy fallback that restores the previous clipboard. The fallback is skipped in terminals, because sending `Ctrl+C` there would signal the foreground process.
 
@@ -277,6 +289,11 @@ voice = "af_heart"
 speed = 1.15
 code_block_mode = "summarize"   # skip | summarize | read
 strip_markdown = true
+inject_mode = "clipboard"       # auto | wtype | clipboard | ydotool | xdotool | clipboard_only
+paste_shortcut = "ctrl+shift+v" # ctrl+v | ctrl+shift+v | shift+insert
+auto_submit = false
+trailing_space = true
+spoken_mode = "concise"         # full | concise | summary
 ```
 
 ```bash
@@ -332,6 +349,22 @@ Return `null`/nothing to pass text through, a string to replace the text, or an 
 | `hygiene.strip_markdown` | `true` | Remove Markdown syntax before speaking |
 | `hygiene.collapse_urls` | `true` | Read URLs as “link to host” |
 | `hygiene.code_block_mode` | `summarize` | `skip`, `summarize`, or `read` code fences |
+| `dictation_inject_mode` | `auto` | `auto`, `wtype`, `clipboard`, `ydotool`, `xdotool`, or `clipboard_only` |
+| `dictation_auto_submit` | `false` | Press Enter automatically after injecting dictated text |
+| `dictation_trailing_space` | `true` | Append a trailing space after non-empty injected dictation |
+| `dictation_restore_clipboard` | `true` | Restore previous clipboard contents after clipboard-based injection |
+| `dictation_voice_commands` | `true` | Recognize trailing submit (`send it`, `submit`, `submit that`, `press enter`, `hit enter`) and cancel (`scratch that`, `cancel dictation`, `never mind`, `discard that`) commands |
+| `dictation_strip_fillers` | `true` | Remove standalone hesitation fillers (`um`, `umm`, `uh`, `uhh`, `er`, `erm`, `ah`) |
+| `dictation_dictionary` | `{}` | Single-pass word-boundary replacements (`pex dict list\|add\|remove`) |
+| `earcons_enabled` | `true` | Play subtle audio cues for voice state transitions |
+| `spoken_mode` | `full` | Coding-agent reply verbosity: `full`, `concise`, or `summary` |
+| `agent_reply_max_sentences` | `3` | Sentence cap when `spoken_mode = "concise"` (`0` = unlimited) |
+| `agent_announce_prefix` | `false` | Prepend `"<Agent> finished: "` to coding-agent replies |
+| `agent_profiles` | `{}` | Per-agent `[agent_profiles.<id>]` overrides (`voice`, `speed`, `model`, `spoken_mode`, `announce_prefix`) |
+| `inject_offer_settle_ms` | `30` | Delay after clipboard write before paste (Electron/Chromium apps floor defaults at `50 ms`) |
+| `inject_restore_settle_ms` | `150` | Delay after paste before clipboard restore (Electron/Chromium apps floor defaults at `220 ms`) |
+| `inject_submit_settle_ms` | `60` | Delay after paste before sending Return on auto-submit |
+| `streaming_partials` | `false` | Emit live rolling-window partial captions while capturing speech |
 
 <details>
 <summary><b>Full default config.toml</b></summary>

@@ -990,18 +990,22 @@ fn transcribe_test(samples: &[f32], sample_rate: u32, language: Option<String>) 
 struct InboundFrame {
     request: WorkerRequest,
     raw_pcm: Option<Vec<u8>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 async fn handle_request<W>(
     frame: InboundFrame,
     loaded: &mut Option<LoadedModel>,
-    cancel_flag: &Arc<AtomicBool>,
     writer: &mut W,
 ) -> io::Result<bool>
 where
     W: AsyncWrite + Unpin,
 {
-    let InboundFrame { request, raw_pcm } = frame;
+    let InboundFrame {
+        request,
+        raw_pcm,
+        cancel,
+    } = frame;
     match request {
         WorkerRequest::LoadModel {
             model_id,
@@ -1197,8 +1201,7 @@ where
                     return Ok(true);
                 }
             };
-            // Clear any stale Cancel sent before this request began.
-            cancel_flag.store(false, Ordering::Release);
+            let cancel_flag = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
             let (model, response) = match (&model.backend, model.engine) {
                 (
                     Backend::Test,
@@ -1211,7 +1214,13 @@ where
                     | Engine::OmnilingualOnnx
                     | Engine::CohereOnnx,
                 ) => {
-                    let resp = transcribe_test(&samples, sample_rate, language);
+                    let resp = if cancel_flag.load(Ordering::Acquire) {
+                        WorkerResponse::Error {
+                            message: "transcription cancelled".into(),
+                        }
+                    } else {
+                        transcribe_test(&samples, sample_rate, language)
+                    };
                     (model, resp)
                 }
                 #[cfg(feature = "onnx")]
@@ -1227,7 +1236,7 @@ where
                     } else {
                         let duration_ms =
                             (samples.len() as u64).saturating_mul(1000) / u64::from(sample_rate);
-                        let cancel = Arc::clone(cancel_flag);
+                        let cancel = Arc::clone(&cancel_flag);
                         let (model, result) = tokio::task::spawn_blocking(move || {
                             let res = match &mut model.backend {
                                 Backend::Moonshine(backend) => {
@@ -1272,7 +1281,7 @@ where
                         let duration_ms =
                             (samples.len() as u64).saturating_mul(1000) / u64::from(sample_rate);
                         let lang_clone = language.clone();
-                        let cancel = Arc::clone(cancel_flag);
+                        let cancel = Arc::clone(&cancel_flag);
                         let (model, result) = tokio::task::spawn_blocking(move || {
                             let res = match &mut model.backend {
                                 Backend::SherpaCtc(backend) => {
@@ -1311,7 +1320,11 @@ where
                         let duration_ms =
                             (samples.len() as u64).saturating_mul(1000) / u64::from(sample_rate);
                         let lang_clone = language.clone();
+                        let cancel = Arc::clone(&cancel_flag);
                         let (model, result) = tokio::task::spawn_blocking(move || {
+                            if cancel.load(Ordering::Acquire) {
+                                return (model, Err("transcription cancelled".into()));
+                            }
                             let res = match &mut model.backend {
                                 Backend::Parakeet(backend) => backend.stt.transcribe(&samples),
                                 Backend::Cohere(backend) => {
@@ -1448,7 +1461,6 @@ where
             write_json_frame(writer, &response).await?;
         }
         WorkerRequest::Cancel => {
-            cancel_flag.store(true, Ordering::Release);
             write_json_frame(
                 writer,
                 &WorkerResponse::Error {
@@ -1476,13 +1488,13 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let reader_cancel = Arc::clone(&cancel_flag);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<InboundFrame>>(16);
 
     // Dedicated reader task keeps stdin drained even while a blocking ONNX
-    // decode runs, so `Cancel` flips `cancel_flag` immediately mid-decode.
+    // decode runs, attaching a per-request cancel flag to each `Transcribe` so
+    // `Cancel` cancels only the preceding request without racing the next one.
     let reader_task = tokio::spawn(async move {
+        let mut active_cancel: Option<Arc<AtomicBool>> = None;
         loop {
             let request = match read_json_frame::<_, WorkerRequest>(&mut reader).await {
                 Ok(Some(req)) => req,
@@ -1492,9 +1504,20 @@ where
                     break;
                 }
             };
-            if matches!(request, WorkerRequest::Cancel) {
-                reader_cancel.store(true, Ordering::Release);
-            }
+            let cancel = match &request {
+                WorkerRequest::Transcribe { .. } => {
+                    let flag = Arc::new(AtomicBool::new(false));
+                    active_cancel = Some(Arc::clone(&flag));
+                    Some(flag)
+                }
+                WorkerRequest::Cancel | WorkerRequest::UnloadModel | WorkerRequest::Shutdown => {
+                    if let Some(flag) = active_cancel.take() {
+                        flag.store(true, Ordering::Release);
+                    }
+                    None
+                }
+                _ => None,
+            };
             let needs_raw = matches!(
                 request,
                 WorkerRequest::Transcribe {
@@ -1521,7 +1544,11 @@ where
             };
             let is_shutdown = matches!(request, WorkerRequest::Shutdown);
             if tx
-                .send(Ok(InboundFrame { request, raw_pcm }))
+                .send(Ok(InboundFrame {
+                    request,
+                    raw_pcm,
+                    cancel,
+                }))
                 .await
                 .is_err()
                 || is_shutdown
@@ -1534,7 +1561,7 @@ where
     let mut loaded = None;
     while let Some(item) = rx.recv().await {
         let frame = item?;
-        if !handle_request(frame, &mut loaded, &cancel_flag, writer).await? {
+        if !handle_request(frame, &mut loaded, writer).await? {
             drop(rx);
             let _ = reader_task.await;
             return Ok(());
@@ -1773,6 +1800,95 @@ mod tests {
             .unwrap();
         let cancelled: WorkerResponse = read_json_frame(&mut client).await.unwrap().unwrap();
         assert!(matches!(cancelled, WorkerResponse::Error { message } if message == "cancelled"));
+        write_json_frame(&mut client, &WorkerRequest::Shutdown)
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_json_frame::<_, WorkerResponse>(&mut client)
+                .await
+                .unwrap(),
+            Some(WorkerResponse::Bye)
+        ));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rapid_transcribe_cancel_transcribe_isolates_cancellation() {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (read_half, mut write_half) = tokio::io::split(server);
+        let task = tokio::spawn(async move {
+            worker_loop(read_half, &mut write_half).await.unwrap();
+        });
+        write_json_frame(
+            &mut client,
+            &WorkerRequest::LoadModel {
+                model_id: "whisper-tiny-en-onnx".into(),
+                model_dir: "__test__".into(),
+                use_gpu: false,
+                threads: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let _: WorkerResponse = read_json_frame(&mut client).await.unwrap().unwrap();
+
+        let pcm = f32_slice_to_le_bytes(&vec![0.0f32; 800]); // 50 ms silence
+        // Pipeline Transcribe #1, Cancel, and Transcribe #2 back-to-back before reading.
+        write_json_frame(
+            &mut client,
+            &WorkerRequest::Transcribe {
+                sample_rate: 16_000,
+                pcm_f32_le_bytes: pcm.len(),
+                language: Some("en".into()),
+            },
+        )
+        .await
+        .unwrap();
+        write_raw_frame(&mut client, &pcm).await.unwrap();
+        write_json_frame(&mut client, &WorkerRequest::Cancel)
+            .await
+            .unwrap();
+        write_json_frame(
+            &mut client,
+            &WorkerRequest::Transcribe {
+                sample_rate: 16_000,
+                pcm_f32_le_bytes: pcm.len(),
+                language: Some("en".into()),
+            },
+        )
+        .await
+        .unwrap();
+        write_raw_frame(&mut client, &pcm).await.unwrap();
+
+        let r1: WorkerResponse = read_json_frame(&mut client).await.unwrap().unwrap();
+        let r2: WorkerResponse = read_json_frame(&mut client).await.unwrap().unwrap();
+        let r3: WorkerResponse = read_json_frame(&mut client).await.unwrap().unwrap();
+        assert!(
+            matches!(r1, WorkerResponse::Error { ref message } if message == "transcription cancelled")
+                || matches!(
+                    r1,
+                    WorkerResponse::Transcript {
+                        duration_ms: 50,
+                        ..
+                    }
+                ),
+            "unexpected r1: {r1:?}"
+        );
+        assert!(
+            matches!(r2, WorkerResponse::Error { ref message } if message == "cancelled"),
+            "unexpected r2: {r2:?}"
+        );
+        assert!(
+            matches!(
+                r3,
+                WorkerResponse::Transcript {
+                    duration_ms: 50,
+                    ..
+                }
+            ),
+            "stale cancel must not abort Transcribe #2, got: {r3:?}"
+        );
+
         write_json_frame(&mut client, &WorkerRequest::Shutdown)
             .await
             .unwrap();

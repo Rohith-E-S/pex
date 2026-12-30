@@ -548,6 +548,9 @@ impl ParakeetStt {
 
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<String, String> {
         use parakeet_rs::Transcriber as _;
+        if samples.is_empty() {
+            return Err("Empty audio buffer".to_string());
+        }
         let clean: Vec<f32> = samples
             .iter()
             .map(|&s| {
@@ -603,6 +606,9 @@ impl CohereStt {
         samples: &[f32],
         language: Option<&str>,
     ) -> Result<String, String> {
+        if samples.is_empty() {
+            return Err("Empty audio buffer".to_string());
+        }
         let clean: Vec<f32> = samples
             .iter()
             .map(|&s| {

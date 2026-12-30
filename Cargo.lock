@@ -3686,6 +3686,7 @@ dependencies = [
  "pex-text",
  "serde_json",
  "tokio",
+ "toml",
 ]
 
 [[package]]

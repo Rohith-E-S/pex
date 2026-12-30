@@ -385,6 +385,40 @@ fn is_blocked_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || is_this_net
 }
 
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                is_blocked_ipv4(mapped)
+            } else {
+                v6.is_loopback()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+            }
+        }
+    }
+}
+
+fn validate_resolved_addrs(url: &reqwest::Url, addrs: &[std::net::SocketAddr]) -> Result<()> {
+    if addrs.is_empty() {
+        return Err(PexError::Config(format!(
+            "DNS resolution returned no addresses for {url}"
+        )));
+    }
+    for addr in addrs {
+        if is_blocked_ip(addr.ip()) {
+            return Err(PexError::Config(format!(
+                "refusing to fetch host resolving to local/private address ({}): {url}",
+                addr.ip()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Reject literal-IP targets in loopback/private/link-local/CGNAT/unspecified
 /// ranges (including IPv4-mapped IPv6) and `localhost` hostnames (with or
 /// without trailing dot). Covers the initial URL and every redirect.
@@ -404,53 +438,71 @@ fn validate_http_url(url: &reqwest::Url) -> Result<()> {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .parse::<std::net::IpAddr>()
+        && is_blocked_ip(ip)
     {
-        let local = match ip {
-            std::net::IpAddr::V4(v4) => is_blocked_ipv4(v4),
-            std::net::IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped() {
-                    is_blocked_ipv4(mapped)
-                } else {
-                    v6.is_loopback()
-                        || v6.is_unique_local()
-                        || v6.is_unicast_link_local()
-                        || v6.is_unspecified()
-                        || v6.is_multicast()
-                }
-            }
-        };
-        if local {
-            return Err(PexError::Config(format!(
-                "refusing to fetch local address: {url}"
-            )));
-        }
+        return Err(PexError::Config(format!(
+            "refusing to fetch local address: {url}"
+        )));
     }
     Ok(())
 }
 
 async fn fetch_http_text(target: &str) -> Result<String> {
-    let initial = reqwest::Url::parse(target)
+    let mut current_url = reqwest::Url::parse(target)
         .map_err(|e| PexError::Config(format!("invalid URL {target}: {e}")))?;
-    validate_http_url(&initial)?;
-    let client = reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                attempt.error("too many redirects")
-            } else if validate_http_url(attempt.url()).is_err() {
-                attempt.error("refusing redirect to a local address")
-            } else {
-                attempt.follow()
+    let mut response = {
+        const MAX_REDIRECTS: usize = 5;
+        let mut hops = 0usize;
+        loop {
+            validate_http_url(&current_url)?;
+            let host_raw = current_url
+                .host_str()
+                .ok_or_else(|| PexError::Config(format!("URL has no host: {current_url}")))?
+                .trim_end_matches('.')
+                .to_string();
+            let host_bare = host_raw.trim_start_matches('[').trim_end_matches(']');
+            let mut builder = reqwest::Client::builder()
+                .timeout(HTTP_TIMEOUT)
+                .connect_timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none());
+            if host_bare.parse::<std::net::IpAddr>().is_err() {
+                let port = current_url.port_or_known_default().unwrap_or(80);
+                let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_bare, port))
+                    .await
+                    .map_err(|e| {
+                        PexError::Config(format!("DNS lookup failed for {host_bare}: {e}"))
+                    })?
+                    .collect();
+                validate_resolved_addrs(&current_url, &addrs)?;
+                // Pin validated addresses so DNS rebinding between check and connect cannot bypass SSRF guards.
+                builder = builder.resolve_to_addrs(host_bare, &addrs);
             }
-        }))
-        .build()
-        .map_err(|e| PexError::Config(format!("building HTTP client failed: {e}")))?;
-    let mut response = client
-        .get(initial)
-        .send()
-        .await
-        .map_err(|e| PexError::Config(format!("fetch failed: {e}")))?;
+            let client = builder
+                .build()
+                .map_err(|e| PexError::Config(format!("building HTTP client failed: {e}")))?;
+            let resp = client
+                .get(current_url.clone())
+                .send()
+                .await
+                .map_err(|e| PexError::Config(format!("fetch failed: {e}")))?;
+            if resp.status().is_redirection()
+                && let Some(location) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+            {
+                if hops >= MAX_REDIRECTS {
+                    return Err(PexError::Config("fetch failed: too many redirects".into()));
+                }
+                current_url = current_url
+                    .join(location)
+                    .map_err(|e| PexError::Config(format!("invalid redirect URL: {e}")))?;
+                hops += 1;
+                continue;
+            }
+            break resp;
+        }
+    };
     let status = response.status();
     if !status.is_success() {
         return Err(PexError::Config(format!("fetch failed with HTTP {status}")));
@@ -869,5 +921,37 @@ mod tests {
         }
         let public = reqwest::Url::parse("https://example.com/post").unwrap();
         assert!(validate_http_url(&public).is_ok());
+    }
+
+    #[test]
+    fn resolved_dns_validation_rejects_private_and_empty_addrs() {
+        let url = reqwest::Url::parse("https://rebind.example/doc").unwrap();
+        assert!(validate_resolved_addrs(&url, &[]).is_err());
+        for ip in [
+            "127.0.0.1:443",
+            "10.1.2.3:443",
+            "172.16.0.1:443",
+            "192.168.1.5:443",
+            "169.254.169.254:80",
+            "100.64.0.1:443",
+            "0.0.0.0:80",
+            "[::1]:443",
+            "[::ffff:127.0.0.1]:443",
+            "[fc00::1]:443",
+            "[fe80::1]:443",
+        ] {
+            let addr: std::net::SocketAddr = ip.parse().unwrap();
+            assert!(
+                validate_resolved_addrs(&url, &[addr]).is_err(),
+                "{ip} must be rejected"
+            );
+        }
+        let pub_v4: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let pub_v6: std::net::SocketAddr =
+            "[2606:2800:220:1:248:1893:25c8:1946]:443".parse().unwrap();
+        assert!(validate_resolved_addrs(&url, &[pub_v4, pub_v6]).is_ok());
+        // Mixed public + private must still be rejected.
+        let priv_v4: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+        assert!(validate_resolved_addrs(&url, &[pub_v4, priv_v4]).is_err());
     }
 }

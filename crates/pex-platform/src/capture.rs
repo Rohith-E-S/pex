@@ -29,9 +29,9 @@ pub struct CapturedText {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ClipboardSnapshot {
-    bytes: Vec<u8>,
-    mime: Option<String>,
+pub(crate) struct ClipboardSnapshot {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) mime: Option<String>,
 }
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
@@ -45,11 +45,43 @@ const ATSPI_MAX_DEPTH: usize = 32;
 const ATSPI_STATE_ACTIVE_BIT: u32 = 1;
 const ATSPI_STATE_FOCUSED_BIT: u32 = 12;
 
-fn is_wayland() -> bool {
+pub(crate) fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
         || std::env::var("XDG_SESSION_TYPE")
             .map(|v| v.eq_ignore_ascii_case("wayland"))
             .unwrap_or(false)
+}
+
+/// Returns `true` if `program` resolves to an executable regular file on `PATH`
+/// (or directly when `program` contains a path separator).
+pub(crate) fn command_exists(program: &str) -> bool {
+    use std::path::Path;
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 {
+        return is_executable_file(candidate);
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(program)))
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn has_atspi_state(states: &[u32], bit: u32) -> bool {
@@ -104,7 +136,7 @@ async fn command_output(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-async fn command_succeeds(program: &str, args: &[&str]) -> bool {
+pub(crate) async fn command_succeeds(program: &str, args: &[&str]) -> bool {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -157,7 +189,7 @@ fn pick_preferred_mime(listing: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ClipboardRead {
+pub(crate) enum ClipboardRead {
     Data(ClipboardSnapshot),
     Empty,
     Unavailable,
@@ -209,31 +241,40 @@ async fn command_output_bytes_checked(program: &str, args: &[&str]) -> Clipboard
     }
 }
 
-/// Exact clipboard snapshot (bytes + MIME type when available) so the fallback
-/// restores trailing newlines and non-UTF-8 payloads without mangling them.
-async fn clipboard_read_snapshot() -> ClipboardRead {
-    if is_wayland() {
-        let mime = command_output("wl-paste", &["--list-types"])
-            .await
-            .and_then(|list| pick_preferred_mime(&list));
-        if let Some(ref m) = mime {
-            match command_output_bytes_checked("wl-paste", &["--type", m.as_str()]).await {
-                ClipboardRead::Data(mut snap) => {
-                    snap.mime = Some(m.clone());
-                    ClipboardRead::Data(snap)
-                }
-                other => other,
+pub(crate) async fn read_wayland_clipboard() -> ClipboardRead {
+    let mime = command_output("wl-paste", &["--list-types"])
+        .await
+        .and_then(|list| pick_preferred_mime(&list));
+    if let Some(ref m) = mime {
+        match command_output_bytes_checked("wl-paste", &["--type", m.as_str()]).await {
+            ClipboardRead::Data(mut snap) => {
+                snap.mime = Some(m.clone());
+                ClipboardRead::Data(snap)
             }
-        } else {
-            command_output_bytes_checked("wl-paste", &[]).await
-        }
-    } else if std::env::var_os("DISPLAY").is_some() {
-        match command_output_bytes_checked("xclip", &["-o", "-selection", "clipboard"]).await {
-            ClipboardRead::Unavailable => command_output_bytes_checked("xsel", &["-ob"]).await,
             other => other,
         }
     } else {
-        ClipboardRead::Unavailable
+        command_output_bytes_checked("wl-paste", &[]).await
+    }
+}
+
+pub(crate) async fn read_x11_clipboard() -> ClipboardRead {
+    if std::env::var_os("DISPLAY").is_none() {
+        return ClipboardRead::Unavailable;
+    }
+    match command_output_bytes_checked("xclip", &["-o", "-selection", "clipboard"]).await {
+        ClipboardRead::Unavailable => command_output_bytes_checked("xsel", &["-ob"]).await,
+        other => other,
+    }
+}
+
+/// Exact clipboard snapshot (bytes + MIME type when available) so the fallback
+/// restores trailing newlines and non-UTF-8 payloads without mangling them.
+pub(crate) async fn clipboard_read_snapshot() -> ClipboardRead {
+    if is_wayland() {
+        read_wayland_clipboard().await
+    } else {
+        read_x11_clipboard().await
     }
 }
 
@@ -263,25 +304,32 @@ async fn write_to_clipboard_cmd(program: &str, args: &[&str], bytes: &[u8]) -> b
     )
 }
 
-async fn clipboard_write_snapshot(snapshot: &ClipboardSnapshot) -> bool {
-    if is_wayland() {
-        if snapshot.bytes.is_empty() {
-            return command_succeeds("wl-copy", &["--clear"]).await;
-        }
-        if let Some(ref mime) = snapshot.mime {
-            write_to_clipboard_cmd("wl-copy", &["--type", mime.as_str()], &snapshot.bytes).await
-        } else {
-            write_to_clipboard_cmd("wl-copy", &[], &snapshot.bytes).await
-        }
-    } else if std::env::var_os("DISPLAY").is_some() {
-        if write_to_clipboard_cmd("xclip", &["-selection", "clipboard", "-i"], &snapshot.bytes)
-            .await
-        {
-            return true;
-        }
-        write_to_clipboard_cmd("xsel", &["-ib"], &snapshot.bytes).await
+pub(crate) async fn write_wayland_clipboard(snapshot: &ClipboardSnapshot) -> bool {
+    if snapshot.bytes.is_empty() {
+        return command_succeeds("wl-copy", &["--clear"]).await;
+    }
+    if let Some(ref mime) = snapshot.mime {
+        write_to_clipboard_cmd("wl-copy", &["--type", mime.as_str()], &snapshot.bytes).await
     } else {
-        false
+        write_to_clipboard_cmd("wl-copy", &[], &snapshot.bytes).await
+    }
+}
+
+pub(crate) async fn write_x11_clipboard(snapshot: &ClipboardSnapshot) -> bool {
+    if std::env::var_os("DISPLAY").is_none() {
+        return false;
+    }
+    if write_to_clipboard_cmd("xclip", &["-selection", "clipboard", "-i"], &snapshot.bytes).await {
+        return true;
+    }
+    write_to_clipboard_cmd("xsel", &["-ib"], &snapshot.bytes).await
+}
+
+pub(crate) async fn clipboard_write_snapshot(snapshot: &ClipboardSnapshot) -> bool {
+    if is_wayland() {
+        write_wayland_clipboard(snapshot).await
+    } else {
+        write_x11_clipboard(snapshot).await
     }
 }
 

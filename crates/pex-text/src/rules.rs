@@ -28,6 +28,16 @@ pub struct AppRule {
     pub speed: Option<f32>,
     pub code_block_mode: Option<CodeBlockMode>,
     pub strip_markdown: Option<bool>,
+    #[serde(default)]
+    pub inject_mode: Option<String>,
+    #[serde(default)]
+    pub paste_shortcut: Option<String>,
+    #[serde(default)]
+    pub auto_submit: Option<bool>,
+    #[serde(default)]
+    pub trailing_space: Option<bool>,
+    #[serde(default)]
+    pub spoken_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -115,6 +125,32 @@ impl RulesConfig {
             {
                 warnings.push(format!(
                     "app rule has invalid speed {speed}; it must be positive"
+                ));
+            }
+            if let Some(mode) = rule.inject_mode.as_deref()
+                && mode
+                    .parse::<pex_core::config::DictationInjectMode>()
+                    .is_err()
+            {
+                warnings.push(format!(
+                    "app rule has invalid inject_mode {mode:?}; expected auto, wtype, clipboard, ydotool, xdotool, or clipboard_only"
+                ));
+            }
+            if let Some(shortcut) = rule.paste_shortcut.as_deref()
+                && !matches!(
+                    shortcut.trim().to_ascii_lowercase().as_str(),
+                    "ctrl+v" | "ctrl+shift+v" | "shift+insert"
+                )
+            {
+                warnings.push(format!(
+                    "app rule has invalid paste_shortcut {shortcut:?}; expected ctrl+v, ctrl+shift+v, or shift+insert"
+                ));
+            }
+            if let Some(mode) = rule.spoken_mode.as_deref()
+                && mode.parse::<pex_core::config::SpokenMode>().is_err()
+            {
+                warnings.push(format!(
+                    "app rule has invalid spoken_mode {mode:?}; expected full, concise, or summary"
                 ));
             }
         }
@@ -432,6 +468,11 @@ mod tests {
                 speed: Some(1.2),
                 code_block_mode: Some(CodeBlockMode::Read),
                 strip_markdown: Some(false),
+                inject_mode: Some("clipboard".into()),
+                paste_shortcut: Some("ctrl+v".into()),
+                auto_submit: Some(false),
+                trailing_space: Some(true),
+                spoken_mode: Some("concise".into()),
             }],
         };
         let result = prepare_speech(
@@ -463,6 +504,11 @@ mod tests {
                     speed: None,
                     code_block_mode: None,
                     strip_markdown: None,
+                    inject_mode: None,
+                    paste_shortcut: None,
+                    auto_submit: None,
+                    trailing_space: None,
+                    spoken_mode: None,
                 },
                 AppRule {
                     // Blank matcher must not become a global override, and
@@ -473,6 +519,11 @@ mod tests {
                     speed: Some(2.0),
                     code_block_mode: None,
                     strip_markdown: None,
+                    inject_mode: Some("bogus_mode".into()),
+                    paste_shortcut: Some("alt+x".into()),
+                    auto_submit: None,
+                    trailing_space: None,
+                    spoken_mode: Some("verbose".into()),
                 },
             ],
         };
@@ -493,6 +544,20 @@ mod tests {
         );
         assert!(
             warnings.iter().any(|w| w.contains("matches empty")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("invalid inject_mode")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("invalid paste_shortcut")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("invalid spoken_mode")),
             "{warnings:?}"
         );
     }

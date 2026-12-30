@@ -1,6 +1,8 @@
+pub mod earcons;
 pub mod input;
 pub mod vad;
 
+pub use earcons::{Earcon, earcon_samples, play_earcon};
 pub use input::{AudioInput, AudioInputRing, INPUT_TARGET_SAMPLE_RATE};
 pub use vad::{
     AdaptiveEchoGuard, BargeInAction, BargeInTracker, DeadInputDetector, EnergyVad, VadConfig,
